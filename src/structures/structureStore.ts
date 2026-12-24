@@ -212,6 +212,7 @@ export function parseTownStyle(value: unknown): TownStyle {
     iconHaloBlur: finite(source.iconHaloBlur, fallback.iconHaloBlur, 0, 16),
     iconHaloOpacity: finite(source.iconHaloOpacity, fallback.iconHaloOpacity, 0, 1),
     dotOutlineWidth: finite(source.dotOutlineWidth, fallback.dotOutlineWidth, 0, 12),
+    dotScale: finite(source.dotScale, fallback.dotScale, 0.2, 5),
     font: oneOf(source.font, TOWN_FONTS, fallback.font),
     bold: flag(source.bold, fallback.bold),
     textColor: hexColor(source.textColor, fallback.textColor),

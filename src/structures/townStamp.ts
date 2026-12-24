@@ -14,12 +14,12 @@ function rgba(hex: string, alpha: number): string {
   return `rgba(${(value >> 16) & 255}, ${(value >> 8) & 255}, ${value & 255}, ${alpha})`;
 }
 
-const DOT_FILL = "#000000";
-const DOT_OUTLINE = "#ffffff";
+const DOT_FILL = "#ffffff";
+const DOT_OUTLINE = "#000000";
 
-/** Dot symbol: diameter of the black fill and width of its white ring, in output pixels. */
+/** Dot symbol: diameter of the white fill and width of its black ring, in output pixels. */
 function townDot(town: Town, scale: number, style: TownStyle): { diameter: number; outline: number } {
-  return { diameter: Math.max(5, town.size * 0.22) * scale, outline: style.dotOutlineWidth * scale };
+  return { diameter: Math.max(5, town.size * 0.22) * style.dotScale * scale, outline: style.dotOutlineWidth * scale };
 }
 
 /** Radius of the drawn symbol, for selection rings. */

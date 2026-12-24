@@ -376,9 +376,11 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
             defaultValue={DEFAULT_TOWN_STYLE.iconHaloOpacity} onChange={setLabelField("iconHaloOpacity")} />
           <InspectorNote>The halo traces the buildings' outline. Pixels refer to a 2048px map.</InspectorNote>
         </> : <>
+          <NumericControl label="Dot size" value={townStyle.dotScale} min={0.25} max={3} step={0.05} unit="×"
+            defaultValue={DEFAULT_TOWN_STYLE.dotScale} limits={[0.2, 5]} onChange={setLabelField("dotScale")} />
           <NumericControl label="Outline width" value={townStyle.dotOutlineWidth} min={0} max={6} step={0.25} unit="px"
             defaultValue={DEFAULT_TOWN_STYLE.dotOutlineWidth} limits={[0, 12]} onChange={setLabelField("dotOutlineWidth")} />
-          <InspectorNote>Dot draws every town as a black dot with a white outline, sized by its settlement.</InspectorNote>
+          <InspectorNote>Dot draws every town as a white dot with a black outline, sized by its settlement.</InspectorNote>
         </>}
       </InspectorFold>
       <InspectorFold title="Typography" defaultOpen>
