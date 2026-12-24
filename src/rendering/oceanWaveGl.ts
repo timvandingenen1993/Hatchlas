@@ -12,6 +12,7 @@
 import {
   COMMON,
   program,
+  registerTileProgram,
   readPassBytes,
   texture,
   withField,
@@ -388,3 +389,10 @@ export function renderOceanWaveSegmentsGl(input: OceanWaveGlInput): OceanWaveGlR
     }
   });
 }
+
+registerTileProgram({
+  key: "oceanWaveSegments",
+  fragment: SEGMENT_FRAGMENT,
+  vertex: SEGMENT_VERTEX,
+  outputs: ["rgba8", "rgba8"],
+});

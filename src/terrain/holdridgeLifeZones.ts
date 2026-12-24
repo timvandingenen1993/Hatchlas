@@ -101,14 +101,19 @@ const FROST_TEMPERATURE_LINE = 2 ** (Math.log2(12) + 0.5);
 
 // Each zone's ideal point is the centre of its hexagon: half a log2 step
 // above its lower bounds.
-const ZONE_CENTRES = HOLDRIDGE_LIFE_ZONES.map((zone) => ({
-  code: zone.code,
-  abt: Math.log2(zone.abt) + 0.5,
-  tap: Math.log2(zone.tap) + 0.5,
-  per: Math.log2(zone.per) + 0.5,
-  isWarmTemperate: zone.code.startsWith("Wt"),
-  isSubtropical: zone.code.startsWith("St"),
-}));
+// Warm temperate and subtropical zones share centres, so each side of the
+// frost line has its own list without the other's zones.
+function zoneCentres(skippedPrefix: string) {
+  const zones = HOLDRIDGE_LIFE_ZONES.filter((zone) => !zone.code.startsWith(skippedPrefix));
+  return {
+    codes: zones.map((zone) => zone.code),
+    abt: Float64Array.from(zones, (zone) => Math.log2(zone.abt) + 0.5),
+    tap: Float64Array.from(zones, (zone) => Math.log2(zone.tap) + 0.5),
+    per: Float64Array.from(zones, (zone) => Math.log2(zone.per) + 0.5),
+  };
+}
+const FROST_CENTRES = zoneCentres("St");
+const FROST_FREE_CENTRES = zoneCentres("Wt");
 
 /**
  * Mean annual biotemperature from monthly means: temperatures below 0 °C or
@@ -130,7 +135,7 @@ export function holdridgeBiotemperature(monthlyTemperaturesC: ArrayLike<number>)
  * desert, so the mean is capped at 30 °C instead.
  */
 export function holdridgeBiotemperatureFromAnnualMean(annualMeanC: number): number {
-  return holdridgeBiotemperature([Math.min(annualMeanC, 30)]);
+  return annualMeanC >= 0 ? Math.min(annualMeanC, 30) : 0;
 }
 
 /** Potential evapotranspiration ratio, PET / precipitation (dimensionless). */
@@ -160,22 +165,21 @@ export function classifyHoldridgeLifeZone(
   const logAbt = Math.log2(biotemperatureC);
   const logTap = Math.log2(precipitationMm);
   const logPer = Math.log2(per);
-  const preferWarmTemperate = biotemperatureC < FROST_TEMPERATURE_LINE;
-  let bestCode = "";
+  const { codes, abt, tap, per: perCentres } = biotemperatureC < FROST_TEMPERATURE_LINE
+    ? FROST_CENTRES
+    : FROST_FREE_CENTRES;
+  let best = 0;
+  // Squared distances: they rank the centres alike.
   let bestDistance = Number.POSITIVE_INFINITY;
-  for (const centre of ZONE_CENTRES) {
-    // Ties between identical warm temperate and subtropical centres go to the
-    // side of the frost line the cell is on.
-    if (preferWarmTemperate ? centre.isSubtropical : centre.isWarmTemperate) continue;
-    const distance = Math.hypot(
-      logAbt - centre.abt,
-      logTap - centre.tap,
-      logPer - centre.per,
-    );
+  for (let zone = 0; zone < codes.length; zone++) {
+    const dAbt = logAbt - abt[zone];
+    const dTap = logTap - tap[zone];
+    const dPer = logPer - perCentres[zone];
+    const distance = dAbt * dAbt + dTap * dTap + dPer * dPer;
     if (distance < bestDistance) {
       bestDistance = distance;
-      bestCode = centre.code;
+      best = zone;
     }
   }
-  return bestCode;
+  return codes[best];
 }

@@ -114,7 +114,8 @@ interface AxisOffsets {
 }
 
 export class ExportTileGpuSampler {
-  private readonly device: GPUDevice;
+  /** Shared with the tile chains (tileComputeChain.ts), which read the same rasters. */
+  readonly device: GPUDevice;
   private readonly pipeline: GPUComputePipeline;
   /** One upload per global raster, reused by every tile of the export. */
   private readonly sourceBuffers = new Map<ArrayLike<number>, GPUBuffer>();
@@ -124,6 +125,7 @@ export class ExportTileGpuSampler {
    * other out, instead of waiting for each batch's readback in turn.
    */
   private readonly batchSets: BatchBuffers[] = [{}, {}];
+  private chainArena?: GPUBuffer;
   uploadedBytes = 0;
   /** Milliseconds spent per phase, summed over every `sample` call. */
   readonly timings = { prepareMs: 0, encodeMs: 0, waitMs: 0, copyMs: 0, readbackBytes: 0, batches: 0 };
@@ -152,6 +154,19 @@ export class ExportTileGpuSampler {
     return new ExportTileGpuSampler(device, pipeline);
   }
 
+  /**
+   * Working memory of at least `bytes` for a tile chain. One buffer serves
+   * every chain: their work runs in submission order, and none reads it after
+   * its own submission.
+   */
+  arena(bytes: number): GPUBuffer {
+    if (!this.chainArena || this.chainArena.size < bytes) {
+      this.chainArena?.destroy();
+      this.chainArena = this.device.createBuffer({ size: bytes, usage: STORAGE | COPY_SRC | COPY_DST });
+    }
+    return this.chainArena;
+  }
+
   private sourceBuffer(source: ArrayLike<number>): GPUBuffer {
     const cached = this.sourceBuffers.get(source);
     if (cached) return cached;
@@ -169,15 +184,13 @@ export class ExportTileGpuSampler {
     return buffer;
   }
 
-  /** Samples every request; results follow request order and CPU sampler types. */
-  async sample(
-    requests: readonly ExportFieldSampleRequest[],
-    outputWidth: number,
-    outputHeight: number,
-  ): Promise<ExportFieldSample[]> {
-    if (this.lost) throw new Error("GPU device was lost");
+  /** The sample positions of every distinct axis of `requests`, in two shared buffers the caller destroys. */
+  private packAxes(requests: readonly ExportFieldSampleRequest[], outputWidth: number, outputHeight: number): {
+    layouts: Array<{ x: AxisOffsets; y: AxisOffsets }>;
+    indexBuffer: GPUBuffer;
+    weightBuffer: GPUBuffer;
+  } {
     const device = this.device;
-    const prepareStarted = performance.now();
     // Sample positions per distinct axis, packed into two shared buffers.
     const indexChunks: Uint32Array[] = [];
     const weightChunks: Float32Array[] = [];
@@ -221,7 +234,19 @@ export class ExportTileGpuSampler {
     const weightBuffer = device.createBuffer({ size: weightData.byteLength, usage: STORAGE | COPY_DST });
     device.queue.writeBuffer(indexBuffer, 0, indexData);
     device.queue.writeBuffer(weightBuffer, 0, weightData);
+    return { layouts, indexBuffer, weightBuffer };
+  }
 
+  /** Samples every request; results follow request order and CPU sampler types. */
+  async sample(
+    requests: readonly ExportFieldSampleRequest[],
+    outputWidth: number,
+    outputHeight: number,
+  ): Promise<ExportFieldSample[]> {
+    if (this.lost) throw new Error("GPU device was lost");
+    const device = this.device;
+    const prepareStarted = performance.now();
+    const { layouts, indexBuffer, weightBuffer } = this.packAxes(requests, outputWidth, outputHeight);
     const results: ExportFieldSample[] = new Array(requests.length);
     const batchLimit = Math.min(BATCH_BYTES, device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize);
     // Requests whose aligned output slots fit one batch.
@@ -275,6 +300,75 @@ export class ExportTileGpuSampler {
     return results;
   }
 
+  /**
+   * Adds the dispatches that sample `requests` into `target`, each at its byte
+   * offset (a multiple of 256), for a chain that keeps the samples on the GPU.
+   * Returns the buffers to destroy once the pass has run.
+   */
+  encodeSamples(
+    pass: GPUComputePassEncoder,
+    requests: readonly ExportFieldSampleRequest[],
+    outputWidth: number,
+    outputHeight: number,
+    target: GPUBuffer,
+    offsets: readonly number[],
+  ): GPUBuffer[] {
+    if (this.lost) throw new Error("GPU device was lost");
+    const { layouts, indexBuffer, weightBuffer } = this.packAxes(requests, outputWidth, outputHeight);
+    const uniforms = this.device.createBuffer({ size: requests.length * SLOT_ALIGNMENT, usage: UNIFORM | COPY_DST });
+    this.encodeDispatches(pass, requests, layouts, indexBuffer, weightBuffer, uniforms, target, offsets);
+    return [indexBuffer, weightBuffer, uniforms];
+  }
+
+  private encodeDispatches(
+    pass: GPUComputePassEncoder,
+    requests: readonly ExportFieldSampleRequest[],
+    layouts: ReadonlyArray<{ x: AxisOffsets; y: AxisOffsets }>,
+    indexBuffer: GPUBuffer,
+    weightBuffer: GPUBuffer,
+    uniforms: GPUBuffer,
+    target: GPUBuffer,
+    offsets: readonly number[],
+  ): void {
+    const device = this.device;
+    const count = requests.length;
+    const params = new ArrayBuffer(count * SLOT_ALIGNMENT);
+    const words = new Uint32Array(params);
+    const floats = new Float32Array(params);
+    for (let slot = 0; slot < count; slot++) {
+      const request = requests[slot];
+      const layout = layouts[slot];
+      const base = (slot * SLOT_ALIGNMENT) / 4;
+      words[base] = request.width;
+      words[base + 1] = request.height;
+      words[base + 2] = request.sourceWidth;
+      words[base + 3] = request.nearest ? 1 : 0;
+      words[base + 4] = layout.x.index;
+      words[base + 5] = layout.y.index;
+      words[base + 6] = layout.x.weight;
+      words[base + 7] = layout.y.weight;
+      floats[base + 8] = request.scale ?? 1;
+    }
+    device.queue.writeBuffer(uniforms, 0, params);
+    pass.setPipeline(this.pipeline);
+    for (let slot = 0; slot < count; slot++) {
+      const request = requests[slot];
+      const cells = request.width * request.height;
+      if (cells === 0) continue;
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: this.pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: this.sourceBuffer(request.source) } },
+          { binding: 1, resource: { buffer: indexBuffer } },
+          { binding: 2, resource: { buffer: weightBuffer } },
+          { binding: 3, resource: { buffer: target, offset: offsets[slot], size: cells * 4 } },
+          { binding: 4, resource: { buffer: uniforms, offset: slot * SLOT_ALIGNMENT, size: PARAMS_BYTES } },
+        ],
+      }));
+      pass.dispatchWorkgroups(Math.ceil(request.width / WORKGROUP), Math.ceil(request.height / WORKGROUP));
+    }
+  }
+
   /** Encodes and submits one batch into `set` (grown as needed). */
   private submitBatch(
     requests: readonly ExportFieldSampleRequest[],
@@ -289,43 +383,10 @@ export class ExportTileGpuSampler {
     const { start, end, slots } = batch;
     const count = end - start;
     const { output, readback, uniforms } = this.growBatchBuffers(set, batch.bytes, count * SLOT_ALIGNMENT);
-    const params = new ArrayBuffer(count * SLOT_ALIGNMENT);
-    const words = new Uint32Array(params);
-    const floats = new Float32Array(params);
-    for (let slot = 0; slot < count; slot++) {
-      const request = requests[start + slot];
-      const layout = layouts[start + slot];
-      const base = (slot * SLOT_ALIGNMENT) / 4;
-      words[base] = request.width;
-      words[base + 1] = request.height;
-      words[base + 2] = request.sourceWidth;
-      words[base + 3] = request.nearest ? 1 : 0;
-      words[base + 4] = layout.x.index;
-      words[base + 5] = layout.y.index;
-      words[base + 6] = layout.x.weight;
-      words[base + 7] = layout.y.weight;
-      floats[base + 8] = request.scale ?? 1;
-    }
-    device.queue.writeBuffer(uniforms, 0, params);
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(this.pipeline);
-    for (let slot = 0; slot < count; slot++) {
-      const request = requests[start + slot];
-      const cells = request.width * request.height;
-      if (cells === 0) continue;
-      pass.setBindGroup(0, device.createBindGroup({
-        layout: this.pipeline.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.sourceBuffer(request.source) } },
-          { binding: 1, resource: { buffer: indexBuffer } },
-          { binding: 2, resource: { buffer: weightBuffer } },
-          { binding: 3, resource: { buffer: output, offset: slots[slot], size: cells * 4 } },
-          { binding: 4, resource: { buffer: uniforms, offset: slot * SLOT_ALIGNMENT, size: PARAMS_BYTES } },
-        ],
-      }));
-      pass.dispatchWorkgroups(Math.ceil(request.width / WORKGROUP), Math.ceil(request.height / WORKGROUP));
-    }
+    this.encodeDispatches(pass, requests.slice(start, end), layouts.slice(start, end),
+      indexBuffer, weightBuffer, uniforms, output, slots);
     pass.end();
     encoder.copyBufferToBuffer(output, 0, readback, 0, batch.bytes);
     device.queue.submit([encoder.finish()]);
@@ -390,6 +451,7 @@ export class ExportTileGpuSampler {
       set.readback?.destroy();
       set.uniforms?.destroy();
     }
+    this.chainArena?.destroy();
     this.device.destroy();
   }
 }

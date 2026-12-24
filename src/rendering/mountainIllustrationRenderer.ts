@@ -978,6 +978,81 @@ export function renderMountainCameraIllustration(
   ) as MountainCameraIllustrationLayers;
 }
 
+/** The rock and snow color ramps the material shading reads. */
+export function resolveMountainMaterialStops(
+  options: Pick<MountainIllustrationOptions, 'washDarkStrength' | 'washLightStrength'>,
+) {
+  const dark = clamp01(options.washDarkStrength ?? 0.22);
+  const lightStrength = clamp01(options.washLightStrength ?? 0.12);
+  const rockStops = [
+    blendIllustrationColor(
+      MOUNTAIN_ILLUSTRATION_PALETTE.rockShadow,
+      MOUNTAIN_ILLUSTRATION_PALETTE.rockDeep,
+      0.45 + dark * 0.55,
+    ),
+    blendIllustrationColor(
+      MOUNTAIN_ILLUSTRATION_PALETTE.rockMid,
+      MOUNTAIN_ILLUSTRATION_PALETTE.rockShadow,
+      dark * 0.22,
+    ),
+    blendIllustrationColor(
+      MOUNTAIN_ILLUSTRATION_PALETTE.rockLight,
+      MOUNTAIN_ILLUSTRATION_PALETTE.snowShadow,
+      lightStrength * 0.16,
+    ),
+  ];
+  const snowStops = [
+    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowShadow],
+    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowMid],
+    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowLight],
+  ];
+  const snowToneAtMidpoint = 0.02 + Math.pow(0.5, 1.35) * 0.9;
+  return { rockStops, snowStops, snowToneAtMidpoint };
+}
+
+/** The mountain surface before any ink: what the stroke painter draws on. */
+export interface MountainMaterialSurface {
+  /** Material pixels; the painter adds its ink to them in the full variant. */
+  rgba: Uint8ClampedArray;
+  /** Source row of the visible surface per pixel, -1 where there is none. */
+  sourceY: Float32Array;
+  /** Where linework may be drawn, 0..255. */
+  lineworkClip: Uint8Array;
+  /** Resolved snow, 0..1, on the projected surface. */
+  projectedSnow: Float32Array;
+  /** How far inside the material a pixel lies, 0..1. */
+  inkInterior: Float32Array;
+  waterMask: Uint8Array;
+  naturalElevation: Float32Array;
+  /** Pixels a source cell is raised by; absent for a straight-down view. */
+  lift?: Float32Array;
+  /** Full variant only. */
+  grassFade?: Float32Array;
+  snowCoverageAlpha?: Uint8Array;
+}
+
+/** The terrain metadata the stroke painter reads. */
+type MountainPaintTerrain = Pick<MountainDEMData,
+  'width' | 'height' | 'dxMeters' | 'dyMeters' | 'minElevationM' | 'maxElevationM'>;
+
+/**
+ * Paints the camera linework on a surface whose material was already shaded
+ * (the export's GPU tile chain, mountainTileGpu.ts).
+ */
+export function renderMountainCameraLinework(
+  dem: MountainPaintTerrain,
+  pattern: Pick<MountainPatternOverlay, 'paths'>,
+  surface: MountainMaterialSurface,
+  hasLinework: (index: number) => boolean,
+  options: MountainIllustrationOptions,
+  profiler?: MountainProfiler,
+): MountainCameraIllustrationLayers {
+  const stop = profiler?.begin('mountain illustration total');
+  const layers = paintMountainIllustration(dem, pattern, surface, hasLinework, options, profiler, true);
+  stop?.();
+  return layers as MountainCameraIllustrationLayers;
+}
+
 function renderMountainIllustrationInternal(
   dem: MountainDEMData, pattern: MountainPatternOverlay,
   shadow: Float32Array, options: MountainIllustrationOptions,
@@ -987,17 +1062,31 @@ function renderMountainIllustrationInternal(
   cameraLayersOnly = false,
   onStage?: (stage: 'terrain fields' | 'lighting and snow' | 'projection and material' | 'stroke painting') => void,
 ): MountainIllustration | MountainCameraIllustrationLayers {
+  const illustrationStop = profiler?.begin('mountain illustration total');
+  const surface = shadeMountainMaterial(
+    dem, pattern, shadow, options, profiler, fieldCache, fieldSessionOverride, onStage,
+  );
+  onStage?.('stroke painting');
+  const sourceLinework = pattern.lineworkCoverage ?? pattern.coverage;
+  const illustration = paintMountainIllustration(
+    dem, pattern, surface, index => sourceLinework[index] !== 0, options, profiler, cameraLayersOnly,
+  );
+  illustrationStop?.();
+  return illustration;
+}
+
+/** Lighting, snow and material of the mountain surface, on the CPU. */
+function shadeMountainMaterial(
+  dem: MountainDEMData, pattern: MountainPatternOverlay,
+  shadow: Float32Array, options: MountainIllustrationOptions,
+  profiler?: MountainProfiler,
+  fieldCache?: MountainFieldCache,
+  fieldSessionOverride?: MountainFieldCacheSession,
+  onStage?: (stage: 'terrain fields' | 'lighting and snow' | 'projection and material' | 'stroke painting') => void,
+): MountainMaterialSurface {
   const { width, height } = dem;
   const fieldSession = fieldSessionOverride ?? createMountainFieldCacheSession(fieldCache);
-  const illustrationStop = profiler?.begin('mountain illustration total');
   const scale = Math.max(0.25, options.scale);
-  // The primary crest is the map's structural pen. Its actual default control
-  // value is 0.75, while its terrain-relative line scale grows linearly from
-  // 1x at the bottom of the terrain to 2x at the top.
-  const userMainRidgeThickness = Math.max(MIN_POSITIVE_SCALE, options.mainRidgeThickness ?? 0.75);
-  const mainRidgeThickness = userMainRidgeThickness;
-  const ridgeStrokeThickness = Math.max(0,
-    options.ridgeStrokeThickness ?? options.strokeThickness * mainRidgeThickness);
   const projection = normalizeMountainProjectionSettings(
     options.mountainViewAngleDeg,
     options.mountainHeightExaggeration,
@@ -1071,19 +1160,6 @@ function renderMountainIllustrationInternal(
   }
   const isWaterCell = (index: number): boolean => waterMask[index] !== 0;
   const naturalSample = (x: number, y: number) => sampleScalarField(naturalElevation, width, height, x, y);
-  const foregroundOcclusionThreshold = Math.max(
-    120,
-    (dem.maxElevationM - dem.minElevationM) * 0.05,
-  );
-  const isRidgeBehindForeground = (point: Point): boolean => {
-    const sourceHeight = naturalSample(point.x, point.y);
-    const lookAhead = Math.max(4, Math.ceil(12 * scale));
-    for (let step = 1; step <= lookAhead; step++) {
-      if (naturalSample(point.x, point.y + step) - sourceHeight
-        > foregroundOcclusionThreshold) return true;
-    }
-    return false;
-  };
   onStage?.('terrain fields');
   const faceSupportStop = profiler?.begin('mountain illustration face/support fields');
   const faceSupportMisses = fieldSession?.misses ?? 0;
@@ -1577,7 +1653,30 @@ function renderMountainIllustrationInternal(
 
   onStage?.('projection and material');
   const projectionStop = profiler?.begin('mountain illustration projection');
-  for (let x = 0; x < width; x++) for (let y = 0; y < height - 1; y++) {
+  if (!liftEnabled) {
+    // Without lift every row maps onto itself: the column walk below would
+    // land each pixel at t = 0 or t = 1 of a segment, so it reads only its
+    // own footprint and material. This is that result, one pixel at a time
+    // (a single row has no segments, so nothing projects).
+    if (height > 1) for (let destination = 0; destination < width * height; destination++) {
+      const materialCoverage = footprint[destination];
+      const lineworkCoverage = lineworkFootprint[destination];
+      if (materialCoverage < 0.02 && lineworkCoverage < 0.02) continue;
+      if (isWaterCell(destination)) continue;
+      sourceY[destination] = Math.floor(destination / width);
+      if (materialCoverage >= 0.02) {
+        const destinationMaterial = destination * 3;
+        projectedMaterial[destinationMaterial] = material[destinationMaterial];
+        projectedMaterial[destinationMaterial + 1] = material[destinationMaterial + 1];
+        projectedMaterial[destinationMaterial + 2] = material[destinationMaterial + 2];
+        rgba[destination * 4 + 3] = Math.round(
+          Math.pow(clamp01(materialCoverage), 1.42) * 255,
+        );
+      }
+      lineworkClip[destination] = Math.max(lineworkClip[destination],
+        Math.round(clamp01(lineworkCoverage) * 255));
+    }
+  } else for (let x = 0; x < width; x++) for (let y = 0; y < height - 1; y++) {
     const i = y * width + x, next = i + width;
     const lineworkTop = lineworkFootprint[i], lineworkBottom = lineworkFootprint[next];
     if (footprint[i] < 0.02 && footprint[next] < 0.02
@@ -1616,90 +1715,14 @@ function renderMountainIllustrationInternal(
    }
   projectionStop?.();
 
-  // Use the source row behind a projected pixel so the ramp follows terrain
-  // elevation rather than the raised screen-space position of the crest.
-  const mainRidgeThicknessAt = (point: Point): number => {
-    const x = Math.max(0, Math.min(width - 1, point.x));
-    const y = Math.max(0, Math.min(height - 1, point.y));
-    const sourceRow = sampleScalarField(sourceY, width, height, x, y);
-    const terrainY = sourceRow >= 0 ? sourceRow : y;
-    const terrainHeight = naturalSample(x, terrainY);
-    const elevationRange = Math.max(1, dem.maxElevationM - dem.minElevationM);
-    const heightFraction = clamp01((terrainHeight - dem.minElevationM) / elevationRange);
-    return 1 + heightFraction;
-  };
-  // Interior hatches are quiet on level faces and gain strength on a genuine
-  // terrain face. This uses the same physical spacing as the camera shadow,
-  // so an oblique lowland cliff receives the same treatment as a mountain
-  // face without introducing a screen-space vertical bias.
-  const hatchTerrainOpacity = (points: Point[]): number => {
-    if (points.length === 0) return 0.5;
-    const radius = Math.max(1, 2 * scale);
-    let slope = 0;
-    let samples = 0;
-    const stride = Math.max(1, Math.floor(points.length / 8));
-    for (let index = 0; index < points.length; index += stride) {
-      const point = points[index];
-      const gx = (naturalSample(point.x + radius, point.y)
-        - naturalSample(point.x - radius, point.y))
-        / Math.max(1e-6, 2 * radius * dem.dxMeters);
-      const gy = (naturalSample(point.x, point.y + radius)
-        - naturalSample(point.x, point.y - radius))
-        / Math.max(1e-6, 2 * radius * dem.dyMeters);
-      slope += Math.hypot(gx, gy);
-      samples++;
-    }
-    const faceStrength = clamp01((slope / Math.max(1, samples)) / 0.8);
-    return 0.5 + faceStrength * 0.25;
-  };
-
   const grainNoise = new SimplexNoise(options.seed + 3221);
   const washNoise = new SimplexNoise(options.seed + 1403);
   const patchNoise = new SimplexNoise(options.seed + 1801);
   const inkInterior = new Float32Array(width * height);
   /** Share of each pixel's rock faded out for the tint's grass flats. */
   const grassFade = new Float32Array(width * height);
-  const dark = clamp01(options.washDarkStrength ?? 0.22);
-  const lightStrength = clamp01(options.washLightStrength ?? 0.12);
-  const rockStops = [
-    blendIllustrationColor(
-      MOUNTAIN_ILLUSTRATION_PALETTE.rockShadow,
-      MOUNTAIN_ILLUSTRATION_PALETTE.rockDeep,
-      0.45 + dark * 0.55,
-    ),
-    blendIllustrationColor(
-      MOUNTAIN_ILLUSTRATION_PALETTE.rockMid,
-      MOUNTAIN_ILLUSTRATION_PALETTE.rockShadow,
-      dark * 0.22,
-    ),
-    blendIllustrationColor(
-      MOUNTAIN_ILLUSTRATION_PALETTE.rockLight,
-      MOUNTAIN_ILLUSTRATION_PALETTE.snowShadow,
-      lightStrength * 0.16,
-    ),
-  ];
-  const snowStops = [
-    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowShadow],
-    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowMid],
-    [...MOUNTAIN_ILLUSTRATION_PALETTE.snowLight],
-  ];
-  const snowToneAtMidpoint = 0.02 + Math.pow(0.5, 1.35) * 0.9;
+  const { rockStops, snowStops, snowToneAtMidpoint } = resolveMountainMaterialStops(options);
   const snowCoverageAlpha = new Uint8Array(width * height);
-  // User-selected line colours are final ink colours. Mixing them with the
-  // illustration palette here made a requested #000 hatch render as dark
-  // blue-grey before it ever reached the compositor.
-  const hatchColor = (options.hatchColor ?? options.inkColor).map(value =>
-    Math.max(0, Math.min(255, value)),
-  );
-  const ridgeColor = (options.ridgeColor ?? options.inkColor).map(value =>
-    Math.max(0, Math.min(255, value)),
-  );
-  const horizontalHatchOpacity = clamp01(
-    options.horizontalHatchOpacity ?? options.hatchOpacity ?? options.strokeOpacity,
-  );
-  const verticalHatchOpacity = clamp01(
-    options.verticalHatchOpacity ?? options.hatchOpacity ?? options.strokeOpacity,
-  );
   const materialShadingStop = profiler?.begin('mountain illustration material shading');
   const materialGpu = options.gpuShading
     ? renderMountainMaterialGl({
@@ -1811,6 +1834,100 @@ function renderMountainIllustrationInternal(
   }
   materialShadingStop?.();
 
+  const projectedSnow = new Float32Array(width * height);
+  for (let i = 0; i < projectedSnow.length; i++) projectedSnow[i] = projectedMaterial[i * 3 + 1];
+  return {
+    rgba, sourceY, lineworkClip, projectedSnow, inkInterior, waterMask, naturalElevation,
+    lift: liftEnabled ? lift : undefined, grassFade, snowCoverageAlpha,
+  };
+}
+
+/** Projects and paints every ridge and hatch stroke on the shaded surface. */
+function paintMountainIllustration(
+  dem: MountainPaintTerrain, pattern: Pick<MountainPatternOverlay, 'paths'>,
+  surface: MountainMaterialSurface, hasLinework: (index: number) => boolean,
+  options: MountainIllustrationOptions, profiler: MountainProfiler | undefined,
+  cameraLayersOnly: boolean,
+): MountainIllustration | MountainCameraIllustrationLayers {
+  const { width, height } = dem;
+  const { rgba, sourceY, lineworkClip, projectedSnow, inkInterior, waterMask, naturalElevation, lift } = surface;
+  const liftEnabled = lift !== undefined;
+  const scale = Math.max(0.25, options.scale);
+  // The primary crest is the map's structural pen. Its actual default control
+  // value is 0.75, while its terrain-relative line scale grows linearly from
+  // 1x at the bottom of the terrain to 2x at the top.
+  const userMainRidgeThickness = Math.max(MIN_POSITIVE_SCALE, options.mainRidgeThickness ?? 0.75);
+  const mainRidgeThickness = userMainRidgeThickness;
+  const ridgeStrokeThickness = Math.max(0,
+    options.ridgeStrokeThickness ?? options.strokeThickness * mainRidgeThickness);
+  const hillshadeStrength = clamp01(options.hillshadeStrength ?? 1);
+  const isWaterCell = (index: number): boolean => waterMask[index] !== 0;
+  const naturalSample = (x: number, y: number) => sampleScalarField(naturalElevation, width, height, x, y);
+  const foregroundOcclusionThreshold = Math.max(
+    120,
+    (dem.maxElevationM - dem.minElevationM) * 0.05,
+  );
+  const isRidgeBehindForeground = (point: Point): boolean => {
+    const sourceHeight = naturalSample(point.x, point.y);
+    const lookAhead = Math.max(4, Math.ceil(12 * scale));
+    for (let step = 1; step <= lookAhead; step++) {
+      if (naturalSample(point.x, point.y + step) - sourceHeight
+        > foregroundOcclusionThreshold) return true;
+    }
+    return false;
+  };
+  // Use the source row behind a projected pixel so the ramp follows terrain
+  // elevation rather than the raised screen-space position of the crest.
+  const mainRidgeThicknessAt = (point: Point): number => {
+    const x = Math.max(0, Math.min(width - 1, point.x));
+    const y = Math.max(0, Math.min(height - 1, point.y));
+    const sourceRow = sampleScalarField(sourceY, width, height, x, y);
+    const terrainY = sourceRow >= 0 ? sourceRow : y;
+    const terrainHeight = naturalSample(x, terrainY);
+    const elevationRange = Math.max(1, dem.maxElevationM - dem.minElevationM);
+    const heightFraction = clamp01((terrainHeight - dem.minElevationM) / elevationRange);
+    return 1 + heightFraction;
+  };
+  // Interior hatches are quiet on level faces and gain strength on a genuine
+  // terrain face. This uses the same physical spacing as the camera shadow,
+  // so an oblique lowland cliff receives the same treatment as a mountain
+  // face without introducing a screen-space vertical bias.
+  const hatchTerrainOpacity = (points: Point[]): number => {
+    if (points.length === 0) return 0.5;
+    const radius = Math.max(1, 2 * scale);
+    let slope = 0;
+    let samples = 0;
+    const stride = Math.max(1, Math.floor(points.length / 8));
+    for (let index = 0; index < points.length; index += stride) {
+      const point = points[index];
+      const gx = (naturalSample(point.x + radius, point.y)
+        - naturalSample(point.x - radius, point.y))
+        / Math.max(1e-6, 2 * radius * dem.dxMeters);
+      const gy = (naturalSample(point.x, point.y + radius)
+        - naturalSample(point.x, point.y - radius))
+        / Math.max(1e-6, 2 * radius * dem.dyMeters);
+      slope += Math.hypot(gx, gy);
+      samples++;
+    }
+    const faceStrength = clamp01((slope / Math.max(1, samples)) / 0.8);
+    return 0.5 + faceStrength * 0.25;
+  };
+
+  // User-selected line colours are final ink colours. Mixing them with the
+  // illustration palette here made a requested #000 hatch render as dark
+  // blue-grey before it ever reached the compositor.
+  const hatchColor = (options.hatchColor ?? options.inkColor).map(value =>
+    Math.max(0, Math.min(255, value)),
+  );
+  const ridgeColor = (options.ridgeColor ?? options.inkColor).map(value =>
+    Math.max(0, Math.min(255, value)),
+  );
+  const horizontalHatchOpacity = clamp01(
+    options.horizontalHatchOpacity ?? options.hatchOpacity ?? options.strokeOpacity,
+  );
+  const verticalHatchOpacity = clamp01(
+    options.verticalHatchOpacity ?? options.hatchOpacity ?? options.strokeOpacity,
+  );
   // Keep the material diagnostic independent from the final illustration.
   // The passes below add crest, ridge, and charcoal ink directly to `rgba`.
   // In camera mode the material buffer is the final base layer. Reuse `rgba`
@@ -1834,8 +1951,7 @@ function renderMountainIllustrationInternal(
   const ridgeClip = lineworkClip;
   const widenRidgeClip = (x: number, y: number, sourceX: number, sourceY: number): void => {
     const sourceIndex = Math.round(sourceY) * width + Math.round(sourceX);
-    const sourceLinework = pattern.lineworkCoverage ?? pattern.coverage;
-    if (sourceIndex < 0 || sourceIndex >= sourceLinework.length || sourceLinework[sourceIndex] === 0) return;
+    if (sourceIndex < 0 || sourceIndex >= width * height || !hasLinework(sourceIndex)) return;
     const support = Math.max(2, Math.ceil(3 * scale));
     let nearLand = false;
     for (let dy = -support; dy <= support && !nearLand; dy++) for (let dx = -support; dx <= support; dx++) {
@@ -1852,10 +1968,12 @@ function renderMountainIllustrationInternal(
       ridgeClip[index] = Math.max(ridgeClip[index], 200);
     }
   };
-  onStage?.('stroke painting');
   const silhouetteStop = profiler?.begin('mountain illustration silhouette detection');
   const silhouette = new Uint8Array(width * height);
-  for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
+  // Without lift each pixel's source row is its own row, so the depth step
+  // below (at least 3 * scale, scale >= 0.25) never occurs.
+  let silhouetteCount = 0;
+  if (liftEnabled) for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
     const i = y * width + x;
     if (lineworkClip[i] < 160 || sourceY[i] < 0) continue;
     const above = sourceY[i - width];
@@ -1863,18 +1981,21 @@ function renderMountainIllustrationInternal(
     if (above < 0 || sourceY[i] - above < 3 * scale) continue;
     if (sourceY[i] - y < 3 * scale) continue;
     silhouette[i] = 1;
+    silhouetteCount++;
   }
   const silhouetteSegments: [Point, Point][] = [];
   // Bounded Chebyshev distance gives the same square neighbourhood test in
   // constant time per path point, including at native export resolution.
-  const silhouetteDistance = new Float32Array(width * height);
+  // With no silhouette it would stay at its initial value, which is past
+  // the near-silhouette distance everywhere, so it isn't built (null).
+  const silhouetteDistance = silhouetteCount > 0 ? new Float32Array(width * height) : null;
   const initialSilhouetteDistance = Math.ceil(4 * scale) + 1;
-  for (let index = 0; index < silhouetteDistance.length; index++) {
+  if (silhouetteDistance) for (let index = 0; index < silhouetteDistance.length; index++) {
     silhouetteDistance[index] = silhouette[index]
       ? 0
       : initialSilhouetteDistance;
   }
-  for (const direction of [1, -1]) {
+  if (silhouetteDistance) for (const direction of [1, -1]) {
     for (let y = direction === 1 ? 0 : height - 1; y >= 0 && y < height; y += direction) {
       for (let x = direction === 1 ? 0 : width - 1; x >= 0 && x < width; x += direction) {
         const i = y * width + x;
@@ -1886,7 +2007,7 @@ function renderMountainIllustrationInternal(
       }
     }
   }
-  for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
+  if (silhouetteCount > 0) for (let y = 1; y < height - 1; y++) for (let x = 1; x < width - 1; x++) {
     const i = y * width + x;
     if (!silhouette[i]) continue;
     let nextY = -1, score = Infinity;
@@ -2029,7 +2150,9 @@ function renderMountainIllustrationInternal(
         flush();
         continue;
       }
-      const y = point.y - sampleScalarField(lift, width, height, point.x, point.y);
+      const y = lift
+        ? point.y - sampleScalarField(lift, width, height, point.x, point.y)
+        : point.y;
       const x = point.x;
       if (x < 0 || x > width - 1 || y < 0 || y > height - 1) {
         flush(); continue;
@@ -2055,7 +2178,8 @@ function renderMountainIllustrationInternal(
       if (ridge && !path.primary) {
         // Use the same actual depth discontinuities as the automatic outline,
         // with bounded support so classification agrees across export tiles.
-        const nearSilhouette = silhouetteDistance[index] <= Math.ceil(4 * scale);
+        const nearSilhouette = silhouetteDistance !== null
+          && silhouetteDistance[index] <= Math.ceil(4 * scale);
         if (visible.length && nearSilhouette !== strongCrest) flush();
         strongCrest = nearSilhouette;
       }
@@ -2100,7 +2224,7 @@ function renderMountainIllustrationInternal(
   const projectedSnowAt = (point: Point): number => {
     const x = Math.max(0, Math.min(width - 1, Math.round(point.x)));
     const y = Math.max(0, Math.min(height - 1, Math.round(point.y)));
-    return projectedMaterial[(y * width + x) * 3 + 1];
+    return projectedSnow[y * width + x];
   };
   const crestJoiningStop = profiler?.begin('mountain illustration crest joining');
   if (ridgeLight) {
@@ -2178,12 +2302,11 @@ function renderMountainIllustrationInternal(
     // These opacity adjustments affect the camera hatch layers themselves;
     // the remaining work below only paints them into the discarded full RGBA.
     for (let i = 0; i < lineworkClip.length; i++) {
-      const snow = projectedMaterial[i * 3 + 1];
+      const snow = projectedSnow[i];
       verticalHatchInk[i] = Math.round(verticalHatchInk[i] * (1 - snow * 0.75));
       horizontalHatchInk[i] = Math.round(horizontalHatchInk[i] * (1 - snow * 0.75));
       interiorRidgeInk[i] = Math.round(interiorRidgeInk[i] * (1 - snow));
     }
-    illustrationStop?.();
     return {
       materialRgba,
       silhouetteAlpha: crestInk,
@@ -2261,11 +2384,12 @@ function renderMountainIllustrationInternal(
       ) * sample4[2];
     ridgeShadow[i] = clamp01(value / 255) * (0.42 + (1 - shadowAltitude) * 0.28);
   }
+  const { grassFade, snowCoverageAlpha } = surface;
   // Snow remains an intentional environmental opacity modifier for the face
   // hatches. A 100% hatch setting is the maximum ink strength, not a request
   // to bypass the snow and shaded-material passes. Primary crests stay solid.
   for (let i = 0; i < lineworkClip.length; i++) {
-    const snow = projectedMaterial[i * 3 + 1];
+    const snow = projectedSnow[i];
     const pen = crestInk[i] / 255;
     // Downhill charcoal follows the face flow and remains legible over snow.
     // Interior height/ridge lines retain their lighter, snow-transparent
@@ -2320,15 +2444,14 @@ function renderMountainIllustrationInternal(
   for (let i = 0; i < lineworkClip.length; i++) {
     const ink = Math.max(crestInk[i], verticalHatchInk[i], horizontalHatchInk[i], interiorRidgeInk[i]);
     if (ink > 0) {
-      rgba[i * 4 + 3] = Math.max(rgba[i * 4 + 3], Math.round(255 + (ink - 255) * grassFade[i]));
+      rgba[i * 4 + 3] = Math.max(rgba[i * 4 + 3], Math.round(255 + (ink - 255) * grassFade![i]));
     }
   }
   finalInkStop?.();
   const combinedFaceHatch = verticalHatchInk.map((value, i) => Math.max(value, horizontalHatchInk[i]));
   const combinedCharcoal = combinedFaceHatch.map((value, i) => Math.max(value, interiorRidgeInk[i]));
-  illustrationStop?.();
   return { rgba, materialRgba, sourceY, silhouetteAlpha: crestInk, charcoalAlpha: combinedCharcoal,
-    snowCoverageAlpha,
+    snowCoverageAlpha: snowCoverageAlpha!,
     depthSilhouetteAlpha: crestInk, interiorRidgeAlpha: interiorRidgeInk,
     faceStrokeAlpha: combinedFaceHatch,
     horizontalHatchAlpha: horizontalHatchInk,

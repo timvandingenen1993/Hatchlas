@@ -3,23 +3,34 @@
  */
 import { DEFAULT_BIOME_EDGE_NOISE_SCALE_M } from "../terrain/biomeEdgeNoise";
 import type { MountainDEMData } from "../terrain/mountainBaseDEM";
+import { deriveLocalTerrain } from "./localTerrain";
+import {
+  TILE_TERRAIN_OCEAN,
+  TILE_TERRAIN_RIVER,
+  TILE_TERRAIN_WATER,
+  type TileTerrainGpuInput,
+  type TileTerrainGpuSurface,
+} from "./tileTerrainGpu";
 import type {
   MountainDetailImageData,
   MountainRenderOptions,
   VegetationWashGrid,
 } from "./mountainDetailRenderer";
 import {
-  addVegetationWashPixel,
+  getVegetationWashRGB,
   createVegetationWashCells,
   cropVegetationWashGrid,
   finishVegetationWashGrid,
   resolveMountainBiomeWashColors,
   vegetationWashGridStride,
   buildMountainIllustrationStageInputs,
+  resolveMountainIllustrationOptions,
   renderMountainDetailDEM,
+  renderMountainDetailDEMWithCache,
   renderMountainIllustrationStageFromInputs,
   renderMountainCameraIllustrationStageFromInputs,
   getMountainPatternOptions,
+  mountainWaterOptions,
   renderMountainWaterOverlay,
   scaleWaterPresentationOptions,
   WATER_REFERENCE_LONG_EDGE,
@@ -30,13 +41,27 @@ import {
   type MountainFieldCache,
   type MountainPatternOverlay,
 } from "./mountainPatternRenderer";
-import type {
-  MountainIllustration,
-  MountainCameraIllustrationLayers,
+import {
+  renderMountainCameraLinework,
+  type MountainIllustration,
+  type MountainCameraIllustrationLayers,
 } from "./mountainIllustrationRenderer";
+import {
+  MOUNTAIN_SURFACE_LINEWORK,
+  MOUNTAIN_SURFACE_VISIBLE,
+  MOUNTAIN_SURFACE_WATER,
+  type MountainTileGpuInput,
+  type MountainTileGpuSurface,
+} from "./mountainTileGpu";
 import type { MountainIllustrationPreparedFieldSet } from "./mountainIllustrationFields";
 import type { MountainIllustrationFieldInputs } from "./mountainIllustrationFields";
-import type { RiverSpline, WaterOverlay } from "./waterRenderer";
+import {
+  paintDeepOceanWaves,
+  type RiverSpline,
+  type WaterOverlay,
+  type WaterRendererOptions,
+} from "./waterRenderer";
+import type { WaterTileGpuInput, WaterTileGpuSurface } from "./waterTileGpu";
 import type {
   MountainExportGlobalContext,
   MountainExportTile,
@@ -63,6 +88,7 @@ import {
   queryMountainPathSpatialIndex,
   type MountainPathSpatialIndex,
 } from './mountainPathSpatialIndex';
+import { packStrokePaths, unpackStrokePaths, type PackedStrokePaths } from './strokePathPacking';
 
 export interface MountainExportIllustrationPreparationRequest {
   dem: MountainDEMData;
@@ -298,6 +324,22 @@ export function getMountainExportTileDimensions(
   };
 }
 
+/** 1 where a terrain cell or one of its eight neighbours holds any ocean. */
+function oceanWithinOneCell(ocean: ArrayLike<number>, width: number, height: number): Uint8Array {
+  const near = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (ocean[y * width + x] === 0) continue;
+      const fromX = Math.max(0, x - 1);
+      const toX = Math.min(width - 1, x + 1);
+      for (let ny = Math.max(0, y - 1); ny <= Math.min(height - 1, y + 1); ny++) {
+        for (let nx = fromX; nx <= toX; nx++) near[ny * width + nx] = 1;
+      }
+    }
+  }
+  return near;
+}
+
 /**
  * The vegetation layer's biome wash grid for the whole output, from the same
  * per-pixel samples a tile takes (nearest biome and river channel, ocean
@@ -319,16 +361,56 @@ export function buildExportVegetationWashGrid(
     stride, 0, 0, Math.max(1, Math.ceil(outputWidth / stride)), Math.max(1, Math.ceil(outputHeight / stride)),
   );
   const plan = createTileSamplePlan(0, 0, outputWidth, outputHeight, outputWidth, outputHeight, dem.width, dem.height);
-  for (let y = 0; y < outputHeight; y++) {
-    const nearestRow = plan.y.nearest[y] * dem.width;
-    for (let x = 0; x < outputWidth; x++) {
-      const nearest = nearestRow + plan.x.nearest[x];
-      addVegetationWashPixel(
-        cells, colors, x, y,
-        dem.biomeType[nearest],
-        samplePlannedBilinear(oceanCoverage, dem.width, plan, x, y) >= 0.5,
-        Boolean(dem.isRiverChannel[nearest]),
-      );
+  // addVegetationWashPixel for every output pixel (67M at 8K). The cell sums
+  // are integers, so the order is free; a barrier pixel skips the ocean
+  // sample it doesn't need.
+  const cellColumn = new Uint32Array(outputWidth);
+  for (let x = 0; x < outputWidth; x++) cellColumn[x] = Math.floor(x / cells.stride) - cells.startX;
+  const washColors: Array<ReturnType<typeof getVegetationWashRGB> | undefined> = [];
+  const { red, green, blue, count, barrier } = cells;
+  const demWidth = dem.width;
+  const { biomeType, isRiverChannel } = dem;
+  // Pixels that share their terrain cell and their grid cell add the same
+  // thing, so they are added as one block. `spanStart` begins each run of
+  // such columns; only blocks near a coast look at the ocean pixel by pixel.
+  const spanStart: number[] = [];
+  for (let x = 0; x < outputWidth; x++) {
+    if (x === 0 || plan.x.nearest[x] !== plan.x.nearest[x - 1] || cellColumn[x] !== cellColumn[x - 1]) spanStart.push(x);
+  }
+  const spans = Uint32Array.from([...spanStart, outputWidth]);
+  const nearCoast = oceanWithinOneCell(oceanCoverage, demWidth, dem.height);
+  let endY = 0;
+  for (let y = 0; y < outputHeight; y = endY) {
+    const nearestY = plan.y.nearest[y];
+    const gridY = Math.floor(y / cells.stride);
+    endY = y + 1;
+    while (endY < outputHeight && plan.y.nearest[endY] === nearestY && Math.floor(endY / cells.stride) === gridY) endY++;
+    const nearestRow = nearestY * demWidth;
+    const cellRow = (gridY - cells.startY) * cells.width;
+    for (let span = 0; span < spans.length - 1; span++) {
+      const startX = spans[span];
+      const nearest = nearestRow + plan.x.nearest[startX];
+      const gridIndex = cellRow + cellColumn[startX];
+      const biome = biomeType[nearest];
+      if (biome === 0 || biome === 6 || biome === 8 || isRiverChannel[nearest]) {
+        barrier[gridIndex] = 1;
+        continue;
+      }
+      const endX = spans[span + 1];
+      let land = (endX - startX) * (endY - y);
+      if (nearCoast[nearest]) {
+        for (let py = y; py < endY; py++) {
+          for (let px = startX; px < endX; px++) {
+            if (samplePlannedBilinear(oceanCoverage, demWidth, plan, px, py) >= 0.5) land--;
+          }
+        }
+        if (land < (endX - startX) * (endY - y)) barrier[gridIndex] = 1;
+      }
+      const color = washColors[biome] ??= getVegetationWashRGB(biome, colors);
+      red[gridIndex] += color[0] * land;
+      green[gridIndex] += color[1] * land;
+      blue[gridIndex] += color[2] * land;
+      count[gridIndex] += land;
     }
   }
   return finishVegetationWashGrid(
@@ -515,8 +597,9 @@ export function buildMountainExportPattern(
   dem: MountainDEMData,
   render: MountainRenderOptions,
   profiler?: MountainProfiler,
+  fieldCache?: MountainFieldCache,
 ): MountainPatternOverlay {
-  return renderMountainPatternOverlay(dem, getMountainPatternOptions(dem, render), profiler);
+  return renderMountainPatternOverlay(dem, getMountainPatternOptions(dem, render), profiler, fieldCache);
 }
 
 function ensureMountainExportPattern(context: MountainExportGlobalContext): MountainPatternOverlay {
@@ -595,29 +678,25 @@ function addMountainPatternRequests(
   };
 }
 
-/**
- * The global mountain pattern on the region at `x`, `y` (its samples in
- * `slots`): the rasters from the samples, the paths moved into region pixels.
- */
-function mapMountainPatternToExportTileFromSamples(
+type MountainPathRegion = { x: number; y: number; width: number; height: number; support: number };
+
+/** Global pattern paths in the pixels of the region at `x`, `y`: those near `pathRegion`, or all of them. */
+function packMountainPatternPaths(
   context: MountainExportGlobalContext,
+  paths: MountainPatternOverlay['paths'],
   x: number, y: number,
-  samples: readonly ExportFieldSample[],
-  slots: MountainPatternSlots,
-  pathRegion?: { x: number; y: number; width: number; height: number; support: number },
-): MountainPatternOverlay {
+  pathRegion?: MountainPathRegion,
+): PackedStrokePaths | undefined {
   const dem = context.dem;
-  const pattern = ensureMountainExportPattern(context);
-  const mappingStop = context.profiler?.begin('export mountain pattern tile mapping');
   const scaleX = (context.outputWidth - 1) / Math.max(1, dem.width - 1);
   const scaleY = (context.outputHeight - 1) / Math.max(1, dem.height - 1);
   const scale = Math.min(context.outputWidth / dem.width, context.outputHeight / dem.height);
-  let selectedPaths = pattern.paths;
-  if (pathRegion && pattern.paths) {
+  let selectedPaths = paths;
+  if (pathRegion && paths) {
     let pathIndex = exportMountainPathIndexes.get(context);
-    if (!pathIndex || pathIndex.paths !== pattern.paths) {
+    if (!pathIndex || pathIndex.paths !== paths) {
       pathIndex = createMountainPathSpatialIndex(
-        pattern.paths, dem.width, dem.height, context.outputWidth, context.outputHeight,
+        paths, dem.width, dem.height, context.outputWidth, context.outputHeight,
       );
       exportMountainPathIndexes.set(context, pathIndex);
     }
@@ -635,6 +714,29 @@ function mapMountainPatternToExportTileFromSamples(
     context.profiler?.recordMetric('mountain paths selected', query.paths.length, 'paths');
     context.profiler?.recordMetric('mountain path points selected', query.selectedPoints, 'points');
   }
+  return selectedPaths && packStrokePaths(selectedPaths, scaleX, scaleY, x, y, scale);
+}
+
+function mapMountainPatternPaths(
+  ...input: Parameters<typeof packMountainPatternPaths>
+): MountainPatternOverlay['paths'] {
+  const packed = packMountainPatternPaths(...input);
+  return packed && unpackStrokePaths(packed);
+}
+
+/**
+ * The global mountain pattern on the region at `x`, `y` (its samples in
+ * `slots`): the rasters from the samples, the paths moved into region pixels.
+ */
+function mapMountainPatternToExportTileFromSamples(
+  context: MountainExportGlobalContext,
+  x: number, y: number,
+  samples: readonly ExportFieldSample[],
+  slots: MountainPatternSlots,
+  pathRegion?: MountainPathRegion,
+): MountainPatternOverlay {
+  const pattern = ensureMountainExportPattern(context);
+  const mappingStop = context.profiler?.begin('export mountain pattern tile mapping');
   const float = (slot: number) => samples[slot] as Float32Array;
   // Bytes round the float32 sample, as the pattern mapping always did.
   const byte = (slot: number) => {
@@ -651,16 +753,8 @@ function mapMountainPatternToExportTileFromSamples(
     ink: byte(slots.ink),
     ridgeInk: slots.ridgeInk !== undefined ? byte(slots.ridgeInk) : undefined,
     surfaceElevation: float(slots.surfaceElevation),
-    paths: selectedPaths?.map(path => ({
-      ...path,
-      width: path.width * scale,
-      points: path.points.map(point => ({ x: point.x * scaleX - x, y: point.y * scaleY - y })),
-    })),
-    cameraRidgePaths: pathRegion ? undefined : pattern.cameraRidgePaths?.map(path => ({
-      ...path,
-      width: path.width * scale,
-      points: path.points.map(point => ({ x: point.x * scaleX - x, y: point.y * scaleY - y })),
-    })),
+    paths: mapMountainPatternPaths(context, pattern.paths, x, y, pathRegion),
+    cameraRidgePaths: pathRegion ? undefined : mapMountainPatternPaths(context, pattern.cameraRidgePaths, x, y),
   };
   mappingStop?.();
   return mapped;
@@ -756,74 +850,6 @@ function deriveLocalSlope(
     }
   }
   return slopeDeg;
-}
-
-function deriveLocalTerrain(
-  elevation: Float32Array,
-  width: number,
-  height: number,
-  dxMeters: number,
-  dyMeters: number,
-  options: MountainRenderOptions,
-): Pick<MountainDEMData, "slopeDeg" | "aspectDeg" | "normals" | "hillshade" | "ambientOcclusion" | "curvature" | "tpi"> {
-  const slopeDeg = new Float32Array(elevation.length);
-  const aspectDeg = new Float32Array(elevation.length);
-  const normals = new Float32Array(elevation.length * 3);
-  const hillshade = new Float32Array(elevation.length);
-  const ambientOcclusion = new Float32Array(elevation.length);
-  const curvature = new Float32Array(elevation.length);
-  const tpi = new Float32Array(elevation.length);
-  const verticalExaggeration = options.verticalExaggeration ?? 1;
-  const sunAzimuth = ((options.sunAzimuthDeg ?? 315) * Math.PI) / 180;
-  const sunAltitude = ((options.sunAltitudeDeg ?? 45) * Math.PI) / 180;
-  const sun1 = [Math.sin(sunAzimuth) * Math.cos(sunAltitude), -Math.cos(sunAzimuth) * Math.cos(sunAltitude), Math.sin(sunAltitude)];
-  const sun2Azimuth = sunAzimuth + Math.PI / 2;
-  const sun2Altitude = (Math.max(10, (options.sunAltitudeDeg ?? 45) - 15) * Math.PI) / 180;
-  const sun2 = [Math.sin(sun2Azimuth) * Math.cos(sun2Altitude), -Math.cos(sun2Azimuth) * Math.cos(sun2Altitude), Math.sin(sun2Altitude)];
-
-  for (let y = 0; y < height; y++) {
-    const yPrev = Math.max(0, y - 1);
-    const yNext = Math.min(height - 1, y + 1);
-    for (let x = 0; x < width; x++) {
-      const xPrev = Math.max(0, x - 1);
-      const xNext = Math.min(width - 1, x + 1);
-      const index = y * width + x;
-      const zC = elevation[index];
-      const zNW = elevation[yPrev * width + xPrev];
-      const zN = elevation[yPrev * width + x];
-      const zNE = elevation[yPrev * width + xNext];
-      const zW = elevation[y * width + xPrev];
-      const zE = elevation[y * width + xNext];
-      const zSW = elevation[yNext * width + xPrev];
-      const zS = elevation[yNext * width + x];
-      const zSE = elevation[yNext * width + xNext];
-      const dzdx = (zNE + 2 * zE + zSE - zNW - 2 * zW - zSW) / (8 * dxMeters);
-      const dzdy = (zSW + 2 * zS + zSE - zNW - 2 * zN - zNE) / (8 * dyMeters);
-      const ex = dzdx * verticalExaggeration;
-      const ey = dzdy * verticalExaggeration;
-      const length = Math.sqrt(ex * ex + ey * ey + 1);
-      const nx = -ex / length;
-      const ny = -ey / length;
-      const nz = 1 / length;
-      normals[index * 3] = nx;
-      normals[index * 3 + 1] = ny;
-      normals[index * 3 + 2] = nz;
-      const gradient = Math.sqrt(dzdx * dzdx + dzdy * dzdy);
-      slopeDeg[index] = Math.atan(gradient) * (180 / Math.PI);
-      let aspect = Math.atan2(dzdx, -dzdy) * (180 / Math.PI);
-      if (aspect < 0) aspect += 360;
-      aspectDeg[index] = aspect;
-      const dot1 = Math.max(0, nx * sun1[0] + ny * sun1[1] + nz * sun1[2]);
-      const dot2 = Math.max(0, nx * sun2[0] + ny * sun2[1] + nz * sun2[2]);
-      hillshade[index] = Math.max(0, Math.min(1, 0.22 + 0.65 * Math.pow(dot1, 0.95) + 0.13 * dot2));
-      const average = (zNW + zN + zNE + zW + zE + zSW + zS + zSE) / 8;
-      const elevationDifference = zC - average;
-      ambientOcclusion[index] = Math.max(0.1, Math.min(1, 0.4 + 0.6 / (1 + Math.exp(-elevationDifference / 40))));
-      curvature[index] = (zN + zS + zW + zE - 4 * zC) / (dxMeters * dxMeters);
-      tpi[index] = elevationDifference;
-    }
-  }
-  return { slopeDeg, aspectDeg, normals, hillshade, ambientOcclusion, curvature, tpi };
 }
 
 type NumericTileField = Float32Array | Uint8Array | Uint8ClampedArray | Int8Array;
@@ -991,6 +1017,26 @@ export interface PreparedDetailFrame {
  * touches the multi-GB export context, so it can be posted to another worker
  * whatever the size of the export.
  */
+type PreparedMountainStage =
+  | {
+    surface?: undefined;
+    mappedSlopeDeg: Float32Array;
+    mappedSnowTransport: MountainRenderOptions["snowTransportOverride"];
+    mountainPattern: MountainPatternOverlay;
+  }
+  | { surface: MountainTileGpuSurface; paths?: PackedStrokePaths };
+
+/** A tile's water from the GPU chain (waterTileGpu.ts), which leaves the deep-ocean waves to the renderer. */
+interface PreparedTileWater {
+  surface: WaterTileGpuSurface;
+  /** Origin of the surface within the wave region. */
+  cropX: number;
+  cropY: number;
+  waveWidth: number;
+  waveHeight: number;
+  options: WaterRendererOptions;
+}
+
 export interface PreparedMountainExportTile {
   tile: MountainExportTile;
   dimensions: MountainExportTileDimensions;
@@ -1005,6 +1051,8 @@ export interface PreparedMountainExportTile {
    * worker that prepares every tile.
    */
   localTerrainPending?: boolean;
+  /** The GPU's packed terrain, which the renderer unpacks into `tileDem`. */
+  terrainSurface?: TileTerrainGpuSurface;
   renderOptions?: MountainRenderOptions;
   oceanDistanceToCoastMax?: number;
   /** Illustrated tiles only. */
@@ -1013,11 +1061,12 @@ export interface PreparedMountainExportTile {
     mountainY: number;
     mountainWidth: number;
     mountainHeight: number;
-    mappedSlopeDeg: Float32Array;
-    mappedSnowTransport: MountainRenderOptions["snowTransportOverride"];
-    mountainPattern: MountainPatternOverlay;
+    /** The stage's inputs, or its surface when the GPU chain already shaded it. */
+    stage: PreparedMountainStage;
     cameraTile: boolean;
     frames: PreparedDetailFrame[];
+    /** Replaces the wave frame when the GPU chain built the water. */
+    water?: PreparedTileWater;
   };
 }
 
@@ -1151,8 +1200,9 @@ interface MountainExportTileSamplingPlan {
   illustration?: {
     mountain: SampleRect;
     snow?: { roughness: number; windShelter: number; windLoading: number; slopeBreak: number };
-    slopeDeg: number;
-    pattern: MountainPatternSlots;
+    /** Absent when the GPU chain samples the mountain region itself. */
+    slopeDeg?: number;
+    pattern?: MountainPatternSlots;
     frames: Array<{
       waterOnly: boolean;
       frame: SampleRect & { offsetX: number; offsetY: number };
@@ -1186,14 +1236,19 @@ interface WaterTerrainSlots extends SurfaceSlots {
   lakeDepthM?: number;
 }
 
+/** Which layers of a tile the GPU chains take, so their fields need no readback. */
+interface TileLayersOnGpu {
+  mountain: boolean;
+  water: boolean;
+}
+
 function planMountainExportTileSampling(
   context: MountainExportGlobalContext,
   tile: MountainExportTile,
+  { mountain: mountainOnGpu, water: waterOnGpu }: TileLayersOnGpu = { mountain: false, water: false },
 ): MountainExportTileSamplingPlan {
   const global = context.dem;
   const source = context.source;
-  const outputWidth = context.outputWidth;
-  const outputHeight = context.outputHeight;
   const dimensions = getMountainExportTileDimensions(context, tile);
   const {
     presentationScale,
@@ -1258,8 +1313,8 @@ function planMountainExportTileSampling(
   });
   const terrain: MountainExportTileSamplingPlan["terrain"] = {
     ...addSurface(tileRect),
-    openOcean: context.openOceanMask ? add(context.openOceanMask, tileRect) : undefined,
-    oceanDistance: context.oceanDistanceToCoast
+    openOcean: context.openOceanMask && !waterOnGpu ? add(context.openOceanMask, tileRect) : undefined,
+    oceanDistance: context.oceanDistanceToCoast && !waterOnGpu
       ? add(context.oceanDistanceToCoast, tileRect, { scale: presentationScale })
       : undefined,
     float: {
@@ -1287,7 +1342,7 @@ function planMountainExportTileSampling(
     // crisp at the tile's resolution.
     siltDepth: global.siltDepth ? add(global.siltDepth, tileRect) : undefined,
     siltCreaseDepth: global.siltCreaseDepth ? add(global.siltCreaseDepth, tileRect) : undefined,
-    lakeDepthM: global.lakeDepthM ? add(global.lakeDepthM, tileRect) : undefined,
+    lakeDepthM: global.lakeDepthM && !waterOnGpu ? add(global.lakeDepthM, tileRect) : undefined,
   };
   const plan: MountainExportTileSamplingPlan = { dimensions, requests, terrain };
   if (!illustrated) {
@@ -1308,28 +1363,19 @@ function planMountainExportTileSampling(
     width: Math.min(tileX + width, tile.x + tile.width + mountainSupport) - mountainX,
     height: Math.min(tileY + height, tile.y + tile.height + mountainSupport) - mountainY,
   };
-  // The compositor frame: the core plus `halo` pixels, clipped to the output.
   const detailFrame = (halo: number) => {
-    const x = Math.max(0, tile.x - halo);
-    const y = Math.max(0, tile.y - halo);
-    return {
-      x,
-      y,
-      width: Math.min(outputWidth, tile.x + tile.width + halo) - x,
-      height: Math.min(outputHeight, tile.y + tile.height + halo) - y,
-      offsetX: x - tileX,
-      offsetY: y - tileY,
-    };
+    const rect = tileFrameRect(context, tile, halo);
+    return { ...rect, offsetX: rect.x - tileX, offsetY: rect.y - tileY };
   };
   // Ocean waves reach far beyond every other halo, so the compositor runs on
   // a smaller frame and takes the overlay computed on the wave-sized frame.
-  const splitWaveFrame = compositeHalo < detailHalo;
+  const splitWaveFrame = compositeHalo < detailHalo && !waterOnGpu;
   const frameHalos = splitWaveFrame
     ? [{ halo: compositeHalo, waterOnly: false }, { halo: detailHalo, waterOnly: true }]
-    : [{ halo: detailHalo, waterOnly: false }];
+    : [{ halo: compositeHalo, waterOnly: false }];
   plan.illustration = {
     mountain,
-    snow: context.snowTransport
+    snow: context.snowTransport && !mountainOnGpu
       ? {
           roughness: add(context.snowTransport.roughness, mountain),
           windShelter: add(context.snowTransport.windShelter, mountain),
@@ -1337,8 +1383,8 @@ function planMountainExportTileSampling(
           slopeBreak: add(context.snowTransport.slopeBreak, mountain),
         }
       : undefined,
-    slopeDeg: add(global.slopeDeg, mountain),
-    pattern: addMountainPatternRequests(context, (field) => add(field, mountain)),
+    slopeDeg: mountainOnGpu ? undefined : add(global.slopeDeg, mountain),
+    pattern: mountainOnGpu ? undefined : addMountainPatternRequests(context, (field) => add(field, mountain)),
     frames: frameHalos.map(({ halo, waterOnly }) => {
       const frame = detailFrame(halo);
       // A wave frame reaching past the tile terrain samples the water
@@ -1382,6 +1428,232 @@ function planMountainExportTileSampling(
   return plan;
 }
 
+/** The tile's core plus `halo` pixels, clipped to the output. */
+function tileFrameRect(context: MountainExportGlobalContext, tile: MountainExportTile, halo: number): SampleRect {
+  const x = Math.max(0, tile.x - halo);
+  const y = Math.max(0, tile.y - halo);
+  return {
+    x,
+    y,
+    width: Math.min(context.outputWidth, tile.x + tile.width + halo) - x,
+    height: Math.min(context.outputHeight, tile.y + tile.height + halo) - y,
+  };
+}
+
+/**
+ * The water of a tile as input for the GPU chain (waterTileGpu.ts), or
+ * undefined where the chain does not apply: it covers what the vegetation
+ * layer's compositor reads, from the export's own global ocean fields.
+ */
+function planWaterTileGpu(
+  context: MountainExportGlobalContext,
+  tile: MountainExportTile,
+  plan: MountainExportTileSamplingPlan,
+): WaterTileGpuInput | undefined {
+  const global = context.dem;
+  const { render, openOceanMask, oceanDistanceToCoast } = context;
+  const { dimensions } = plan;
+  const poolCoverage = global.wetlandPoolMask
+    ? global.wetlandPoolCoverage?.length === global.elevation.length
+      ? global.wetlandPoolCoverage
+      : global.wetlandPoolMask
+    : undefined;
+  if (!plan.illustration || render.fullTerrainCameraElevationDeg === undefined
+    || render.layer !== "vegetation_patterns" || !render.showRivers
+    || render.showWaterDetails === false || render.showOceanDetails === false
+    // The erosion overlay normalises by the depth found in the wave frame's terrain.
+    || (render.erosionOverlayOpacity ?? 0) > 0
+    || !openOceanMask || !oceanDistanceToCoast
+    // Without a pool mask the CPU path generates pools in wetlands.
+    || (!poolCoverage && global.biomeType.includes(7))) return undefined;
+  const frame = tileFrameRect(context, tile, dimensions.detailHalo);
+  const { x, y, width, height } = plan.illustration.frames[0].frame;
+  const field = (
+    source: ArrayLike<number>, options: Partial<ExportFieldSampleRequest> = {},
+  ): ExportFieldSampleRequest => ({
+    source, sourceWidth: global.width, sourceHeight: global.height, ...frame, ...options,
+  });
+  return {
+    frame,
+    crop: { x, y, width, height },
+    fields: {
+      ocean: field(context.oceanMaskCoverage ?? global.isOcean),
+      river: field(global.isRiverChannel, { nearest: true }),
+      area: field(global.rainfallWeightedAreaKm2),
+      biome: field(global.biomeType, { nearest: true }),
+      pool: poolCoverage && field(poolCoverage),
+      lake: global.lakeDepthM && field(global.lakeDepthM),
+      open: field(openOceanMask),
+      coast: field(oceanDistanceToCoast, { scale: dimensions.presentationScale }),
+    },
+    riverSplines: createMappedRiverSplines(
+      context.riverSplines, global.width, global.height, context.outputWidth, context.outputHeight,
+      frame.x, frame.y, frame.width, frame.height,
+    ) ?? [],
+    outputWidth: context.outputWidth,
+    outputHeight: context.outputHeight,
+    dxMeters: (global.domainWidthKm * 1000) / context.outputWidth,
+    dyMeters: (global.domainHeightKm * 1000) / context.outputHeight,
+    options: mountainWaterOptions({
+      ...exportTileRenderOptions(context, dimensions),
+      oceanCoordinateOffsetX: frame.x,
+      oceanCoordinateOffsetY: frame.y,
+      wetlandPuddleCoordinateOffsetX: frame.x,
+      wetlandPuddleCoordinateOffsetY: frame.y,
+      waterPaintWindow: {
+        x0: tile.x - frame.x,
+        y0: tile.y - frame.y,
+        x1: tile.x - frame.x + tile.width,
+        y1: tile.y - frame.y + tile.height,
+      },
+    }),
+    skipWaves: dimensions.halos.oceanWave === 0,
+  };
+}
+
+/**
+ * What a helper still reads of a tile's terrain once the mountain and the
+ * water come from their chains, over the compositor's frame.
+ */
+function planTileTerrainGpu(
+  context: MountainExportGlobalContext,
+  plan: MountainExportTileSamplingPlan,
+): TileTerrainGpuInput {
+  const global = context.dem;
+  const { source } = context;
+  const { x, y, width, height } = plan.illustration!.frames[0].frame;
+  const field = (
+    values: ArrayLike<number>, options: Partial<ExportFieldSampleRequest> = {},
+  ): ExportFieldSampleRequest => ({
+    source: values, sourceWidth: global.width, sourceHeight: global.height, x, y, width, height, ...options,
+  });
+  const optional = (values: ArrayLike<number> | undefined) => values && field(values);
+  const coverage = (mask: Uint8Array | undefined, values: Float32Array | undefined) => (
+    optional(mask && (values?.length === global.elevation.length ? values : mask)));
+  return {
+    frame: { x, y, width, height },
+    fields: {
+      ocean: field(context.oceanMaskCoverage ?? global.isOcean),
+      sourceNorm: field(source.luminance, { sourceWidth: source.width, sourceHeight: source.height }),
+      erosion: field(global.erosionDepthM),
+      globalElevation: field(global.elevation),
+      river: field(global.isRiverChannel, { nearest: true }),
+      biome: field(global.biomeType, { nearest: true }),
+      solar: field(global.solarInsolation),
+      pool: coverage(global.wetlandPoolMask, global.wetlandPoolCoverage),
+      visualWater: coverage(global.visualWaterMask, global.visualWaterCoverage),
+      waterDistance: optional(context.vegetationWaterDistance),
+      siltDepth: optional(global.siltDepth),
+      siltCreaseDepth: optional(global.siltCreaseDepth),
+    },
+    outputWidth: context.outputWidth,
+    outputHeight: context.outputHeight,
+    minElevationM: global.minElevationM,
+    maxElevationM: global.maxElevationM,
+  };
+}
+
+/** The plan of a tile whose terrain covers the compositor's frame alone. */
+function compositeFramePlan(plan: MountainExportTileSamplingPlan): MountainExportTileSamplingPlan {
+  const { x, y, width, height } = plan.illustration!.frames[0].frame;
+  return {
+    ...plan,
+    dimensions: { ...plan.dimensions, x, y, width, height },
+    illustration: {
+      ...plan.illustration!,
+      frames: [{ waterOnly: false, frame: { x, y, width, height, offsetX: 0, offsetY: 0 } }],
+    },
+  };
+}
+
+/**
+ * The mountain layer of a tile as input for the GPU chain (mountainTileGpu.ts),
+ * or undefined where the chain does not apply: it covers the straight-down
+ * view of camera exports with the export's global snow transport.
+ */
+function planMountainTileGpu(
+  context: MountainExportGlobalContext,
+  plan: MountainExportTileSamplingPlan,
+): MountainTileGpuInput | undefined {
+  const global = context.dem;
+  const { dimensions, requests, terrain } = plan;
+  const snow = context.snowTransport;
+  if (!plan.illustration || !snow || context.render.fullTerrainCameraElevationDeg === undefined
+    || mountainExportLiftEnabled(context)) return undefined;
+  const region = plan.illustration.mountain;
+  const field = (
+    source: ArrayLike<number>, options: Partial<ExportFieldSampleRequest> = {},
+  ): ExportFieldSampleRequest => ({
+    source, sourceWidth: global.width, sourceHeight: global.height, ...region, ...options,
+  });
+  const patternRequests: ExportFieldSampleRequest[] = [];
+  const pattern = addMountainPatternRequests(context, source => patternRequests.push(field(source)) - 1);
+  const dxMeters = (global.domainWidthKm * 1000) / context.outputWidth;
+  const dyMeters = (global.domainHeightKm * 1000) / context.outputHeight;
+  const stageOptions = mountainStageOptions(exportTileRenderOptions(context, dimensions), region.x, region.y);
+  return {
+    region,
+    tile: { x: dimensions.x, y: dimensions.y, width: dimensions.width, height: dimensions.height },
+    regionFields: {
+      precipitation: field(global.precipitationMmYr),
+      temperature: field(global.temperatureC),
+      solar: field(global.solarInsolation),
+      slope: field(global.slopeDeg),
+      biome: field(global.biomeType, { nearest: true }),
+      river: field(global.isRiverChannel, { nearest: true }),
+      flow: field(global.flowDirection, { nearest: true }),
+      roughness: field(snow.roughness),
+      windShelter: field(snow.windShelter),
+      windLoading: field(snow.windLoading),
+      slopeBreak: field(snow.slopeBreak),
+      coverage: patternRequests[pattern.coverage],
+      linework: patternRequests[pattern.lineworkCoverage],
+      patternSnow: patternRequests[pattern.snow],
+      patternWash: patternRequests[pattern.wash],
+      ink: patternRequests[pattern.ink],
+      ridgeInk: patternRequests[pattern.ridgeInk ?? pattern.ink],
+      surface: patternRequests[pattern.surfaceElevation],
+    },
+    surfaceFields: {
+      ocean: requests[terrain.oceanCoverage],
+      sourceNorm: requests[terrain.sourceNorm],
+      erosion: requests[terrain.erosion],
+      globalElevation: requests[terrain.globalElevation],
+      visualWater: terrain.visualCoverage !== undefined ? requests[terrain.visualCoverage] : undefined,
+    },
+    outputWidth: context.outputWidth,
+    outputHeight: context.outputHeight,
+    minElevationM: global.minElevationM,
+    maxElevationM: global.maxElevationM,
+    dxMeters,
+    dyMeters,
+    options: mountainStageIllustrationOptions(stageOptions, region.width, dxMeters, dyMeters),
+  };
+}
+
+/** The mountain stage's render options: world-anchored grain and noise follow the region's own origin. */
+function mountainStageOptions(options: MountainRenderOptions, x: number, y: number): MountainRenderOptions {
+  return {
+    ...options,
+    oceanCoordinateOffsetX: x,
+    oceanCoordinateOffsetY: y,
+    textureCoordinateOffsetX: x,
+    textureCoordinateOffsetY: y,
+    wetlandPuddleCoordinateOffsetX: x,
+    wetlandPuddleCoordinateOffsetY: y,
+    vegetation: options.vegetation
+      ? { ...options.vegetation, coordinateOffsetX: x, coordinateOffsetY: y }
+      : undefined,
+  };
+}
+
+function mountainStageIllustrationOptions(
+  stageOptions: MountainRenderOptions, width: number, dxMeters: number, dyMeters: number,
+) {
+  const patternOptions = getMountainPatternOptions({ width, dxMeters, dyMeters }, stageOptions);
+  return resolveMountainIllustrationOptions(patternOptions, stageOptions).illustrationOptions;
+}
+
 /**
  * First half of rendering a tile: samples the global export context into
  * tile-sized terrain, vector and pattern inputs.
@@ -1402,23 +1674,80 @@ export function prepareMountainExportTile(
   return prepared;
 }
 
+/** The layers a tile's preparation may finish on the GPU. Each returns undefined to leave its layer to the renderer. */
+export interface MountainExportTileChains {
+  mountain?: (input: MountainTileGpuInput) => Promise<MountainTileGpuSurface | undefined>;
+  water?: (input: WaterTileGpuInput) => Promise<WaterTileGpuSurface | undefined>;
+  /** Used with both layers: the rest of the tile's terrain. */
+  terrain?: (input: TileTerrainGpuInput) => Promise<TileTerrainGpuSurface | undefined>;
+}
+
 /**
  * `prepareMountainExportTile` with the field sampling done by `sampler`
- * (the GPU sampler in exports). Everything after sampling is shared.
+ * (the GPU sampler in exports) and whole layers by `chains`. Everything after
+ * that is shared.
  */
 export async function prepareMountainExportTileWithSampler(
   context: MountainExportGlobalContext,
   tile: MountainExportTile,
   sampler: ExportFieldSampler,
+  chains: MountainExportTileChains = {},
 ): Promise<PreparedMountainExportTile> {
-  const plan = planMountainExportTileSampling(context, tile);
+  const wanted: TileLayersOnGpu = { mountain: chains.mountain !== undefined, water: chains.water !== undefined };
+  let plan = planMountainExportTileSampling(context, tile, wanted);
+  const mountainInput = wanted.mountain ? planMountainTileGpu(context, plan) : undefined;
+  const waterInput = wanted.water ? planWaterTileGpu(context, tile, plan) : undefined;
+  const planned: TileLayersOnGpu = { mountain: mountainInput !== undefined, water: waterInput !== undefined };
+  if (planned.mountain !== wanted.mountain || planned.water !== wanted.water) {
+    plan = planMountainExportTileSampling(context, tile, planned);
+  }
   logMountainExportTile(context, tile, plan.dimensions);
   context.onTileStage?.("Sampling tile terrain on the GPU");
   const samplingStarted = performance.now();
-  const samples = await sampler(plan.requests, context.outputWidth, context.outputHeight);
+  // All run on the same GPU queue; the layers are built while the terrain
+  // samples are copied out. Settle every one, so a failing one never leaves
+  // the others in flight.
+  const terrainInput = mountainInput && waterInput && chains.terrain ? planTileTerrainGpu(context, plan) : undefined;
+  const [sampled, mountain, water, terrain] = await Promise.allSettled([
+    terrainInput ? undefined : sampler(plan.requests, context.outputWidth, context.outputHeight),
+    mountainInput && chains.mountain!(mountainInput),
+    waterInput && chains.water!(waterInput),
+    terrainInput && chains.terrain!(terrainInput),
+  ]);
+  if (sampled.status === "rejected") throw sampled.reason;
+  if (mountain.status === "rejected") throw mountain.reason;
+  if (water.status === "rejected") throw water.reason;
+  if (terrain.status === "rejected") throw terrain.reason;
   context.profiler?.recordExternalStage("export tile GPU field sampling", performance.now() - samplingStarted);
+  // A chain declined: prepare the tile again with the inputs the helper's
+  // CPU stage needs for that layer.
+  const declined = {
+    mountain: mountainInput && !mountain.value,
+    water: waterInput && !water.value,
+    terrain: terrainInput && !terrain.value,
+  };
+  if (declined.mountain || declined.water || declined.terrain) {
+    return prepareMountainExportTileWithSampler(context, tile, sampler, {
+      mountain: declined.mountain ? undefined : chains.mountain,
+      water: declined.water ? undefined : chains.water,
+      terrain: declined.terrain ? undefined : chains.terrain,
+    });
+  }
   const preparationStop = context.profiler?.begin("export tile preparation");
-  const prepared = finishMountainExportTile(context, tile, plan, samples);
+  const prepared = terrain.value
+    ? finishMountainExportTile(context, tile, compositeFramePlan(plan), [], mountain.value, terrain.value)
+    : finishMountainExportTile(context, tile, plan, sampled.value!, mountain.value);
+  if (waterInput && water.value) {
+    const { frame, crop, options } = waterInput;
+    prepared.illustration!.water = {
+      surface: water.value,
+      cropX: crop.x - frame.x,
+      cropY: crop.y - frame.y,
+      waveWidth: frame.width,
+      waveHeight: frame.height,
+      options,
+    };
+  }
   preparationStop?.();
   return prepared;
 }
@@ -1625,44 +1954,91 @@ function composeWaterFrameTerrain(
   };
 }
 
-/** Second step of tile preparation: builds the tile DEM and maps vectors from the samples. */
-function finishMountainExportTile(
+/** A tile's render options, without the fields sampled or mapped for it. */
+function exportTileRenderOptions(
   context: MountainExportGlobalContext,
-  tile: MountainExportTile,
-  plan: MountainExportTileSamplingPlan,
-  samples: readonly ExportFieldSample[],
-): PreparedMountainExportTile {
+  dimensions: MountainExportTileDimensions,
+): MountainRenderOptions {
   const global = context.dem;
-  const outputWidth = context.outputWidth;
-  const outputHeight = context.outputHeight;
-  const { dimensions, terrain } = plan;
-  const {
-    presentationScale,
-    waterScale,
-    illustrated,
-    x: tileX,
-    y: tileY,
-    width,
-    height,
-  } = dimensions;
-  const total = width * height;
-  const terrainPreparationStop = context.profiler?.begin('export tile terrain preparation');
+  const { outputWidth, outputHeight } = context;
+  const { presentationScale, waterScale, illustrated, x: tileX, y: tileY } = dimensions;
+  // Presentation controls are authored in preview pixels. Scale physical
+  // stroke/radius/mark lengths and adjust density so the same visual spacing
+  // survives at the output resolution; counts, smoothing passes, and material
+  // UV scale remain resolution-independent.
+  const forestOutputScale = presentationScale *
+    (Math.max(global.width, global.height) / FOREST_REFERENCE_LONG_EDGE);
+  return {
+    ...context.render,
+    deferFullTerrainCamera: context.render.fullTerrainCameraElevationDeg !== undefined,
+    vegetation: context.render.vegetation || illustrated
+      ? {
+          ...context.render.vegetation,
+          // Geometry is already mapped globally; only the raster dash cadence
+          // still needs the presentation scale at export resolution.
+          patternScale:
+            (context.render.vegetation?.patternScale ?? 1) * presentationScale,
+          coordinateOffsetX: tileX,
+          coordinateOffsetY: tileY,
+          coordinateStride: outputWidth,
+          coordinateHeight: outputHeight,
+          coordinateSourceWidth: global.width,
+          coordinateSourceHeight: global.height,
+          coordinatePatternScale: context.render.vegetation?.patternScale ?? 1,
+          // Keep charcoal, shadows, and texture marks at the same map-relative
+          // size as the 2048px live preview.
+          forestRenderScale: forestOutputScale,
+        }
+      : undefined,
+    ...scaleWaterPresentationOptions(context.render, waterScale),
+    mountainPatternPixelScale: presentationScale,
+    oceanCoordinateOffsetX: tileX,
+    oceanCoordinateOffsetY: tileY,
+    oceanCoordinateStride: outputWidth,
+    distanceSmoothingIterations: 0,
+    effectiveDistanceSmoothingIterations: 0,
+    oceanDistanceNormalizationMax: context.oceanDistanceToCoastMax
+      ? context.oceanDistanceToCoastMax * presentationScale
+      : undefined,
+    textureCoordinateOffsetX: tileX,
+    textureCoordinateOffsetY: tileY,
+    textureCoordinateDomainWidth: outputWidth,
+    textureCoordinateDomainHeight: outputHeight,
+    wetlandPuddleCoordinateOffsetX: tileX,
+    wetlandPuddleCoordinateOffsetY: tileY,
+    wetlandPuddleCoordinateDomainWidth: outputWidth,
+    wetlandPuddleCoordinateDomainHeight: outputHeight,
+  };
+}
+
+type TileTerrainFields = Omit<MountainDEMData, keyof ReturnType<typeof deriveLocalTerrain>
+  | "width" | "height" | "domainWidthKm" | "domainHeightKm" | "dxMeters" | "dyMeters"
+  | "biomeRegionScaleKm" | "biomeEdgeNoiseScaleM" | "biomeEdgeStrength"
+  | "minElevationM" | "maxElevationM" | "oceanSurfaceElevationM">
+  & { oceanMaskCoverage: Float32Array; oceanDistanceToCoast?: Float32Array; openOceanMask?: Float32Array };
+
+/** The tile DEM's fields from its samples, with the ocean fields the renderer takes as overrides. */
+function sampledTileTerrain(
+  global: MountainDEMData,
+  total: number,
+  samples: readonly ExportFieldSample[],
+  terrain: MountainExportTileSamplingPlan["terrain"],
+): TileTerrainFields {
   const float = (index: number): Float32Array => sampledOrEmpty(samples, index, Float32Array);
   const bytes = (index: number): Uint8Array => sampledOrEmpty(samples, index, Uint8Array);
   const {
-    elevation,
-    normalizedElevation,
-    isOcean,
-    oceanMaskCoverage,
-    erosionDepthM,
     wetlandPoolMask,
     wetlandPoolCoverage,
     visualWaterMask,
     visualWaterCoverage,
+    ...surface
   } = composeTileSurface(global, total, samples, terrain);
-  const oceanDistanceToCoast = terrain.oceanDistance !== undefined ? float(terrain.oceanDistance) : undefined;
-  const openOceanMask = terrain.openOcean !== undefined ? float(terrain.openOcean) : undefined;
-  const arrays = {
+  return {
+    ...surface,
+    ...(wetlandPoolMask && wetlandPoolCoverage ? { wetlandPoolMask, wetlandPoolCoverage } : {}),
+    ...(visualWaterMask && visualWaterCoverage ? { visualWaterMask, visualWaterCoverage } : {}),
+    oceanDistanceToCoast: terrain.oceanDistance !== undefined ? float(terrain.oceanDistance) : undefined,
+    openOceanMask: terrain.openOcean !== undefined ? float(terrain.openOcean) : undefined,
     precipitationMmYr: float(terrain.float.precipitationMmYr),
     rainfallWeightedAreaKm2: float(terrain.float.rainfallWeightedAreaKm2),
     runoffDepthMmYr: float(terrain.float.runoffDepthMmYr),
@@ -1670,7 +2046,6 @@ function finishMountainExportTile(
     flowAccumulation: float(terrain.float.flowAccumulation),
     drainageAreaKm2: float(terrain.float.drainageAreaKm2),
     waterDepthM: float(terrain.float.waterDepthM),
-    erosionDepthM,
     solarInsolation: float(terrain.float.solarInsolation),
     temperatureC: float(terrain.float.temperatureC),
     biomeType: bytes(terrain.byte.biomeType),
@@ -1681,12 +2056,96 @@ function finishMountainExportTile(
     riverMouthMask: bytes(terrain.byte.riverMouthMask),
     riverMouthAreaKm2: float(terrain.float.riverMouthAreaKm2),
     flowDirection: sampledOrEmpty(samples, terrain.flowDirection, Int8Array),
+    siltDepth: terrain.siltDepth !== undefined ? float(terrain.siltDepth) : undefined,
+    siltCreaseDepth: terrain.siltCreaseDepth !== undefined ? float(terrain.siltCreaseDepth) : undefined,
+    lakeDepthM: terrain.lakeDepthM !== undefined ? float(terrain.lakeDepthM) : undefined,
   };
+}
+
+/** Fields the GPU leaves out or packs; the helper unpacks those it reads (unpackTileTerrain). */
+function emptyTileTerrain(): TileTerrainFields {
+  const floats = new Float32Array(0);
+  const bytes = new Uint8Array(0);
+  return {
+    elevation: floats,
+    normalizedElevation: floats,
+    isOcean: bytes,
+    oceanMaskCoverage: floats,
+    erosionDepthM: floats,
+    precipitationMmYr: floats,
+    rainfallWeightedAreaKm2: floats,
+    runoffDepthMmYr: floats,
+    dischargeM3s: floats,
+    flowAccumulation: floats,
+    drainageAreaKm2: floats,
+    waterDepthM: floats,
+    solarInsolation: floats,
+    temperatureC: floats,
+    biomeType: bytes,
+    strahlerOrder: bytes,
+    riverCenterlineMask: bytes,
+    isRiverChannel: bytes,
+    flowDirection: new Int8Array(0),
+  };
+}
+
+/** Fills the tile DEM from the GPU's packed terrain. */
+function unpackTileTerrain(dem: MountainDEMData, surface: TileTerrainGpuSurface): void {
+  const { elevation, cover, siltDepth, siltCreaseDepth } = surface;
+  const total = cover.length;
+  const normalizedElevation = new Float32Array(total);
+  const solarInsolation = new Float32Array(total);
+  const biomeType = new Uint8Array(total);
+  const isOcean = new Uint8Array(total);
+  const isRiverChannel = new Uint8Array(total);
+  const visualWaterMask = new Uint8Array(total);
+  const { minElevationM } = dem;
+  const elevationRange = Math.max(1, dem.maxElevationM - minElevationM);
+  for (let index = 0; index < total; index++) {
+    const packed = cover[index];
+    normalizedElevation[index] = clamp01((elevation[index] - minElevationM) / elevationRange);
+    solarInsolation[index] = (packed >>> 16) / 65535;
+    biomeType[index] = packed & 0xff;
+    isOcean[index] = packed & TILE_TERRAIN_OCEAN ? 1 : 0;
+    isRiverChannel[index] = packed & TILE_TERRAIN_RIVER ? 1 : 0;
+    visualWaterMask[index] = packed & TILE_TERRAIN_WATER ? 1 : 0;
+  }
+  Object.assign(dem, {
+    elevation, normalizedElevation, solarInsolation, biomeType, isOcean, isRiverChannel, visualWaterMask, siltDepth, siltCreaseDepth,
+  });
+}
+
+/** Second step of tile preparation: builds the tile DEM and maps vectors from the samples. */
+function finishMountainExportTile(
+  context: MountainExportGlobalContext,
+  tile: MountainExportTile,
+  plan: MountainExportTileSamplingPlan,
+  samples: readonly ExportFieldSample[],
+  mountainSurface?: MountainTileGpuSurface,
+  terrainSurface?: TileTerrainGpuSurface,
+): PreparedMountainExportTile {
+  const global = context.dem;
+  const outputWidth = context.outputWidth;
+  const outputHeight = context.outputHeight;
+  const { dimensions, terrain } = plan;
+  const {
+    illustrated,
+    x: tileX,
+    y: tileY,
+    width,
+    height,
+  } = dimensions;
+  const total = width * height;
+  const terrainPreparationStop = context.profiler?.begin('export tile terrain preparation');
+  const float = (index: number): Float32Array => sampledOrEmpty(samples, index, Float32Array);
+  const {
+    oceanMaskCoverage,
+    oceanDistanceToCoast,
+    openOceanMask,
+    ...fields
+  } = terrainSurface ? emptyTileTerrain() : sampledTileTerrain(global, total, samples, terrain);
   const dxMeters = (global.domainWidthKm * 1000) / outputWidth;
   const dyMeters = (global.domainHeightKm * 1000) / outputHeight;
-  const siltDepth = terrain.siltDepth !== undefined ? float(terrain.siltDepth) : undefined;
-  const siltCreaseDepth = terrain.siltCreaseDepth !== undefined ? float(terrain.siltCreaseDepth) : undefined;
-  const lakeDepthM = terrain.lakeDepthM !== undefined ? float(terrain.lakeDepthM) : undefined;
   // Derived from `elevation` by the renderer (completeDeferredTerrain).
   const localTerrain = {
     slopeDeg: new Float32Array(0),
@@ -1710,20 +2169,8 @@ function finishMountainExportTile(
     minElevationM: global.minElevationM,
     maxElevationM: global.maxElevationM,
     oceanSurfaceElevationM: global.oceanSurfaceElevationM,
-    elevation,
-    normalizedElevation,
     ...localTerrain,
-    ...arrays,
-    isOcean,
-    ...(wetlandPoolMask && wetlandPoolCoverage
-      ? { wetlandPoolMask, wetlandPoolCoverage }
-      : {}),
-    ...(visualWaterMask && visualWaterCoverage
-      ? { visualWaterMask, visualWaterCoverage }
-      : {}),
-    siltDepth,
-    siltCreaseDepth,
-    lakeDepthM,
+    ...fields,
   };
   terrainPreparationStop?.();
   context.onTileStage?.("Mapping tile vectors and props");
@@ -1751,71 +2198,31 @@ function finishMountainExportTile(
         width,
         height,
         context.render.vegetation?.rasterPropAssets,
+        context.render.vegetation?.forestSettings?.inkWashSoftness ?? 1,
       )
     : undefined;
   const mappedVegetationWaterDistance = plan.vegetationWaterDistance !== undefined
     ? float(plan.vegetationWaterDistance)
     : undefined;
   tileMappingStop?.();
-  // Presentation controls are authored in preview pixels. Scale physical
-  // stroke/radius/mark lengths and adjust density so the same visual spacing
-  // survives at the output resolution; counts, smoothing passes, and material
-  // UV scale remain resolution-independent.
-  const forestOutputScale = presentationScale *
-    (Math.max(global.width, global.height) / FOREST_REFERENCE_LONG_EDGE);
-  let renderOptions: MountainRenderOptions | undefined = {
-    ...context.render,
-    deferFullTerrainCamera: context.render.fullTerrainCameraElevationDeg !== undefined,
-    vegetation: context.render.vegetation || illustrated
-      ? {
-          ...context.render.vegetation,
-          // Geometry is already mapped globally; only the raster dash cadence
-          // still needs the presentation scale at export resolution.
-          patternScale:
-            (context.render.vegetation?.patternScale ?? 1) * presentationScale,
-          coordinateOffsetX: tileX,
-          coordinateOffsetY: tileY,
-          coordinateStride: outputWidth,
-          coordinateHeight: outputHeight,
-          coordinateSourceWidth: global.width,
-          coordinateSourceHeight: global.height,
-          coordinatePatternScale: context.render.vegetation?.patternScale ?? 1,
-          // Keep charcoal, shadows, and texture marks at the same map-relative
-          // size as the 2048px live preview.
-          forestRenderScale: forestOutputScale,
-          waterDistanceOverride: mappedVegetationWaterDistance,
-        }
+  const baseOptions = exportTileRenderOptions(context, dimensions);
+  const renderOptions: MountainRenderOptions = {
+    ...baseOptions,
+    vegetation: baseOptions.vegetation
+      ? { ...baseOptions.vegetation, waterDistanceOverride: mappedVegetationWaterDistance }
       : undefined,
-    ...scaleWaterPresentationOptions(context.render, waterScale),
-    mountainPatternPixelScale: presentationScale,
-    oceanCoordinateOffsetX: tileX,
-    oceanCoordinateOffsetY: tileY,
-    oceanCoordinateStride: outputWidth,
-    distanceSmoothingIterations: 0,
-    effectiveDistanceSmoothingIterations: 0,
     oceanDistanceToCoastOverride: oceanDistanceToCoast,
     openOceanMaskOverride: openOceanMask,
-    oceanDistanceNormalizationMax: context.oceanDistanceToCoastMax
-      ? context.oceanDistanceToCoastMax * presentationScale
-      : undefined,
     oceanMaskCoverageOverride: oceanMaskCoverage,
     riverSplinesOverride: mappedRiverSplines,
     vegetationGeometryOverride: mappedVegetationGeometry,
-    textureCoordinateOffsetX: tileX,
-    textureCoordinateOffsetY: tileY,
-    textureCoordinateDomainWidth: outputWidth,
-    textureCoordinateDomainHeight: outputHeight,
     vegetationWashGridOverride: context.vegetationWashGrid
       ? cropVegetationWashGrid(context.vegetationWashGrid, tileX, tileY, tileX + width, tileY + height)
       : undefined,
-    wetlandPuddleCoordinateOffsetX: tileX,
-    wetlandPuddleCoordinateOffsetY: tileY,
-    wetlandPuddleCoordinateDomainWidth: outputWidth,
-    wetlandPuddleCoordinateDomainHeight: outputHeight,
   };
   let illustration: PreparedMountainExportTile["illustration"];
   if (plan.illustration) {
-    const { mountain, snow } = plan.illustration;
+    const { mountain, snow, pattern, slopeDeg } = plan.illustration;
     const { x: mountainX, y: mountainY, width: mountainWidth, height: mountainHeight } = mountain;
     const mappedSnowTransport = snow
       ? {
@@ -1838,28 +2245,35 @@ function finishMountainExportTile(
       getMountainPatternOptions(context.dem, context.render).scale * exportScale,
     );
     context.onTileStage?.("Mapping mountain pattern and nearby paths");
-    const mountainPattern = mapMountainPatternToExportTileFromSamples(
-      context,
-      mountainX,
-      mountainY,
-      samples,
-      plan.illustration.pattern,
-      cameraTile
-        ? {
-            x: mountainX,
-            y: mountainY,
-            width: mountainWidth,
-            height: mountainHeight,
-            // Keep projected path points, the largest ridge join bridge and
-            // its endpoint overlap. Valley support applies to terrain-field
-            // construction, while these global vectors move at most max lift.
-            support: ((mountainExportLiftEnabled(context) ? MOUNTAIN_MAX_LIFT_PIXELS : 0) + 44)
-              * pathProjectionScale,
-          }
-        : undefined,
-    );
-
-    const mappedSlopeDeg = float(plan.illustration.slopeDeg);
+    const pathRegion = cameraTile
+      ? {
+          x: mountainX,
+          y: mountainY,
+          width: mountainWidth,
+          height: mountainHeight,
+          // Keep projected path points, the largest ridge join bridge and
+          // its endpoint overlap. Valley support applies to terrain-field
+          // construction, while these global vectors move at most max lift.
+          support: ((mountainExportLiftEnabled(context) ? MOUNTAIN_MAX_LIFT_PIXELS : 0) + 44)
+            * pathProjectionScale,
+        }
+      : undefined;
+    let stage: PreparedMountainStage;
+    if (mountainSurface) {
+      const paths = ensureMountainExportPattern(context).paths;
+      stage = {
+        surface: mountainSurface,
+        paths: packMountainPatternPaths(context, paths, mountainX, mountainY, pathRegion),
+      };
+    } else {
+      stage = {
+        mappedSlopeDeg: float(slopeDeg!),
+        mappedSnowTransport,
+        mountainPattern: mapMountainPatternToExportTileFromSamples(
+          context, mountainX, mountainY, samples, pattern!, pathRegion,
+        ),
+      };
+    }
     // The global fields each compositor frame maps for itself.
     const frames = plan.illustration.frames.map(({ waterOnly, frame, vegetationWaterDistance, water }): PreparedDetailFrame => {
       const { x: detailTileX, y: detailTileY, width: detailWidth, height: detailHeight } = frame;
@@ -1871,7 +2285,7 @@ function finishMountainExportTile(
           : undefined,
         vegetationWaterDistance: vegetationWaterDistance !== undefined
           ? float(vegetationWaterDistance)
-          : undefined,
+          : terrainSurface?.waterDistance,
         riverSplines: createMappedRiverSplines(
           context.riverSplines,
           global.width,
@@ -1893,6 +2307,7 @@ function finishMountainExportTile(
               detailWidth,
               detailHeight,
               context.render.vegetation?.rasterPropAssets,
+              context.render.vegetation?.forestSettings?.inkWashSoftness ?? 1,
             )
           : undefined,
       };
@@ -1902,9 +2317,7 @@ function finishMountainExportTile(
       mountainY,
       mountainWidth,
       mountainHeight,
-      mappedSlopeDeg,
-      mappedSnowTransport,
-      mountainPattern,
+      stage,
       cameraTile,
       frames,
     };
@@ -1915,6 +2328,7 @@ function finishMountainExportTile(
     outputWidth,
     outputHeight,
     tileDem,
+    terrainSurface,
     localTerrainPending: true,
     renderOptions,
     oceanDistanceToCoastMax: context.oceanDistanceToCoastMax,
@@ -1928,6 +2342,15 @@ function finishMountainExportTile(
  * with the same arithmetic as before.
  */
 function completeDeferredTerrain(prepared: PreparedMountainExportTile, profiler?: MountainProfiler): void {
+  if (prepared.terrainSurface) {
+    const unpackStop = profiler?.begin("export tile terrain unpacking");
+    unpackTileTerrain(prepared.tileDem!, prepared.terrainSurface);
+    prepared.terrainSurface = undefined;
+    unpackStop?.();
+  }
+  // With the mountain and the water from the GPU chains only the compositor
+  // shades the terrain, and it does that itself on the GPU.
+  if (prepared.illustration?.stage.surface && prepared.illustration.water) return;
   const stop = profiler?.begin("export tile local terrain");
   const dem = prepared.tileDem;
   if (prepared.localTerrainPending && dem && prepared.renderOptions) {
@@ -2004,6 +2427,46 @@ interface IllustratedExportTileFrames {
   composite: ExportTileDetailFrame;
   /** Cleared once its water overlay is taken (applyWaveFrameWaterOverlay). */
   wave?: ExportTileDetailFrame;
+  /** The GPU chain's water, in place of a wave frame. */
+  water?: PreparedTileWater;
+}
+
+/** The camera layers of a mountain surface the GPU chain shaded: only its strokes are left to paint. */
+function renderShadedMountainStage(
+  shaded: MountainTileGpuSurface,
+  paths: MountainPatternOverlay["paths"],
+  tileDem: MountainDEMData,
+  stageOptions: MountainRenderOptions,
+  hooks: MountainExportTileHooks,
+): MountainCameraIllustrationLayers {
+  const { width, height, rgba, flags, snowAndInterior, naturalElevation } = shaded;
+  const stop = hooks.profiler?.begin("mountain illustration");
+  const total = width * height;
+  const sourceY = new Float32Array(total);
+  const lineworkClip = new Uint8Array(total);
+  const waterMask = new Uint8Array(total);
+  const projectedSnow = new Float32Array(total);
+  const inkInterior = new Float32Array(total);
+  for (let y = 0, index = 0; y < height; y++) for (let x = 0; x < width; x++, index++) {
+    const flag = flags[index];
+    sourceY[index] = flag & MOUNTAIN_SURFACE_VISIBLE ? y : -1;
+    lineworkClip[index] = flag & 0xff;
+    waterMask[index] = flag & MOUNTAIN_SURFACE_WATER ? 1 : 0;
+    projectedSnow[index] = snowAndInterior[index * 2] / 65535;
+    inkInterior[index] = snowAndInterior[index * 2 + 1] / 65535;
+  }
+  hooks.onTileStage?.(cameraIllustrationStageLabel("stroke painting"));
+  const { dxMeters, dyMeters, minElevationM, maxElevationM } = tileDem;
+  const layers = renderMountainCameraLinework(
+    { width, height, dxMeters, dyMeters, minElevationM, maxElevationM },
+    { paths },
+    { rgba, sourceY, lineworkClip, projectedSnow, inkInterior, waterMask, naturalElevation },
+    index => (flags[index] & MOUNTAIN_SURFACE_LINEWORK) !== 0,
+    mountainStageIllustrationOptions(stageOptions, width, dxMeters, dyMeters),
+    hooks.profiler,
+  );
+  stop?.();
+  return layers;
 }
 
 /**
@@ -2023,8 +2486,6 @@ function prepareIllustratedExportTileFrames(
   const { tile, dimensions } = prepared;
   const {
     presentationScale,
-    detailHalo,
-    compositeHalo,
     x: tileX,
     y: tileY,
     width,
@@ -2055,25 +2516,15 @@ function prepareIllustratedExportTileFrames(
   // only inside this call, so they are gone once the stage is rendered.
   type MountainStage = MountainIllustration | MountainCameraIllustrationLayers | undefined;
   const renderMountainStage = (): MountainStage | Promise<MountainStage> => {
-    const { mappedSlopeDeg, mappedSnowTransport, mountainPattern } = illustration;
-    const stageOptions: MountainRenderOptions = {
-      ...expandedRenderOptions,
-      snowTransportOverride: mappedSnowTransport,
-      // World-anchored grain and noise follow the region's own origin.
-      oceanCoordinateOffsetX: mountainX,
-      oceanCoordinateOffsetY: mountainY,
-      textureCoordinateOffsetX: mountainX,
-      textureCoordinateOffsetY: mountainY,
-      wetlandPuddleCoordinateOffsetX: mountainX,
-      wetlandPuddleCoordinateOffsetY: mountainY,
-      vegetation: expandedRenderOptions.vegetation
-        ? {
-            ...expandedRenderOptions.vegetation,
-            coordinateOffsetX: mountainX,
-            coordinateOffsetY: mountainY,
-          }
-        : undefined,
-    };
+    const { stage: prepared } = illustration;
+    const regionOptions = mountainStageOptions(expandedRenderOptions, mountainX, mountainY);
+    if (prepared.surface) {
+      return renderShadedMountainStage(
+        prepared.surface, prepared.paths && unpackStrokePaths(prepared.paths), expandedTileDem, regionOptions, hooks,
+      );
+    }
+    const { mappedSlopeDeg, mappedSnowTransport, mountainPattern } = prepared;
+    const stageOptions: MountainRenderOptions = { ...regionOptions, snowTransportOverride: mappedSnowTransport };
     const stageDem: MountainDEMData = {
       ...cropMountainDEM(
         expandedTileDem,
@@ -2266,13 +2717,75 @@ function prepareIllustratedExportTileFrames(
     // the overlay computed on the wave-sized frame, cropped to match.
     return {
       composite: buildDetailFrame(false),
-      wave: compositeHalo < detailHalo ? buildDetailFrame(true) : undefined,
+      wave: illustration.frames.some(frame => frame.waterOnly) ? buildDetailFrame(true) : undefined,
+      water: illustration.water,
     };
   };
   const mountainStage = renderMountainStage();
   return mountainStage instanceof Promise
     ? mountainStage.then(buildFrames)
     : buildFrames(mountainStage);
+}
+
+/**
+ * The water overlay of a tile whose water the GPU chain built: its surface
+ * unpacked, and the deep-ocean waves painted along its coast distance.
+ */
+function assembleTileWaterOverlay(
+  { surface, cropX, cropY, waveWidth, waveHeight, options }: PreparedTileWater,
+  profiler: MountainExportTileHooks["profiler"],
+): WaterOverlay {
+  const { width, height, body, marks, waveDistance } = surface;
+  const total = width * height;
+  /** One of the four bytes per pixel. */
+  const channel = (packed: Uint8Array, offset: number): Uint8Array => {
+    const values = new Uint8Array(total);
+    for (let index = 0, source = offset; index < total; index++, source += 4) values[index] = packed[source];
+    return values;
+  };
+  const unpackStop = profiler?.begin("water surface unpacking");
+  const overlay = { width, height, waterAlpha: channel(body, 0), packed: { body, marks } } as WaterOverlay;
+  // The GPU compositor reads the packed bytes: the rest is unpacked only if
+  // the CPU composes the tile after all.
+  const unpacked = (packed: Uint8Array, offset: number, ...names: Array<keyof WaterOverlay>): void => {
+    let values: Uint8Array | undefined;
+    for (const name of names) {
+      Object.defineProperty(overlay, name, {
+        configurable: true,
+        enumerable: true,
+        get() {
+          values ??= channel(packed, offset);
+          Object.defineProperty(overlay, name, { value: values, enumerable: true });
+          return values;
+        },
+      });
+    }
+  };
+  unpacked(body, 1, "wetlandPuddlePriorityAlpha");
+  unpacked(body, 2, "waterTone");
+  unpacked(body, 3, "bankAlpha", "outlineBankAlpha");
+  unpacked(marks, 0, "oceanTurbulenceAlpha");
+  unpacked(marks, 1, "flowAlpha");
+  unpacked(marks, 2, "flowTone");
+  unpackStop?.();
+  if (!waveDistance) return overlay;
+  const wavePathStop = profiler?.begin("water ocean wave path rasterization");
+  const clip = new Uint8Array(waveDistance.length);
+  for (let index = 0; index < waveDistance.length; index++) {
+    if (waveDistance[index] >= 0) clip[index] = 1;
+    else waveDistance[index] = -1 - waveDistance[index];
+  }
+  const waves = paintDeepOceanWaves(clip, waveDistance, waveWidth, waveHeight, options);
+  const crop = (values: Uint8Array | undefined) =>
+    values && cropNumericTileField(values, waveWidth, cropX, cropY, width, height);
+  overlay.oceanFlowAlpha = crop(waves.alpha);
+  overlay.oceanFlowTone = crop(waves.tone);
+  overlay.oceanWaveLightAlpha = crop(waves.lightAlpha);
+  overlay.oceanWaveShadowAlpha = crop(waves.shadowAlpha);
+  overlay.oceanWaveInkAlpha = crop(waves.inkAlpha);
+  overlay.crestAlpha = crop(waves.foamAlpha);
+  wavePathStop?.();
+  return overlay;
 }
 
 /**
@@ -2374,14 +2887,22 @@ export function renderPreparedMountainExportTile(
       illustrationPreparationStop?.();
       hooks.onTileStage?.("Compositing mountain tile");
       const detailRenderStop = hooks.profiler?.begin('export tile detail composition');
-      applyWaveFrameWaterOverlay(frames, hooks.profiler);
+      if (frames.water) {
+        frames.composite.options.waterOverlayOverride = assembleTileWaterOverlay(frames.water, hooks.profiler);
+        frames.water = undefined;
+      } else applyWaveFrameWaterOverlay(frames, hooks.profiler);
       const { frame, dem, options } = frames.composite;
-      rendered = renderMountainDetailDEM(dem, options, hooks.profiler);
+      rendered = renderMountainDetailDEMWithCache(dem, options, undefined, hooks.profiler, undefined, {
+        gpuFrame: true,
+        cropToWindow: true,
+      });
       detailRenderStop?.();
-      renderedX = frame.x;
-      renderedY = frame.y;
-      renderedWidth = frame.width;
-      renderedHeight = frame.height;
+      // The GPU returns the tile itself, the CPU loop the whole frame.
+      const cropped = rendered.width === tile.width && rendered.height === tile.height;
+      renderedX = cropped ? tile.x : frame.x;
+      renderedY = cropped ? tile.y : frame.y;
+      renderedWidth = rendered.width;
+      renderedHeight = rendered.height;
       return finishTile();
     };
     const frames = prepareIllustratedExportTileFrames(prepared, hooks, prepareMountainIllustration);

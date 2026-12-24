@@ -51,6 +51,13 @@ export interface MountainExportRequest extends MountainExportSettings {
    * has the export's analysis size (the live 4K preview sends it).
    */
   analysisDem?: MountainDEMData;
+  /**
+   * Set by the live 4K preview and by exports prepared ahead, whose worker
+   * runs one request after another: names the analysis, so the worker keeps it
+   * and its global stages for the next one. Later 4K passes with the same key
+   * leave `analysisDem` out.
+   */
+  analysisKey?: string;
   filename: string;
   /**
    * Optional output row range [rowStart, rowEnd). The full output geometry is
@@ -80,15 +87,10 @@ export interface MountainExportRequest extends MountainExportSettings {
   townStamps?: TownStampRaster[];
   /**
    * `pixels` returns the raw RGBA image instead of a PNG, for the live 4K
-   * preview, which draws it straight onto a canvas.
+   * preview, which draws it straight onto a canvas. `prepared` only builds and
+   * keeps the global stages, for a later request with the same `analysisKey`.
    */
-  output?: "png" | "pixels";
-  /**
-   * Keep the camera band plans made while planning texture tiles (within
-   * 256 MB) and draw from them instead of rasterizing each band again. The
-   * live 4K preview sets it; exports keep their memory for the helpers.
-   */
-  reuseCameraBandPlans?: boolean;
+  output?: "png" | "pixels" | "prepared";
 }
 
 export interface MountainExportProgress {
@@ -130,6 +132,12 @@ export interface MountainExportPixelsResult {
   completedStages?: MountainExportStageTiming[];
 }
 
+/** An `output: "prepared"` request is done; its worker holds the global stages. */
+export interface MountainExportPrepared {
+  type: "prepared";
+  id: number;
+}
+
 export interface MountainExportError {
   type: "error";
   id: number;
@@ -147,6 +155,7 @@ export type MountainExportWorkerResponse =
   | MountainExportProgress
   | MountainExportResult
   | MountainExportPixelsResult
+  | MountainExportPrepared
   | MountainExportError
   | MountainExportCancelled;
 

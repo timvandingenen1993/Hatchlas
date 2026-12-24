@@ -2,22 +2,43 @@ import {
   renderPreparedMountainExportTile,
   type PreparedMountainExportTile,
 } from "./mountainExportRenderer";
-import type { MountainDetailImageData } from "./mountainDetailRenderer";
+import type { MountainDetailImageData, MountainRenderOptions } from "./mountainDetailRenderer";
 import { createMountainProfiler } from "./mountainProfiler";
+import { warmTilePrograms } from "./vegetationFieldGl";
 
 /**
  * Renders camera texture tiles prepared by the export worker. A prepared tile
  * is tile-sized data only, so this worker never holds the export context.
  */
-type TileMessage = {
+export interface MountainExportTileMessage {
   type: "tile";
   id: number;
   prepared: PreparedMountainExportTile;
+  /** The prop images, when they differ from the last tile's. */
+  propAssets?: VegetationPropAssets;
+  /** The tile draws props, with the images this helper last received. */
+  keepsPropAssets: boolean;
   profileEnabled: boolean;
-};
+}
 
-self.onmessage = (event: MessageEvent<TileMessage>) => {
+/** Sent at the start of an export, long before the first tile. */
+export interface MountainExportTileWarmMessage {
+  type: "warm";
+}
+
+type VegetationPropAssets = NonNullable<MountainRenderOptions["vegetation"]>["rasterPropAssets"];
+
+let propAssets: VegetationPropAssets;
+
+self.onmessage = (event: MessageEvent<MountainExportTileMessage | MountainExportTileWarmMessage>) => {
   const message = event.data;
+  if (message.type === "warm") {
+    warmTilePrograms();
+    return;
+  }
+  propAssets = message.propAssets ?? propAssets;
+  const vegetation = message.prepared.renderOptions?.vegetation;
+  if (vegetation && message.keepsPropAssets) vegetation.rasterPropAssets = propAssets;
   const startedAt = performance.now();
   try {
     const profiler = createMountainProfiler(message.profileEnabled, {

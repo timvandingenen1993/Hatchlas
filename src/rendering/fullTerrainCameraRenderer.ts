@@ -116,14 +116,14 @@ export interface FullTerrainCameraProjection {
 /** Kept as a compatibility alias for callers that explicitly request the old projection. */
 export type FullTerrainOrthographicCameraSettings = FullTerrainCameraSettings;
 
-interface ProjectedRasterPoint {
+export interface ProjectedRasterPoint {
   x: number;
   y: number;
   depth: number;
   inverseDistance: number;
 }
 
-interface PreparedCameraRidgeSegment {
+export interface PreparedCameraRidgeSegment {
   a: ProjectedRasterPoint;
   b: ProjectedRasterPoint;
   radius: number;
@@ -143,7 +143,7 @@ interface PreparedCameraRidges {
 const CAMERA_RIDGE_BAND_HEIGHT = 128;
 const preparedCameraRidges = new WeakMap<FullTerrainCameraProjection, PreparedCameraRidges>();
 
-const DEFAULT_BACKGROUND: readonly [number, number, number, number] = MOUNTAIN_REFERENCE_PAPER_RGBA;
+export const DEFAULT_CAMERA_BACKGROUND: readonly [number, number, number, number] = MOUNTAIN_REFERENCE_PAPER_RGBA;
 
 function clamp(value: number, min: number, max: number, fallback: number): number {
   return Math.max(min, Math.min(max, Number.isFinite(value) ? value : fallback));
@@ -426,6 +426,165 @@ export function prepareFullTerrainCameraProjection(
   };
 }
 
+/** The one color of the camera's primary ridge strokes. */
+export function fullTerrainCameraRidgeColor(
+  { ridgeColor }: Pick<FullTerrainCameraSettings, "ridgeColor">,
+): [number, number, number] {
+  return resolveRGB(ridgeColor, MOUNTAIN_RIDGE_INK);
+}
+
+/**
+ * The primary ridge strokes that reach a row range, in drawing order, lifted
+ * onto the projected terrain. Prepared once per projection and shared by the
+ * CPU and GPU cameras.
+ */
+export function prepareFullTerrainCameraRidges(
+  dem: MountainDEMData,
+  projection: FullTerrainCameraProjection,
+  requested: FullTerrainCameraSettings,
+  rowStart: number,
+  rowEnd: number,
+): {
+  segments: readonly PreparedCameraRidgeSegment[];
+  color: readonly [number, number, number];
+  /** How far a stroke may lie behind the surface and still show. */
+  depthTolerance: number;
+} {
+  const { width, fullHeight, meshWidth, meshHeight, cameraType } = projection;
+  // Lift path points onto the very same triangles as the colored texture.
+  // Homogeneous interpolation keeps perspective paths attached to the DEM.
+  const projectPathPoint = (x: number, y: number): ProjectedRasterPoint => {
+    x = Math.max(0, Math.min(meshWidth - 1, x));
+    y = Math.max(0, Math.min(meshHeight - 1, y));
+    const ix = Math.min(meshWidth - 2, Math.floor(x));
+    const iy = Math.min(meshHeight - 2, Math.floor(y));
+    const tx = x - ix, ty = y - iy;
+    const tl = iy * meshWidth + ix;
+    const ids = tx + ty <= 1 ? [tl, tl + 1, tl + meshWidth]
+      : [tl + 1, tl + meshWidth + 1, tl + meshWidth];
+    const weights = tx + ty <= 1 ? [1 - tx - ty, tx, ty] : [1 - ty, tx + ty - 1, 1 - tx];
+    let distance = 0, px = 0, py = 0, depth = 0;
+    for (let k = 0; k < 3; k++) {
+      const id = ids[k];
+      const w = weights[k];
+      const q = cameraType === 'perspective' ? projection.inverseDistance![id] : 1;
+      const homogeneousWeight = w / q;
+      distance += homogeneousWeight;
+      px += projection.x[id] * homogeneousWeight;
+      py += projection.y[id] * homogeneousWeight;
+      depth += projection.depth[id] * w;
+    }
+    return { x: px / distance, y: py / distance, depth,
+      inverseDistance: cameraType === 'perspective' ? 1 / distance : 1 };
+  };
+  // Ridge widths are authored in source-mesh pixels. The camera fit already
+  // maps those pixels to output pixels; applying the field-of-view tangent a
+  // second time made the primary crest sub-pixel at ordinary export sizes.
+  // Keep a source-to-output scale here and apply the minimum pen radius after
+  // that mapping so the summit line remains continuous at every resolution.
+  const inkScale = Math.min(width / meshWidth, fullHeight / meshHeight);
+  const depthTolerance = cameraType === 'orthographic' ? 4 * projection.dyMeters : 4;
+  const ridgeScale = clamp(requested.ridgeThicknessScale ?? 0.75, 0.25, 2, 0.75);
+  let prepared = preparedCameraRidges.get(projection);
+  if (!prepared || prepared.paths !== requested.ridgePaths
+    || prepared.color !== requested.ridgeColor
+    || prepared.thicknessScale !== requested.ridgeThicknessScale
+    || prepared.charcoal !== requested.charcoalRidges) {
+    const bands = new Map<number, PreparedCameraRidgeSegment[]>();
+    const thicknessAt = (x: number, y: number): number => 1 + Math.max(0, Math.min(1,
+      (sampleScalarField(dem.elevation, meshWidth, meshHeight, x, y) - dem.minElevationM)
+        / Math.max(1, dem.maxElevationM - dem.minElevationM)));
+    let order = 0;
+    for (const path of requested.ridgePaths ?? []) {
+      if (path.kind !== 'ridge' || !path.primary) continue;
+      const opacity = Math.max(0, Math.min(1, 0.82 * path.opacity * 0.9 * 1.18));
+      const sourcePathLength = path.points.reduce((sum, point, index) => index === 0
+        ? 0
+        : sum + Math.hypot(point.x - path.points[index - 1].x, point.y - path.points[index - 1].y), 0);
+      const charcoalInterruption = requested.charcoalRidges
+        ? createCharcoalInterruptionPattern(path.key, 1, {
+          breakProbability: 0.15, dashMin: 20, dashMax: 48, gapMin: 2.4, gapMax: 4.6,
+        })
+        : undefined;
+      let sourceOffset = 0;
+      for (let i = 1; i < path.points.length; i++) {
+        const previous = path.points[i - 1], current = path.points[i];
+        const sourceLength = Math.hypot(current.x - previous.x, current.y - previous.y);
+        const subdivisions = Math.max(1, Math.ceil(sourceLength / 1.5));
+        const segmentOffset = sourceOffset;
+        for (let subdivision = 0; subdivision < subdivisions; subdivision++) {
+          const startT = subdivision / subdivisions;
+          const endT = (subdivision + 1) / subdivisions;
+          const strokeStart = (segmentOffset + sourceLength * startT) * inkScale;
+          const strokeEnd = (segmentOffset + sourceLength * endT) * inkScale;
+          const midpoint = (strokeStart + strokeEnd) * 0.5;
+          if (charcoalInterruption && !isCharcoalInkActiveAtDistance(midpoint, charcoalInterruption)) continue;
+          const taper = requested.charcoalRidges
+            ? Math.min(1, midpoint / Math.max(1, 14 * inkScale),
+              (sourcePathLength * inkScale - midpoint) / Math.max(1, 14 * inkScale))
+            : 1;
+          if (taper <= 0) continue;
+          const sourceA = {
+            x: previous.x * (1 - startT) + current.x * startT,
+            y: previous.y * (1 - startT) + current.y * startT,
+          };
+          const sourceB = {
+            x: previous.x * (1 - endT) + current.x * endT,
+            y: previous.y * (1 - endT) + current.y * endT,
+          };
+          const a = projectPathPoint(sourceA.x, sourceA.y);
+          const b = projectPathPoint(sourceB.x, sourceB.y);
+          const thickness = requested.charcoalRidges
+            ? 1
+            : (thicknessAt(sourceA.x, sourceA.y) + thicknessAt(sourceB.x, sourceB.y)) * 0.5;
+          const baseRadius = path.width * 1.2 * ridgeScale * thickness * inkScale;
+          const radius = requested.charcoalRidges
+            ? Math.max(0.35 * inkScale,
+              baseRadius * 1.4 * (0.85 + hash01(path.key + subdivision, 169) * 0.3) * taper)
+            : Math.max(1.15, baseRadius);
+          const segment = { a, b, radius, opacity, order: order++ };
+          const minX = Math.min(a.x, b.x) - radius - 1;
+          const maxX = Math.max(a.x, b.x) + radius + 1;
+          if (maxX < 0 || minX >= width) continue;
+          const minY = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius - 1));
+          const maxY = Math.min(fullHeight - 1, Math.ceil(Math.max(a.y, b.y) + radius + 1));
+          for (let band = Math.floor(minY / CAMERA_RIDGE_BAND_HEIGHT);
+            band <= Math.floor(maxY / CAMERA_RIDGE_BAND_HEIGHT); band++) {
+            const bandSegments = bands.get(band);
+            if (bandSegments) bandSegments.push(segment);
+            else bands.set(band, [segment]);
+          }
+        }
+        sourceOffset += sourceLength;
+      }
+    }
+    prepared = {
+      paths: requested.ridgePaths,
+      color: requested.ridgeColor,
+      thicknessScale: requested.ridgeThicknessScale,
+      charcoal: requested.charcoalRidges,
+      colorRgb: fullTerrainCameraRidgeColor(requested),
+      bands,
+    };
+    preparedCameraRidges.set(projection, prepared);
+  }
+  const firstBand = Math.floor(rowStart / CAMERA_RIDGE_BAND_HEIGHT);
+  const lastBand = Math.floor((rowEnd - 1) / CAMERA_RIDGE_BAND_HEIGHT);
+  let ridgeSegments: PreparedCameraRidgeSegment[] = [];
+  if (firstBand === lastBand) {
+    ridgeSegments = prepared.bands.get(firstBand) ?? [];
+  } else {
+    const uniqueSegments = new Map<number, PreparedCameraRidgeSegment>();
+    for (let band = firstBand; band <= lastBand; band++) {
+      for (const segment of prepared.bands.get(band) ?? []) {
+        uniqueSegments.set(segment.order, segment);
+      }
+    }
+    ridgeSegments = [...uniqueSegments.values()].sort((a, b) => a.order - b.order);
+  }
+  return { segments: ridgeSegments, color: prepared.colorRgb, depthTolerance };
+}
+
 /**
  * Reproject an already-composited terrain image through a fitted camera.
  * Every DEM cell is a surface sample, so the rasterizer resolves overlaps
@@ -471,9 +630,8 @@ function renderFullTerrainCameraInternal(
   const meshWidth = projection.meshWidth;
   const meshHeight = projection.meshHeight;
   const cameraType = projection.cameraType;
-  const dyMeters = projection.dyMeters;
   const total = width * height;
-  const background = requested.background ?? DEFAULT_BACKGROUND;
+  const background = requested.background ?? DEFAULT_CAMERA_BACKGROUND;
   const perspective = cameraType === 'perspective';
   const foregroundSource = requested.foregroundSource;
   const ridgeCover = requested.ridgeCover;
@@ -710,137 +868,8 @@ function renderFullTerrainCameraInternal(
     }
   }
   const finishBand = (): ImageData => {
-  // Lift path points onto the very same triangles as the colored texture.
-  // Homogeneous interpolation keeps perspective paths attached to the DEM.
-  const projectPathPoint = (x: number, y: number): ProjectedRasterPoint => {
-    x = Math.max(0, Math.min(meshWidth - 1, x));
-    y = Math.max(0, Math.min(meshHeight - 1, y));
-    const ix = Math.min(meshWidth - 2, Math.floor(x));
-    const iy = Math.min(meshHeight - 2, Math.floor(y));
-    const tx = x - ix, ty = y - iy;
-    const tl = iy * meshWidth + ix;
-    const ids = tx + ty <= 1 ? [tl, tl + 1, tl + meshWidth]
-      : [tl + 1, tl + meshWidth + 1, tl + meshWidth];
-    const weights = tx + ty <= 1 ? [1 - tx - ty, tx, ty] : [1 - ty, tx + ty - 1, 1 - tx];
-    let distance = 0, px = 0, py = 0, depth = 0;
-    for (let k = 0; k < 3; k++) {
-      const id = ids[k];
-      const w = weights[k];
-      const q = cameraType === 'perspective' ? projection.inverseDistance![id] : 1;
-      const homogeneousWeight = w / q;
-      distance += homogeneousWeight;
-      px += projection.x[id] * homogeneousWeight;
-      py += projection.y[id] * homogeneousWeight;
-      depth += projection.depth[id] * w;
-    }
-    return { x: px / distance, y: py / distance, depth,
-      inverseDistance: cameraType === 'perspective' ? 1 / distance : 1 };
-  };
-  // Ridge widths are authored in source-mesh pixels. The camera fit already
-  // maps those pixels to output pixels; applying the field-of-view tangent a
-  // second time made the primary crest sub-pixel at ordinary export sizes.
-  // Keep a source-to-output scale here and apply the minimum pen radius after
-  // that mapping so the summit line remains continuous at every resolution.
-  const inkScale = Math.min(width / meshWidth, fullHeight / meshHeight);
-  const depthTolerance = cameraType === 'orthographic' ? 4 * dyMeters : 4;
-  const ridgeScale = clamp(requested.ridgeThicknessScale ?? 0.75, 0.25, 2, 0.75);
-  let prepared = preparedCameraRidges.get(projection);
-  if (!prepared || prepared.paths !== requested.ridgePaths
-    || prepared.color !== requested.ridgeColor
-    || prepared.thicknessScale !== requested.ridgeThicknessScale
-    || prepared.charcoal !== requested.charcoalRidges) {
-    const bands = new Map<number, PreparedCameraRidgeSegment[]>();
-    const thicknessAt = (x: number, y: number): number => 1 + Math.max(0, Math.min(1,
-      (sampleScalarField(dem.elevation, meshWidth, meshHeight, x, y) - dem.minElevationM)
-        / Math.max(1, dem.maxElevationM - dem.minElevationM)));
-    let order = 0;
-    for (const path of requested.ridgePaths ?? []) {
-      if (path.kind !== 'ridge' || !path.primary) continue;
-      const opacity = Math.max(0, Math.min(1, 0.82 * path.opacity * 0.9 * 1.18));
-      const sourcePathLength = path.points.reduce((sum, point, index) => index === 0
-        ? 0
-        : sum + Math.hypot(point.x - path.points[index - 1].x, point.y - path.points[index - 1].y), 0);
-      const charcoalInterruption = requested.charcoalRidges
-        ? createCharcoalInterruptionPattern(path.key, 1, {
-          breakProbability: 0.15, dashMin: 20, dashMax: 48, gapMin: 2.4, gapMax: 4.6,
-        })
-        : undefined;
-      let sourceOffset = 0;
-      for (let i = 1; i < path.points.length; i++) {
-        const previous = path.points[i - 1], current = path.points[i];
-        const sourceLength = Math.hypot(current.x - previous.x, current.y - previous.y);
-        const subdivisions = Math.max(1, Math.ceil(sourceLength / 1.5));
-        const segmentOffset = sourceOffset;
-        for (let subdivision = 0; subdivision < subdivisions; subdivision++) {
-          const startT = subdivision / subdivisions;
-          const endT = (subdivision + 1) / subdivisions;
-          const strokeStart = (segmentOffset + sourceLength * startT) * inkScale;
-          const strokeEnd = (segmentOffset + sourceLength * endT) * inkScale;
-          const midpoint = (strokeStart + strokeEnd) * 0.5;
-          if (charcoalInterruption && !isCharcoalInkActiveAtDistance(midpoint, charcoalInterruption)) continue;
-          const taper = requested.charcoalRidges
-            ? Math.min(1, midpoint / Math.max(1, 14 * inkScale),
-              (sourcePathLength * inkScale - midpoint) / Math.max(1, 14 * inkScale))
-            : 1;
-          if (taper <= 0) continue;
-          const sourceA = {
-            x: previous.x * (1 - startT) + current.x * startT,
-            y: previous.y * (1 - startT) + current.y * startT,
-          };
-          const sourceB = {
-            x: previous.x * (1 - endT) + current.x * endT,
-            y: previous.y * (1 - endT) + current.y * endT,
-          };
-          const a = projectPathPoint(sourceA.x, sourceA.y);
-          const b = projectPathPoint(sourceB.x, sourceB.y);
-          const thickness = requested.charcoalRidges
-            ? 1
-            : (thicknessAt(sourceA.x, sourceA.y) + thicknessAt(sourceB.x, sourceB.y)) * 0.5;
-          const baseRadius = path.width * 1.2 * ridgeScale * thickness * inkScale;
-          const radius = requested.charcoalRidges
-            ? Math.max(0.35 * inkScale,
-              baseRadius * 1.4 * (0.85 + hash01(path.key + subdivision, 169) * 0.3) * taper)
-            : Math.max(1.15, baseRadius);
-          const segment = { a, b, radius, opacity, order: order++ };
-          const minX = Math.min(a.x, b.x) - radius - 1;
-          const maxX = Math.max(a.x, b.x) + radius + 1;
-          if (maxX < 0 || minX >= width) continue;
-          const minY = Math.max(0, Math.floor(Math.min(a.y, b.y) - radius - 1));
-          const maxY = Math.min(fullHeight - 1, Math.ceil(Math.max(a.y, b.y) + radius + 1));
-          for (let band = Math.floor(minY / CAMERA_RIDGE_BAND_HEIGHT);
-            band <= Math.floor(maxY / CAMERA_RIDGE_BAND_HEIGHT); band++) {
-            const bandSegments = bands.get(band);
-            if (bandSegments) bandSegments.push(segment);
-            else bands.set(band, [segment]);
-          }
-        }
-        sourceOffset += sourceLength;
-      }
-    }
-    prepared = {
-      paths: requested.ridgePaths,
-      color: requested.ridgeColor,
-      thicknessScale: requested.ridgeThicknessScale,
-      charcoal: requested.charcoalRidges,
-      colorRgb: resolveRGB(requested.ridgeColor, MOUNTAIN_RIDGE_INK),
-      bands,
-    };
-    preparedCameraRidges.set(projection, prepared);
-  }
-  const firstBand = Math.floor(rowStart / CAMERA_RIDGE_BAND_HEIGHT);
-  const lastBand = Math.floor((rowEnd - 1) / CAMERA_RIDGE_BAND_HEIGHT);
-  let ridgeSegments: PreparedCameraRidgeSegment[] = [];
-  if (firstBand === lastBand) {
-    ridgeSegments = prepared.bands.get(firstBand) ?? [];
-  } else {
-    const uniqueSegments = new Map<number, PreparedCameraRidgeSegment>();
-    for (let band = firstBand; band <= lastBand; band++) {
-      for (const segment of prepared.bands.get(band) ?? []) {
-        uniqueSegments.set(segment.order, segment);
-      }
-    }
-    ridgeSegments = [...uniqueSegments.values()].sort((a, b) => a.order - b.order);
-  }
+  const { segments: ridgeSegments, color: ridgeColorRgb, depthTolerance } =
+    prepareFullTerrainCameraRidges(dem, projection, requested, rowStart, rowEnd);
   // Ridge ink inside forest stands gives way to the texture in proportion to
   // the cover, so the textured pixels are kept to blend back to: only the
   // rows the ridge strokes reach, not the whole band.
@@ -862,7 +891,7 @@ function renderFullTerrainCameraInternal(
   for (const segment of ridgeSegments) {
     const { a, b } = segment;
     paintMountainCameraSegment(output, width, height, a, b, segment.radius,
-      prepared.colorRgb, segment.opacity, (index, t) => {
+      ridgeColorRgb, segment.opacity, (index, t) => {
         const depth = cameraType === 'perspective'
           ? -1 / (a.inverseDistance * (1 - t) + b.inverseDistance * t)
           : a.depth * (1 - t) + b.depth * t;
@@ -1018,6 +1047,71 @@ export function getCameraBandTextureTileKeys(
     const tileX = (index % columns) * tileSize;
     const tileY = Math.floor(index / columns) * tileSize;
     keys.push(`${tileX},${tileY}`);
+  }
+  return keys;
+}
+
+/**
+ * The source tiles a band can sample, from the projection's 32 x 32 mesh
+ * block bounds instead of rasterizing the band: every block whose projected
+ * box reaches the band's rows (the band rasterizer's own block cull) adds the
+ * tiles under its source rectangle. It is a superset of
+ * getCameraBandTextureTileKeys for the same band: a block hidden behind a
+ * nearer ridge still counts. Returns null without block bounds.
+ * With a column range only blocks reaching those output columns count, as a
+ * part of a split export keeps no other pixels.
+ */
+export function getCameraBandTextureTileKeysFromBlocks(
+  projection: FullTerrainCameraProjection,
+  rowStart: number,
+  rowEnd: number,
+  sourceWidth: number,
+  sourceHeight: number,
+  tileSize: number,
+  colStart = 0,
+  colEnd = projection.width,
+): string[] | null {
+  const {
+    meshBlockSize, meshBlockColumns, meshBlockRows,
+    meshBlockMinX, meshBlockMaxX, meshBlockMinY, meshBlockMaxY,
+    meshWidth, meshHeight, width,
+  } = projection;
+  if (!meshBlockSize || !meshBlockColumns || !meshBlockRows
+    || !meshBlockMinX || !meshBlockMaxX || !meshBlockMinY || !meshBlockMaxY) return null;
+  // One pixel of margin for how a block's edge rounds to pixels.
+  const firstX = Math.max(0, colStart - 1);
+  const endX = Math.min(width, colEnd + 1);
+  const columns = Math.ceil(sourceWidth / tileSize);
+  const rows = Math.ceil(sourceHeight / tileSize);
+  const needed = new Uint8Array(columns * rows);
+  const maxX = Math.max(0, sourceWidth - 1);
+  const maxY = Math.max(0, sourceHeight - 1);
+  const sourceScaleX = (sourceWidth - 1) / Math.max(1, meshWidth - 1);
+  const sourceScaleY = (sourceHeight - 1) / Math.max(1, meshHeight - 1);
+  for (let blockY = 0; blockY < meshBlockRows; blockY++) {
+    for (let blockX = 0; blockX < meshBlockColumns; blockX++) {
+      const block = blockY * meshBlockColumns + blockX;
+      if (!(meshBlockMaxX[block] >= firstX && meshBlockMinX[block] < endX
+        && meshBlockMaxY[block] >= rowStart && meshBlockMinY[block] < rowEnd)) continue;
+      // The block's cells span mesh x..lastX + 1; bilinear sampling reaches
+      // one source pixel further.
+      const lastMeshX = Math.min(meshWidth - 1, (blockX + 1) * meshBlockSize);
+      const lastMeshY = Math.min(meshHeight - 1, (blockY + 1) * meshBlockSize);
+      const x0 = Math.max(0, Math.min(maxX, Math.floor(blockX * meshBlockSize * sourceScaleX) - 1));
+      const y0 = Math.max(0, Math.min(maxY, Math.floor(blockY * meshBlockSize * sourceScaleY) - 1));
+      const x1 = Math.max(0, Math.min(maxX, Math.ceil(lastMeshX * sourceScaleX) + 1));
+      const y1 = Math.max(0, Math.min(maxY, Math.ceil(lastMeshY * sourceScaleY) + 1));
+      for (let tileY = Math.floor(y0 / tileSize); tileY <= Math.floor(y1 / tileSize); tileY++) {
+        for (let tileX = Math.floor(x0 / tileSize); tileX <= Math.floor(x1 / tileSize); tileX++) {
+          needed[tileY * columns + tileX] = 1;
+        }
+      }
+    }
+  }
+  const keys: string[] = [];
+  for (let index = 0; index < needed.length; index++) {
+    if (!needed[index]) continue;
+    keys.push(`${(index % columns) * tileSize},${Math.floor(index / columns) * tileSize}`);
   }
   return keys;
 }

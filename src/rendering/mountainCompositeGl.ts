@@ -12,24 +12,41 @@
  *
  * Like the other passes (vegetationFieldGl.ts) it is synchronous and returns
  * null when the GPU is unavailable or fails, and the caller runs the CPU loop.
+ *
+ * Export tiles open a frame first (beginCompositeFrameGl): the passes that
+ * make layers on the GPU then draw into the arrays, and only the finished
+ * tile is read back.
  */
 import { LINEAR_TO_SRGB, LINEAR_TO_SRGB_STEPS, SRGB_TO_ABSORPTION } from "./forestInkRenderer";
-import { program, withField, type FieldGl } from "./vegetationFieldGl";
+import {
+  drawPass,
+  frameFailed,
+  program,
+  registerTileProgram,
+  texture,
+  withField,
+  type FieldGl,
+  type LayerTarget,
+  type VegetationLayerTargets,
+} from "./vegetationFieldGl";
 
 /** Byte layers, in texture-array order (U8_* in the shader). */
 export const COMPOSITE_U8_LAYERS = [
   "biome", "ocean", "river", "waterAlpha", "wetlandPriority", "waterTone", "waveShadow", "waveLight",
   "turbulence", "outlineBank", "flowAlpha", "flowTone", "oceanFlowAlpha", "oceanFlowTone", "crest",
   "washShadow", "flowGuide", "vegetationShadow", "vegetationAlpha", "standCover", "propShadow",
-  "standShare", "propCharcoal", "mountainInk",
+  "standShare", "propCharcoal", "mountainInk", "roadClear",
 ] as const;
 /** Float layers, in texture-array order (F32_* in the shader). */
 export const COMPOSITE_F32_LAYERS = [
   "normElev", "hillshade", "ambientOcclusion", "slope", "tpi", "insolation", "siltDepth",
   "contourElevation", "backgroundTone", "backgroundNoise", "backgroundDryness", "siltCrease",
 ] as const;
-/** RGBA layers, in texture-array order (RGBA_* in the shader). */
-export const COMPOSITE_RGBA_LAYERS = ["prop", "standWash", "illustration", "material"] as const;
+/**
+ * RGBA layers, in texture-array order (RGBA_* in the shader). The two water
+ * layers hold the GPU water chain's packed bytes in place of byte layers.
+ */
+export const COMPOSITE_RGBA_LAYERS = ["prop", "standWash", "illustration", "material", "waterBody", "waterMarks"] as const;
 
 type U8Layer = (typeof COMPOSITE_U8_LAYERS)[number];
 type F32Layer = (typeof COMPOSITE_F32_LAYERS)[number];
@@ -73,6 +90,34 @@ export interface VegetationCompositeGlInput {
   };
   biomeTransitionStrength: number;
   motifShadowStrength: number;
+  /** Layers already on the GPU; those given above are added to them. */
+  frame?: CompositeFrameGl;
+  /** Also return the camera's foreground props and the stand cover. */
+  cameraLayers?: boolean;
+  /** Return just the window's pixels instead of the whole frame. */
+  cropToWindow?: boolean;
+  /** Remember which arrays the GPU holds, so a live frame uploads only what changed. */
+  holdLayers?: boolean;
+}
+
+/** A composition left on the GPU for a live preview frame. */
+export interface LiveCompositeGl {
+  /** Holds the composed image, and the camera's foreground as its second attachment. */
+  framebuffer: WebGLFramebuffer;
+  /** The composed image; the frame is its corner at texel 0, 0. */
+  image: WebGLTexture;
+  /** Read back only when asked for. */
+  pixels?: Uint8ClampedArray<ArrayBuffer>;
+  foreground?: Uint8ClampedArray<ArrayBuffer>;
+}
+
+export interface VegetationCompositeGlResult {
+  /** Alpha 255 inside the window, zero outside. */
+  pixels: Uint8ClampedArray<ArrayBuffer>;
+  /** createForegroundPropRGBA without the roads. */
+  foreground?: Uint8ClampedArray<ArrayBuffer>;
+  /** The stand cover the frame's passes drew. */
+  standCover?: Uint8Array<ArrayBuffer>;
 }
 
 const VERTEX = /* glsl */ `#version 300 es
@@ -152,6 +197,7 @@ uniform float uMotifShadowStrength;
 uniform int uLinearSteps;
 
 layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outForeground;
 
 ${layerConstants("U8", COMPOSITE_U8_LAYERS)}
 ${layerConstants("F32", COMPOSITE_F32_LAYERS)}
@@ -360,8 +406,11 @@ void main() {
   if (washShadowAlpha > 0.0) rgb = jsRound3(rgb * (1.0 - washShadowAlpha * 0.52));
 
   // Water wash.
-  float waterAlphaByte = byteLayer(U8_WATER_ALPHA, 0.0);
-  float wetlandPriority = byteLayer(U8_WETLAND_PRIORITY, 0.0);
+  bool packedWater = hasRGBA(RGBA_WATER_BODY);
+  vec4 waterBody = rgbaLayer(RGBA_WATER_BODY);
+  vec4 waterMarks = rgbaLayer(RGBA_WATER_MARKS);
+  float waterAlphaByte = packedWater ? waterBody.r : byteLayer(U8_WATER_ALPHA, 0.0);
+  float wetlandPriority = packedWater ? waterBody.g : byteLayer(U8_WETLAND_PRIORITY, 0.0);
   bool hasWaterWash = waterAlphaByte > 0.0 || wetlandPriority > 0.0;
   // The ground under forest stands is the map before its water wash: a
   // crown rising over the water hides it as it hides the ground. Stand areas
@@ -369,7 +418,7 @@ void main() {
   vec3 ground = rgb;
   if (hasWaterWash) {
     float waterAlpha = max(waterAlphaByte, wetlandPriority) / 255.0;
-    vec3 water = jsRound3(waterWash(byteLayer(U8_WATER_TONE, 128.0) / 255.0)
+    vec3 water = jsRound3(waterWash((packedWater ? waterBody.b : byteLayer(U8_WATER_TONE, 128.0)) / 255.0)
       * (1.0 - uWaterShadeStrength * terrainDarkness));
     float waveShadow = uShowWaterDetails == 1 ? byteLayer(U8_WAVE_SHADOW, 0.0) / 255.0 : 0.0;
     if (waveShadow > 0.0) {
@@ -383,7 +432,7 @@ void main() {
       float amount = min(0.62, waveLight * 0.64);
       water = jsRound3(water * (1.0 - amount) + face * amount);
     }
-    float turbulence = uShowWaterDetails == 1 ? byteLayer(U8_TURBULENCE, 0.0) / 255.0 : 0.0;
+    float turbulence = uShowWaterDetails == 1 ? (packedWater ? waterMarks.r : byteLayer(U8_TURBULENCE, 0.0)) / 255.0 : 0.0;
     if (turbulence > 0.0) water = jsRound3(water * (1.0 - turbulence));
     rgb = waterAlpha < 1.0 ? jsRound3(rgb * (1.0 - waterAlpha) + water * waterAlpha) : water;
   }
@@ -420,12 +469,12 @@ void main() {
 
   // Water details (a water overlay is always present on this path).
   if (uShowWaterDetails == 1) {
-    float outlineBank = byteLayer(U8_OUTLINE_BANK, 0.0) / 255.0 * (1.0 - rasterPropCoverage);
+    float outlineBank = (packedWater ? waterBody.a : byteLayer(U8_OUTLINE_BANK, 0.0)) / 255.0 * (1.0 - rasterPropCoverage);
     if (outlineBank > 0.0) rgb = blend(rgb, uWaterOutline, outlineBank);
-    float charcoalFlow = byteLayer(U8_FLOW_ALPHA, 0.0) / 255.0 * (1.0 - rasterPropCoverage);
+    float charcoalFlow = (packedWater ? waterMarks.g : byteLayer(U8_FLOW_ALPHA, 0.0)) / 255.0 * (1.0 - rasterPropCoverage);
     float oceanWave = byteLayer(U8_OCEAN_FLOW_ALPHA, 0.0) / 255.0 * (1.0 - rasterPropCoverage);
     if (charcoalFlow > 0.0) {
-      float tone = byteLayer(U8_FLOW_TONE, 0.0) / 255.0;
+      float tone = (packedWater ? waterMarks.b : byteLayer(U8_FLOW_TONE, 0.0)) / 255.0;
       float tooth = 0.85 + 0.30 * hashCart(index, 991);
       vec3 flowColor = min(vec3(255.0), jsRound3(uWaterFlow + tone * vec3(18.0, 16.0, 14.0)));
       rgb = blend(rgb, flowColor, min(1.0, charcoalFlow * tooth));
@@ -475,19 +524,97 @@ void main() {
       mixPaintChannel(rgb.b, standWash.b, standWashAmount));
   }
 
-  // Props on top.
-  float propShadow = byteLayer(U8_PROP_SHADOW, 0.0) / 255.0 * uMotifShadowStrength;
+  // Props on top, kept off the user roads' corridor (the roads are painted
+  // over this result on the CPU).
+  float roadKeep = 1.0 - byteLayer(U8_ROAD_CLEAR, 0.0) / 255.0;
+  float propShadow = byteLayer(U8_PROP_SHADOW, 0.0) / 255.0 * uMotifShadowStrength * roadKeep;
   if (propShadow > 0.0) rgb = blend(rgb, max(vec3(0.0), jsRound3(uVegetationInk * 0.62)), propShadow);
   float standShare = byteLayer(U8_STAND_SHARE, 0.0) / 255.0;
-  float propAlpha = prop.a / 255.0;
+  float propAlpha = prop.a / 255.0 * roadKeep;
+  float propTerrainShade = uHasPropShade == 1 ? 1.0 - uPropShadeStrength * terrainDarkness : 1.0;
   if (propAlpha > 0.0) {
-    float propTerrainShade = uHasPropShade == 1 ? 1.0 - uPropShadeStrength * terrainDarkness : 1.0;
     float propShade = 1.0 - (1.0 - propTerrainShade) * (1.0 - standShare);
     rgb = blend(rgb, prop.rgb * propShade, propAlpha);
   }
-  if (propCharcoal > 0.0) rgb = blend(rgb, uPropOutline, propCharcoal);
+  float keptCharcoal = propCharcoal * roadKeep;
+  if (keptCharcoal > 0.0) rgb = blend(rgb, uPropOutline, keptCharcoal);
 
   outColor = vec4(clamp(rgb, 0.0, 255.0) / 255.0, 1.0);
+
+  // The props on their own for the terrain camera (createForegroundPropRGBA).
+  vec4 foreground = prop;
+  float foregroundShade = 1.0 - (1.0 - propTerrainShade) * (1.0 - standShare);
+  if (foregroundShade < 1.0) foreground.rgb = roundEven(foreground.rgb * foregroundShade);
+  if (propCharcoal > 0.0) {
+    float under = foreground.a / 255.0 * (1.0 - propCharcoal);
+    float alpha = propCharcoal + under;
+    foreground = vec4(jsRound3((uPropOutline * propCharcoal + foreground.rgb * under) / alpha), jsRound(alpha * 255.0));
+  }
+  outForeground = foreground / 255.0;
+}
+`;
+
+/** Four neighbouring stand cover bytes per texel, from the window's first column. */
+const COVER_FRAGMENT = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2DArray uBytes;
+uniform int uLayer;
+uniform ivec2 uOrigin;
+uniform ivec2 uEnd;
+out vec4 outColor;
+void main() {
+  ivec2 texel = ivec2(gl_FragCoord.xy);
+  vec4 values = vec4(0.0);
+  for (int lane = 0; lane < 4; lane++) {
+    ivec2 pixel = uOrigin + ivec2(texel.x * 4 + lane, texel.y);
+    if (pixel.x < uEnd.x) values[lane] = float(texelFetch(uBytes, ivec3(pixel, uLayer), 0).r);
+  }
+  outColor = values / 255.0;
+}
+`;
+
+/** deriveLocalTerrain's hillshade, ambient occlusion, slope and relative height. */
+const TERRAIN_FRAGMENT = /* glsl */ `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D uElevation;
+uniform ivec2 uSize;
+uniform vec2 uCell;
+uniform float uVerticalExaggeration;
+uniform vec3 uSun1;
+uniform vec3 uSun2;
+layout(location = 0) out float outHillshade;
+layout(location = 1) out float outAmbientOcclusion;
+layout(location = 2) out float outSlope;
+layout(location = 3) out float outTpi;
+float at(int x, int y) {
+  return texelFetch(uElevation, clamp(ivec2(x, y), ivec2(0), uSize - 1), 0).r;
+}
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  // Heights relative to the centre keep float32 differences exact enough on high ground.
+  float c = at(p.x, p.y);
+  float nw = at(p.x - 1, p.y - 1) - c;
+  float n = at(p.x, p.y - 1) - c;
+  float ne = at(p.x + 1, p.y - 1) - c;
+  float w = at(p.x - 1, p.y) - c;
+  float e = at(p.x + 1, p.y) - c;
+  float sw = at(p.x - 1, p.y + 1) - c;
+  float s = at(p.x, p.y + 1) - c;
+  float se = at(p.x + 1, p.y + 1) - c;
+  float dzdx = (ne + 2.0 * e + se - nw - 2.0 * w - sw) / (8.0 * uCell.x);
+  float dzdy = (sw + 2.0 * s + se - nw - 2.0 * n - ne) / (8.0 * uCell.y);
+  vec3 normal = vec3(-dzdx * uVerticalExaggeration, -dzdy * uVerticalExaggeration, 1.0);
+  normal /= length(normal);
+  outSlope = atan(sqrt(dzdx * dzdx + dzdy * dzdy)) * 57.29577951308232;
+  float dot1 = max(0.0, dot(normal, uSun1));
+  float dot2 = max(0.0, dot(normal, uSun2));
+  outHillshade = clamp(0.22 + 0.65 * (dot1 > 0.0 ? pow(dot1, 0.95) : 0.0) + 0.13 * dot2, 0.0, 1.0);
+  float difference = -(nw + n + ne + w + e + sw + s + se) / 8.0;
+  outAmbientOcclusion = clamp(0.4 + 0.6 / (1.0 + exp(-difference / 40.0)), 0.1, 1.0);
+  outTpi = difference;
 }
 `;
 
@@ -499,20 +626,28 @@ interface CompositeTextures {
   floats: WebGLTexture;
   rgba: WebGLTexture;
   target: WebGLTexture;
+  /** The camera's foreground props; made when a frame first asks for them. */
+  foreground?: WebGLTexture;
   framebuffer: WebGLFramebuffer;
   absorption: WebGLTexture;
   linearToSrgb: WebGLTexture;
+  /** The array each layer was last filled from, while live frames may follow. */
+  held?: Map<string, ArrayBufferView>;
 }
 
-/** Arrays and render target kept between renders of the same size. */
+/**
+ * Arrays and render target kept between renders. They only grow: a smaller
+ * frame uses their bottom-left corner (the viewport and every fetch stay
+ * inside width x height), so export tiles of slightly different sizes share
+ * one set instead of allocating ~200 MB of GPU memory per tile.
+ */
 let cached: CompositeTextures | null = null;
 /**
- * Frames up to about preview size keep their arrays for the next render.
- * Larger ones (export tiles, ~300 MB of GPU memory at 8K) release them after
- * each composition: the GPU process memory counts against the same RAM the
- * export's helpers need, and the next tile rarely has the same size.
+ * Frames up to a 2048 x 2048 preview or export tile keep the set. Larger
+ * ones release it after the composition: GPU process memory counts against
+ * the same RAM the export's helpers need.
  */
-const CACHED_FRAME_PIXELS = 2_600_000;
+const CACHED_FRAME_PIXELS = 2048 * 2048;
 /** Set when the pass failed once; this worker then stays on the CPU loop. */
 let disabled = false;
 
@@ -538,16 +673,25 @@ function arrayTexture(gl: WebGL2RenderingContext, format: number, width: number,
 function releaseTextures(textures: CompositeTextures): void {
   const { gl } = textures;
   if (gl.isContextLost()) return;
-  for (const texture of [textures.bytes, textures.floats, textures.rgba, textures.target, textures.absorption, textures.linearToSrgb]) {
-    gl.deleteTexture(texture);
+  for (const owned of [textures.bytes, textures.floats, textures.rgba, textures.target, textures.absorption, textures.linearToSrgb]) {
+    gl.deleteTexture(owned);
   }
+  if (textures.foreground) gl.deleteTexture(textures.foreground);
   gl.deleteFramebuffer(textures.framebuffer);
 }
 
-function texturesFor(field: FieldGl, width: number, height: number): CompositeTextures {
+function texturesFor(field: FieldGl, requestedWidth: number, requestedHeight: number): CompositeTextures {
   const { gl } = field;
-  if (cached && cached.gl === gl && cached.width === width && cached.height === height) return cached;
+  if (cached && cached.gl === gl && cached.width >= requestedWidth && cached.height >= requestedHeight) return cached;
+  // Grow to cover both the kept set and this frame, unless that would keep
+  // a set larger than the pooled size; then size it to this frame alone.
+  const grownWidth = cached && cached.gl === gl ? Math.max(cached.width, requestedWidth) : requestedWidth;
+  const grownHeight = cached && cached.gl === gl ? Math.max(cached.height, requestedHeight) : requestedHeight;
+  const grow = grownWidth * grownHeight <= CACHED_FRAME_PIXELS;
+  const width = grow ? grownWidth : requestedWidth;
+  const height = grow ? grownHeight : requestedHeight;
   if (cached) releaseTextures(cached);
+  cached = null;
   const bytes = arrayTexture(gl, gl.R8UI, width, height, COMPOSITE_U8_LAYERS.length);
   const floats = arrayTexture(gl, gl.R32F, width, height, COMPOSITE_F32_LAYERS.length);
   const rgba = arrayTexture(gl, gl.RGBA8UI, width, height, COMPOSITE_RGBA_LAYERS.length);
@@ -595,33 +739,143 @@ function uploadLayers(
   format: number,
   type: number,
   components: number,
+  held?: Map<string, ArrayBufferView>,
+  reuseHeld = false,
 ): number {
   gl.bindTexture(gl.TEXTURE_2D_ARRAY, target);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
   let present = 0;
   names.forEach((name, layer) => {
     const data = layers[name];
-    if (!data) return;
+    // A frame pass filled the layer already, or there is nothing on it.
+    if (!data || data.byteLength === 0) return;
     if ((data as unknown as ArrayLike<number>).length !== width * height * components) {
       throw new Error(`Composite layer ${name} has the wrong size`);
     }
-    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, width, height, 1, format, type, data);
     present |= 1 << layer;
+    if (reuseHeld && held?.get(name) === data) return;
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, layer, width, height, 1, format, type, data);
+    held?.set(name, data);
   });
   return present;
 }
 
-/** Frees the arrays kept for the next composition (the export frees the preview's). */
-export function releaseCompositeTextures(): void {
-  if (cached) releaseTextures(cached);
-  cached = null;
+/** Pixels [x0, x1) x [y0, y1) of a frame. */
+export interface CompositeWindow {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
 }
 
 /**
- * The composed RGBA image (alpha 255 inside the window, zero outside), or
- * null to run the CPU loop.
+ * The compositor's arrays while the layers of one frame are being filled.
+ * One frame is open at a time per worker, from beginCompositeFrameGl to its
+ * composition.
  */
-export function composeVegetationLayerGl(input: VegetationCompositeGlInput): Uint8ClampedArray<ArrayBuffer> | null {
+export interface CompositeFrameGl {
+  width: number;
+  height: number;
+  /** The pixels the composition keeps; layers nothing reads sideways need only these. */
+  window: CompositeWindow;
+  textures: CompositeTextures;
+  /** Bit per layer that holds this frame's data. */
+  bytes: number;
+  floats: number;
+  rgba: number;
+}
+
+/** A GPU pass of an open frame failed: make its layers again without the frame. */
+export class CompositeFrameError extends Error {
+  constructor() {
+    super("A composite frame layer could not be drawn");
+    this.name = "CompositeFrameError";
+  }
+}
+
+/** Opens a frame, or null when the GPU is unavailable: compose from arrays then. */
+export function beginCompositeFrameGl(width: number, height: number, window: CompositeWindow): CompositeFrameGl | null {
+  if (disabled) return null;
+  return withField(width, height, (field) => {
+    const textures = texturesFor(field, width, height);
+    // The frame's passes draw into the layers themselves.
+    textures.held = undefined;
+    return { width, height, window, textures, bytes: 0, floats: 0, rgba: 0 };
+  });
+}
+
+/** The array layer a pass draws `name` into. */
+export function frameLayer(frame: CompositeFrameGl, name: U8Layer | F32Layer | RGBALayer): LayerTarget {
+  const { textures } = frame;
+  const at = (names: readonly string[]): number => names.indexOf(name);
+  if (at(COMPOSITE_U8_LAYERS) >= 0) return { array: textures.bytes, layer: at(COMPOSITE_U8_LAYERS) };
+  if (at(COMPOSITE_F32_LAYERS) >= 0) return { array: textures.floats, layer: at(COMPOSITE_F32_LAYERS) };
+  return { array: textures.rgba, layer: at(COMPOSITE_RGBA_LAYERS) };
+}
+
+/** Marks layers as drawn, so the composition reads them. */
+export function markFrameLayers(frame: CompositeFrameGl, ...names: Array<U8Layer | F32Layer | RGBALayer>): void {
+  for (const name of names) {
+    const { array, layer } = frameLayer(frame, name);
+    if (array === frame.textures.bytes) frame.bytes |= 1 << layer;
+    else if (array === frame.textures.floats) frame.floats |= 1 << layer;
+    else frame.rgba |= 1 << layer;
+  }
+}
+
+export function vegetationFrameLayers(frame: CompositeFrameGl): VegetationLayerTargets {
+  return {
+    tone: frameLayer(frame, "backgroundTone"),
+    noise: frameLayer(frame, "backgroundNoise"),
+    dryness: frameLayer(frame, "backgroundDryness"),
+    washShadow: frameLayer(frame, "washShadow"),
+    motifShadow: frameLayer(frame, "vegetationShadow"),
+  };
+}
+
+export interface FrameTerrainGlInput {
+  elevation: Float32Array;
+  dxMeters: number;
+  dyMeters: number;
+  verticalExaggeration: number;
+  /** Directions to the two suns of deriveLocalTerrain. */
+  sun1: readonly number[];
+  sun2: readonly number[];
+}
+
+/** Shades the frame's terrain from its elevation; false when the GPU failed. */
+export function drawFrameTerrainGl(frame: CompositeFrameGl, input: FrameTerrainGlInput): boolean {
+  const { width, height } = frame;
+  const drawn = withField(width, height, (field) => {
+    const elevation = texture(field.gl, "f32", width, height, input.elevation);
+    try {
+      const pass = drawPass(field, {
+        key: "frameTerrain",
+        fragment: TERRAIN_FRAGMENT,
+        width,
+        height,
+        textures: { uElevation: elevation },
+        uniforms: {
+          uSize: { int: [width, height] },
+          uCell: [input.dxMeters, input.dyMeters],
+          uVerticalExaggeration: input.verticalExaggeration,
+          uSun1: input.sun1,
+          uSun2: input.sun2,
+        },
+        into: [frameLayer(frame, "hillshade"), frameLayer(frame, "ambientOcclusion"), frameLayer(frame, "slope"), frameLayer(frame, "tpi")],
+      });
+      field.gl.deleteFramebuffer(pass.framebuffer);
+      return true;
+    } finally {
+      field.gl.deleteTexture(elevation);
+    }
+  }) ?? false;
+  if (drawn) markFrameLayers(frame, "hillshade", "ambientOcclusion", "slope", "tpi");
+  return drawn;
+}
+
+/** The composed image and the camera's layers, or null to run the CPU loop. */
+export function composeVegetationLayerGl(input: VegetationCompositeGlInput): VegetationCompositeGlResult | null {
   if (disabled) return null;
   return withField(input.width, input.height, (field) => {
     try {
@@ -634,13 +888,111 @@ export function composeVegetationLayerGl(input: VegetationCompositeGlInput): Uin
   });
 }
 
-function compose(field: FieldGl, input: VegetationCompositeGlInput): Uint8ClampedArray<ArrayBuffer> {
-  const { gl } = field;
+/**
+ * Composes a live preview frame and leaves it on the GPU. Layers whose array
+ * is the one already uploaded are not uploaded again. Null when the GPU cannot
+ * do it; the full render that follows then shows the change.
+ */
+export function drawLiveCompositeGl(
+  input: VegetationCompositeGlInput,
+  read: { pixels: boolean; foreground: boolean },
+): LiveCompositeGl | null {
   const { width, height } = input;
+  if (disabled || width * height > CACHED_FRAME_PIXELS) return null;
+  return withField(width, height, (field) => {
+    const { gl } = field;
+    try {
+      const { textures } = drawComposition(field, input, true);
+      const result: LiveCompositeGl = { framebuffer: textures.framebuffer, image: textures.target };
+      if (read.pixels) result.pixels = readWindow(gl, gl.COLOR_ATTACHMENT0, input);
+      if (read.foreground) result.foreground = readWindow(gl, gl.COLOR_ATTACHMENT1, input);
+      return result;
+    } catch (error) {
+      console.warn("Live composition skipped", error);
+      return null;
+    }
+  });
+}
+
+/** The window of the framebuffer's `attachment` as RGBA bytes, alone or placed in the whole frame. */
+function readWindow(
+  gl: WebGL2RenderingContext,
+  attachment: number,
+  { width, height, window: { x0, y0, x1, y1 }, cropToWindow }: VegetationCompositeGlInput,
+): Uint8ClampedArray<ArrayBuffer> {
+  const windowWidth = Math.max(0, x1 - x0);
+  const windowHeight = Math.max(0, y1 - y0);
+  const whole = windowWidth === width && windowHeight === height;
+  const rows = new Uint8ClampedArray(windowWidth * windowHeight * 4);
+  // Framebuffer row y is image row y, so the window reads in place.
+  gl.readBuffer(attachment);
+  if (rows.length > 0) gl.readPixels(x0, y0, windowWidth, windowHeight, gl.RGBA, gl.UNSIGNED_BYTE, rows);
+  if (whole || cropToWindow) return rows;
+  const pixels = new Uint8ClampedArray(width * height * 4);
+  for (let row = 0; row < windowHeight; row++) {
+    pixels.set(rows.subarray(row * windowWidth * 4, (row + 1) * windowWidth * 4), ((y0 + row) * width + x0) * 4);
+  }
+  return pixels;
+}
+
+/** The stand cover layer's window, packed for the readback. */
+function readStandCover(
+  field: FieldGl,
+  bytes: WebGLTexture,
+  { width, height, window: { x0, y0, x1, y1 }, cropToWindow }: VegetationCompositeGlInput,
+): Uint8Array<ArrayBuffer> {
+  const { gl } = field;
+  const windowWidth = x1 - x0;
+  const windowHeight = y1 - y0;
+  const packedWidth = Math.ceil(windowWidth / 4);
+  const pass = drawPass(field, {
+    key: "standCoverPack",
+    fragment: COVER_FRAGMENT,
+    width: packedWidth,
+    height: windowHeight,
+    formats: ["rgba8"],
+    textures: {},
+    arrays: { uBytes: bytes },
+    uniforms: {
+      uLayer: { int: COMPOSITE_U8_LAYERS.indexOf("standCover") },
+      uOrigin: { int: [x0, y0] },
+      uEnd: { int: [x1, y1] },
+    },
+  });
+  try {
+    const packed = new Uint8Array(packedWidth * windowHeight * 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pass.framebuffer);
+    gl.readBuffer(gl.COLOR_ATTACHMENT0);
+    gl.readPixels(0, 0, packedWidth, windowHeight, gl.RGBA, gl.UNSIGNED_BYTE, packed);
+    if (cropToWindow && packedWidth * 4 === windowWidth) return packed;
+    const stride = cropToWindow ? windowWidth : width;
+    const cover = new Uint8Array(stride * (cropToWindow ? windowHeight : height));
+    for (let row = 0; row < windowHeight; row++) {
+      const start = row * packedWidth * 4;
+      cover.set(packed.subarray(start, start + windowWidth), cropToWindow ? row * stride : (y0 + row) * stride + x0);
+    }
+    return cover;
+  } finally {
+    gl.deleteFramebuffer(pass.framebuffer);
+    gl.deleteTexture(pass.target);
+  }
+}
+
+/** Uploads the layers and draws the composition into the kept framebuffer. */
+function drawComposition(
+  field: FieldGl,
+  input: VegetationCompositeGlInput,
+  reuseHeld = false,
+): { textures: CompositeTextures; bytePresent: number } {
+  const { gl } = field;
+  const { width, height, frame } = input;
   const textures = texturesFor(field, width, height);
-  const bytePresent = uploadLayers(gl, textures.bytes, COMPOSITE_U8_LAYERS, input.u8, width, height, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 1);
-  const floatPresent = uploadLayers(gl, textures.floats, COMPOSITE_F32_LAYERS, input.f32, width, height, gl.RED, gl.FLOAT, 1);
-  const rgbaPresent = uploadLayers(gl, textures.rgba, COMPOSITE_RGBA_LAYERS, input.rgba, width, height, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, 4);
+  textures.held = input.holdLayers ? textures.held ?? new Map() : undefined;
+  const { held } = textures;
+  if (frame && frame.textures !== textures) throw new Error("The composite frame's layers are gone");
+  const bytePresent = (frame?.bytes ?? 0) | uploadLayers(gl, textures.bytes, COMPOSITE_U8_LAYERS, input.u8, width, height, gl.RED_INTEGER, gl.UNSIGNED_BYTE, 1, held, reuseHeld);
+  const floatPresent = (frame?.floats ?? 0) | uploadLayers(gl, textures.floats, COMPOSITE_F32_LAYERS, input.f32, width, height, gl.RED, gl.FLOAT, 1, held, reuseHeld);
+  const rgbaPresent = (frame?.rgba ?? 0) | uploadLayers(gl, textures.rgba, COMPOSITE_RGBA_LAYERS, input.rgba, width, height, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, 4, held, reuseHeld);
 
   const grid = input.washGrid;
   const washGrid = plainTexture(gl);
@@ -655,8 +1007,14 @@ function compose(field: FieldGl, input: VegetationCompositeGlInput): Uint8Clampe
   try {
     const linked = program(field, "vegetation composite", FRAGMENT, VERTEX);
     gl.useProgram(linked);
+    if (input.cameraLayers && !textures.foreground) {
+      textures.foreground = plainTexture(gl);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, textures.width, textures.height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, textures.framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, textures.foreground, 0);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, textures.framebuffer);
-    gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, input.cameraLayers ? gl.COLOR_ATTACHMENT1 : gl.NONE]);
     const samplers: Array<[string, number, WebGLTexture]> = [
       ["uBytes", gl.TEXTURE_2D_ARRAY, textures.bytes],
       ["uFloats", gl.TEXTURE_2D_ARRAY, textures.floats],
@@ -725,29 +1083,41 @@ function compose(field: FieldGl, input: VegetationCompositeGlInput): Uint8Clampe
     set("uLinearSteps", LINEAR_TO_SRGB_STEPS, true);
     gl.viewport(0, 0, width, height);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-    const { x0, y0, x1, y1 } = input.window;
-    const pixels = new Uint8ClampedArray(width * height * 4);
-    gl.readBuffer(gl.COLOR_ATTACHMENT0);
-    if (x0 === 0 && y0 === 0 && x1 === width && y1 === height) {
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    } else if (x1 > x0 && y1 > y0) {
-      // Framebuffer row y is image row y, so the window reads in place.
-      const windowWidth = x1 - x0;
-      const rows = new Uint8ClampedArray(windowWidth * (y1 - y0) * 4);
-      gl.readPixels(x0, y0, windowWidth, y1 - y0, gl.RGBA, gl.UNSIGNED_BYTE, rows);
-      for (let row = 0; row < y1 - y0; row++) {
-        pixels.set(rows.subarray(row * windowWidth * 4, (row + 1) * windowWidth * 4), ((y0 + row) * width + x0) * 4);
-      }
-    }
-    if (gl.isContextLost()) throw new Error("GPU context lost during composition");
-    return pixels;
+    return { textures, bytePresent };
   } finally {
     gl.deleteTexture(washGrid);
     gl.deleteTexture(biomeColors);
-    if (width * height > CACHED_FRAME_PIXELS && cached === textures) {
+  }
+}
+
+function compose(field: FieldGl, input: VegetationCompositeGlInput): VegetationCompositeGlResult {
+  const { gl } = field;
+  const { frame } = input;
+  let textures: CompositeTextures | undefined;
+  try {
+    const drawn = drawComposition(field, input);
+    const { bytePresent } = drawn;
+    textures = drawn.textures;
+    const pixels = readWindow(gl, gl.COLOR_ATTACHMENT0, input);
+    const foreground = input.cameraLayers ? readWindow(gl, gl.COLOR_ATTACHMENT1, input) : undefined;
+    // A cover that came from an array needs no readback.
+    const coverPresent = ((frame || input.cropToWindow ? bytePresent : 0) & (1 << COMPOSITE_U8_LAYERS.indexOf("standCover"))) !== 0;
+    const { x0, y0, x1, y1 } = input.window;
+    const standCover = input.cameraLayers && coverPresent && x1 > x0 && y1 > y0
+      ? readStandCover(field, textures.bytes, input)
+      : undefined;
+    if (gl.isContextLost()) throw new Error("GPU context lost during composition");
+    if (frameFailed(gl)) throw new Error("A GPU pass of the composition failed");
+    return { pixels, foreground, standCover };
+  } finally {
+    textures ??= cached ?? undefined;
+    if (textures && textures.width * textures.height > CACHED_FRAME_PIXELS && cached === textures) {
       releaseTextures(textures);
       cached = null;
     }
   }
 }
+
+registerTileProgram({ key: "vegetation composite", fragment: FRAGMENT, vertex: VERTEX, outputs: ["rgba8", "rgba8"] });
+registerTileProgram({ key: "frameTerrain", fragment: TERRAIN_FRAGMENT, outputs: ["f32", "f32", "f32", "f32"] });
+registerTileProgram({ key: "standCoverPack", fragment: COVER_FRAGMENT, outputs: ["rgba8"] });

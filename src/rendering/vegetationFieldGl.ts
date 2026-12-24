@@ -11,6 +11,9 @@
  * integer hashes match exactly and the simplex noise differs only by float32
  * rounding. Without WebGL2 or float render targets every function returns
  * null and the caller stays on the CPU.
+ *
+ * With a composite frame (mountainCompositeGl.ts) the wash and shadow passes
+ * write into its layers instead, and nothing is read back.
  */
 import { simplexPermutation } from "../core/noise";
 
@@ -66,10 +69,26 @@ export interface VegetationBackgroundGlInput {
   dryNoiseStrength: number;
 }
 
+/** One layer of a texture array a pass draws into. */
+export interface LayerTarget {
+  array: WebGLTexture;
+  layer: number;
+}
+
+/** The texture array layers the vegetation passes fill for the compositor. */
+export interface VegetationLayerTargets {
+  tone: LayerTarget;
+  noise: LayerTarget;
+  dryness: LayerTarget;
+  washShadow: LayerTarget;
+  motifShadow: LayerTarget;
+}
+
 export interface VegetationWashShadowGlInput {
   domain: VegetationFieldDomain;
   grainSeed: number;
   clip: Uint8Array;
+  /** The wash tone; unused when it is read from the frame's layer. */
   tone: Float32Array;
   /** Receiver offsets of the three lateral taps, in pixels. */
   minus: readonly [number, number];
@@ -279,8 +298,11 @@ void main() {
 }
 `;
 
-/** The tone, wash noise and wetland dryness of buildFlowBackgroundTone. */
-const BACKGROUND_FRAGMENT = `${COMMON}
+/**
+ * The tone, wash noise and wetland dryness of buildFlowBackgroundTone, as one
+ * RGBA texel or as three single-channel layers.
+ */
+const backgroundFragment = (layered: boolean): string => `${COMMON}
 uniform sampler2D uPotential;
 uniform highp usampler2D uClip;
 uniform highp usampler2D uBiome;
@@ -293,7 +315,15 @@ uniform float uDryPatchScale;
 uniform float uDryStart;
 uniform float uDryEnd;
 uniform float uDryStrength;
-out vec4 outColor;
+${layered ? `layout(location = 0) out float outTone;
+layout(location = 1) out float outNoise;
+layout(location = 2) out float outDryness;
+void store(float tone, float noise, float dryness) {
+  outTone = tone;
+  outNoise = noise;
+  outDryness = dryness;
+}` : `out vec4 outColor;
+void store(float tone, float noise, float dryness) { outColor = vec4(tone, noise, dryness, 0.0); }`}
 
 // The cached potential, interpolated like sampleCachedVegetationField.
 float potentialAt(int x, int y) {
@@ -323,7 +353,7 @@ float filterSignedGradient(float value, float grain) {
 void main() {
   ivec2 pixel = ivec2(gl_FragCoord.xy);
   if (texelFetch(uClip, pixel, 0).r == 0u) {
-    outColor = vec4(0.0);
+    store(0.0, 0.0, 0.0);
     return;
   }
   float potential = potentialAt(pixel.x, pixel.y);
@@ -355,7 +385,7 @@ void main() {
       dryness = classified * uDryStrength * smoothStep(0.42, 0.62, tone);
     }
   }
-  outColor = vec4(tone, filterSignedGradient(washNoise, grain), dryness, 0.0);
+  store(tone, filterSignedGradient(washNoise, grain), dryness);
 }
 `;
 
@@ -384,9 +414,36 @@ void main() {
 `;
 }
 
-/** buildDirectionalWashShadowCoverage. */
-const WASH_SHADOW_FRAGMENT = packedFragment(/* glsl */ `
+/** The same single-channel passes as one 0..255 byte per pixel: the value times uStrength. */
+function byteLayerFragment(declarations: string, pixelValue: string): string {
+  return `${COMMON}
+${declarations}
+uniform float uStrength;
+layout(location = 0) out uint outByte;
+
+float pixelValue(ivec2 pixel) {
+${pixelValue}
+}
+
+void main() {
+  outByte = uint(clamp(floor(pixelValue(ivec2(gl_FragCoord.xy)) * uStrength * 255.0 + 0.5), 0.0, 255.0));
+}
+`;
+}
+
+const TONE_TEXTURE = /* glsl */ `
 uniform sampler2D uTone;
+float toneAt(ivec2 pixel) { return texelFetch(uTone, pixel, 0).r; }
+`;
+
+const TONE_LAYER = /* glsl */ `
+uniform highp sampler2DArray uToneArray;
+uniform int uToneLayer;
+float toneAt(ivec2 pixel) { return texelFetch(uToneArray, ivec3(pixel, uToneLayer), 0).r; }
+`;
+
+/** buildDirectionalWashShadowCoverage. */
+const WASH_SHADOW_DECLARATIONS = /* glsl */ `
 uniform highp usampler2D uClip;
 uniform vec2 uMinus;
 uniform vec2 uCentre;
@@ -404,12 +461,13 @@ float neutralWash(ivec2 pixel, vec2 offset) {
   int y1 = min(uSize.y - 1, y0 + 1);
   float tx = x - float(x0);
   float ty = y - float(y0);
-  float top = texelFetch(uTone, ivec2(x0, y0), 0).r * (1.0 - tx) + texelFetch(uTone, ivec2(x1, y0), 0).r * tx;
-  float bottom = texelFetch(uTone, ivec2(x0, y1), 0).r * (1.0 - tx) + texelFetch(uTone, ivec2(x1, y1), 0).r * tx;
+  float top = toneAt(ivec2(x0, y0)) * (1.0 - tx) + toneAt(ivec2(x1, y0)) * tx;
+  float bottom = toneAt(ivec2(x0, y1)) * (1.0 - tx) + toneAt(ivec2(x1, y1)) * tx;
   float value = top * (1.0 - ty) + bottom * ty;
   return 1.0 - smoothStep(0.05, 0.2, abs(value - 0.5));
 }
-`, /* glsl */ `
+`;
+const WASH_SHADOW_VALUE = /* glsl */ `
   if (texelFetch(uClip, pixel, 0).r == 0u) return 0.0;
   float band = neutralWash(pixel, uMinus) * 0.25 + neutralWash(pixel, uCentre) * 0.5
     + neutralWash(pixel, uPlus) * 0.25;
@@ -417,10 +475,10 @@ float neutralWash(ivec2 pixel, vec2 offset) {
   vec2 receiver = vec2(pixel) - uShift;
   float grain = 0.5 + grainAt(receiver, sourceAt(receiver)) * 0.5;
   return band * (1.0 - uWashShadowGrain * (0.42 - grain * 0.42)) * 0.8;
-`);
+`;
 
 /** buildNoisyDirectionalShadowCoverage. */
-const MOTIF_SHADOW_FRAGMENT = packedFragment(/* glsl */ `
+const MOTIF_SHADOW_DECLARATIONS = /* glsl */ `
 uniform sampler2D uAlpha;
 uniform highp usampler2D uClip;
 uniform vec2 uShift;
@@ -437,7 +495,8 @@ float alphaNearest(vec2 p) {
   if (x < 0 || y < 0 || x >= uSize.x || y >= uSize.y) return 0.0;
   return texelFetch(uAlpha, ivec2(x, y), 0).r;
 }
-`, /* glsl */ `
+`;
+const MOTIF_SHADOW_VALUE = /* glsl */ `
   if (texelFetch(uClip, pixel, 0).r == 0u) return 0.0;
   vec2 source = vec2(pixel) - uShift;
   float footprint = 0.0;
@@ -450,11 +509,13 @@ float alphaNearest(vec2 p) {
   float threshold = 0.46 - footprint * 0.12;
   if (grain <= threshold) return 0.0;
   return footprint * smoothStep(threshold, 0.94, grain) * (0.3 + grain * 0.7);
-`);
+`;
 
 export interface FieldGl {
   gl: WebGL2RenderingContext;
   programs: Map<string, WebGLProgram>;
+  /** Pass kinds whose framebuffer proved complete (see PassInput.checkOnce). */
+  complete: Set<string>;
   maxSize: number;
 }
 
@@ -472,13 +533,12 @@ function getFieldGl(): FieldGl | null {
       antialias: false,
       depth: false,
       stencil: false,
-      premultipliedAlpha: false,
       preserveDrawingBuffer: false,
       powerPreference: "high-performance",
     }) as WebGL2RenderingContext | null;
     if (!gl || !gl.getExtension("EXT_color_buffer_float")) return null;
     gl.bindVertexArray(gl.createVertexArray());
-    fieldGl = { gl, programs: new Map(), maxSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number };
+    fieldGl = { gl, programs: new Map(), complete: new Set(), maxSize: gl.getParameter(gl.MAX_TEXTURE_SIZE) as number };
   } catch {
     fieldGl = null;
   }
@@ -510,7 +570,84 @@ export function program(field: FieldGl, key: string, fragmentSource: string, ver
   return linked;
 }
 
-type TextureKind = "u8" | "unorm8" | "f32" | "i32" | "rgba32f" | "rgba8";
+type OutputKind = "rgba8" | "rgba32f" | "u8" | "f32" | "rgba8ui";
+
+/** A program an export tile always needs, with the formats it draws into. */
+export interface TileProgram {
+  key: string;
+  fragment: string;
+  vertex?: string;
+  outputs: readonly OutputKind[];
+}
+
+const tilePrograms: TileProgram[] = [];
+
+/** Adds a program to those warmTilePrograms prepares. */
+export function registerTileProgram(entry: TileProgram): void {
+  tilePrograms.push(entry);
+}
+
+/**
+ * Compiles every registered program and draws one pixel with it: drivers
+ * finish a program only at its first draw. A tile helper does this while it
+ * waits for its first tile, which otherwise took seconds longer than the rest.
+ */
+export function warmTilePrograms(): void {
+  withField(1, 1, (field) => {
+    const { gl } = field;
+    const waiting = tilePrograms.filter(({ key }) => !field.programs.has(key));
+    // All of them first, so that the driver can compile side by side.
+    const started = waiting.map(({ fragment, vertex }) => {
+      const linked = gl.createProgram()!;
+      for (const [type, source] of [[gl.VERTEX_SHADER, vertex ?? VERTEX], [gl.FRAGMENT_SHADER, fragment]] as const) {
+        const shader = gl.createShader(type)!;
+        gl.shaderSource(shader, source);
+        gl.compileShader(shader);
+        gl.attachShader(linked, shader);
+      }
+      gl.linkProgram(linked);
+      return linked;
+    });
+    waiting.forEach(({ key, outputs }, index) => {
+      const linked = started[index];
+      // The first tile compiles it again, and reports what is wrong.
+      if (!gl.getProgramParameter(linked, gl.LINK_STATUS)) return;
+      field.programs.set(key, linked);
+      const targets = outputs.map((kind) => texture(gl, kind, 1, 1, null));
+      const framebuffer = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      targets.forEach((target, attachment) => {
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + attachment, gl.TEXTURE_2D, target, 0);
+      });
+      gl.drawBuffers(targets.map((_, attachment) => gl.COLOR_ATTACHMENT0 + attachment));
+      gl.useProgram(linked);
+      // Samplers of different types may not share a unit; nothing is bound to them.
+      let unit = 0;
+      const uniforms = gl.getProgramParameter(linked, gl.ACTIVE_UNIFORMS) as number;
+      for (let uniform = 0; uniform < uniforms; uniform++) {
+        const { name, type } = gl.getActiveUniform(linked, uniform)!;
+        if (SAMPLER_TYPES.has(type)) {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+          gl.uniform1i(gl.getUniformLocation(linked, name), unit++);
+        }
+      }
+      gl.viewport(0, 0, 1, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.deleteFramebuffer(framebuffer);
+      for (const target of targets) gl.deleteTexture(target);
+    });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    // Waits for the draws, and leaves no error behind for a tile to find.
+    while (gl.getError() !== gl.NO_ERROR && !gl.isContextLost());
+  });
+}
+
+/** SAMPLER_2D, SAMPLER_2D_ARRAY and their int and unsigned kinds. */
+const SAMPLER_TYPES = new Set([0x8b5e, 0x8dc1, 0x8dca, 0x8dcf, 0x8dd2, 0x8dd7]);
+
+export type TextureKind = "u8" | "unorm8" | "f32" | "i32" | "rgba32f" | "rgba8" | "rgba8ui";
 
 export function texture(
   gl: WebGL2RenderingContext,
@@ -534,6 +671,8 @@ export function texture(
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, width, height, 0, gl.RED, gl.FLOAT, data);
   } else if (kind === "i32") {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32I, width, height, 0, gl.RED_INTEGER, gl.INT, data);
+  } else if (kind === "rgba8ui") {
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8UI, width, height, 0, gl.RGBA_INTEGER, gl.UNSIGNED_BYTE, data);
   } else if (kind === "rgba8") {
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
   } else {
@@ -563,8 +702,20 @@ interface PassInput {
   height: number;
   textures: Record<string, WebGLTexture>;
   uniforms: Record<string, UniformValue>;
+  /** Texture arrays by sampler name. */
+  arrays?: Record<string, WebGLTexture>;
   /** One render target per fragment output (default: one RGBA32F). */
   formats?: ReadonlyArray<"rgba32f" | "rgba8">;
+  /** Draws into these existing layers, one per fragment output, instead of new textures. */
+  into?: readonly LayerTarget[];
+  /** Draws onto this complete framebuffer, with its draw buffers and blending as set. */
+  onto?: WebGLFramebuffer;
+  /**
+   * Checks the framebuffer only for the first pass of this kind. The check
+   * waits for everything the GPU process has queued, and it depends on the
+   * formats alone. Whoever reads the result back checks frameFailed instead.
+   */
+  checkOnce?: boolean;
 }
 
 function domainUniforms(domain: VegetationFieldDomain): Record<string, UniformValue> {
@@ -592,23 +743,37 @@ export function drawPass(field: FieldGl, pass: PassInput): {
 } {
   const { gl } = field;
   const linked = program(field, pass.key, pass.fragment);
-  const targets = (pass.formats ?? ["rgba32f"]).map((format) => texture(gl, format, pass.width, pass.height, null));
-  const framebuffer = gl.createFramebuffer()!;
+  const targets = pass.into || pass.onto
+    ? []
+    : (pass.formats ?? ["rgba32f"]).map((format) => texture(gl, format, pass.width, pass.height, null));
+  const framebuffer = pass.onto ?? gl.createFramebuffer()!;
   gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
   targets.forEach((target, index) => {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + index, gl.TEXTURE_2D, target, 0);
   });
-  gl.drawBuffers(targets.map((_, index) => gl.COLOR_ATTACHMENT0 + index));
-  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
-    gl.deleteFramebuffer(framebuffer);
-    for (const target of targets) gl.deleteTexture(target);
-    throw new Error("Vegetation field framebuffer incomplete");
+  pass.into?.forEach(({ array, layer }, index) => {
+    gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + index, array, 0, layer);
+  });
+  if (!pass.onto) gl.drawBuffers((pass.into ?? targets).map((_, index) => gl.COLOR_ATTACHMENT0 + index));
+  if (!(pass.checkOnce && field.complete.has(pass.key))) {
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      gl.deleteFramebuffer(framebuffer);
+      for (const target of targets) gl.deleteTexture(target);
+      throw new Error("Vegetation field framebuffer incomplete");
+    }
+    field.complete.add(pass.key);
   }
   gl.useProgram(linked);
   let unit = 0;
   for (const [name, bound] of Object.entries(pass.textures)) {
     gl.activeTexture(gl.TEXTURE0 + unit);
     gl.bindTexture(gl.TEXTURE_2D, bound);
+    gl.uniform1i(gl.getUniformLocation(linked, name), unit);
+    unit++;
+  }
+  for (const [name, bound] of Object.entries(pass.arrays ?? {})) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, bound);
     gl.uniform1i(gl.getUniformLocation(linked, name), unit);
     unit++;
   }
@@ -630,6 +795,14 @@ export function drawPass(field: FieldGl, pass: PassInput): {
   gl.viewport(0, 0, pass.width, pass.height);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   return { target: targets[0], targets, framebuffer };
+}
+
+/** Whether a pass since the last call ran out of memory or drew on an incomplete framebuffer. */
+export function frameFailed(gl: WebGL2RenderingContext): boolean {
+  for (let error = gl.getError(); error !== gl.NO_ERROR && error !== gl.CONTEXT_LOST_WEBGL; error = gl.getError()) {
+    if (error === gl.OUT_OF_MEMORY || error === gl.INVALID_FRAMEBUFFER_OPERATION) return true;
+  }
+  return false;
 }
 
 export function readPass(gl: WebGL2RenderingContext, framebuffer: WebGLFramebuffer, width: number, height: number): Float32Array {
@@ -687,7 +860,16 @@ export function withField<T>(width: number, height: number, run: (field: FieldGl
  */
 export function renderVegetationBackgroundGl(
   input: VegetationBackgroundGlInput,
-): { tone: Float32Array; noise: Float32Array; dryness: Float32Array } | null {
+): { tone: Float32Array; noise: Float32Array; dryness: Float32Array } | null;
+/** The same into the frame's layers: true when they are filled. */
+export function renderVegetationBackgroundGl(
+  input: VegetationBackgroundGlInput,
+  layers: VegetationLayerTargets,
+): true | null;
+export function renderVegetationBackgroundGl(
+  input: VegetationBackgroundGlInput,
+  layers?: VegetationLayerTargets,
+): true | { tone: Float32Array; noise: Float32Array; dryness: Float32Array } | null {
   const { domain } = input;
   const { width, height } = domain;
   return withField(width, height, (field) => {
@@ -721,10 +903,11 @@ export function renderVegetationBackgroundGl(
       const waterDistance = texture(gl, "f32", width, height, input.waterDistance);
       owned.push(clip, biome, waterDistance);
       const background = drawPass(field, {
-        key: "background",
-        fragment: BACKGROUND_FRAGMENT,
+        key: layers ? "backgroundLayers" : "background",
+        fragment: backgroundFragment(layers !== undefined),
         width,
         height,
+        into: layers && [layers.tone, layers.noise, layers.dryness],
         textures: {
           uPerm: perm,
           uPotential: potential.target,
@@ -744,8 +927,9 @@ export function renderVegetationBackgroundGl(
           uDryStrength: input.dryNoiseStrength,
         },
       });
-      owned.push(background.target);
+      owned.push(...background.targets);
       framebuffers.push(background.framebuffer);
+      if (layers) return true;
       const pixels = readPass(gl, background.framebuffer, width, height);
       const total = width * height;
       const tone = new Float32Array(total);
@@ -821,17 +1005,19 @@ export function renderVegetationPotentialGl(input: VegetationPotentialGlInput): 
   });
 }
 
-function renderPackedPass(
+/** A single-channel pass, read back as floats or stored as `strength` times its value in a byte layer. */
+function renderSingleChannelPass(
   domain: VegetationFieldDomain,
   grainSeed: number,
   key: string,
-  fragment: string,
+  shader: { declarations: string; value: string },
   textures: (gl: WebGL2RenderingContext) => Record<string, WebGLTexture>,
   uniforms: Record<string, UniformValue>,
-): Float32Array | null {
+  layer?: { target: LayerTarget; strength: number; arrays?: Record<string, WebGLTexture> },
+): Float32Array | true | null {
   const { width, height } = domain;
   const packedWidth = Math.ceil(width / 4);
-  return withField(width, height, (field) => {
+  return withField<Float32Array | true>(width, height, (field) => {
     const { gl } = field;
     const owned: WebGLTexture[] = [];
     let framebuffer: WebGLFramebuffer | undefined;
@@ -842,15 +1028,18 @@ function renderPackedPass(
       const inputs = textures(gl);
       owned.push(...Object.values(inputs));
       const pass = drawPass(field, {
-        key,
-        fragment,
-        width: packedWidth,
+        key: layer ? `${key}Layer` : key,
+        fragment: (layer ? byteLayerFragment : packedFragment)(shader.declarations, shader.value),
+        width: layer ? width : packedWidth,
         height,
         textures: { uPerm: perm, ...inputs },
-        uniforms: { ...domainUniforms(domain), ...uniforms },
+        arrays: layer?.arrays,
+        uniforms: { ...domainUniforms(domain), ...uniforms, ...(layer ? { uStrength: layer.strength } : {}) },
+        into: layer && [layer.target],
       });
-      owned.push(pass.target);
+      owned.push(...pass.targets);
       framebuffer = pass.framebuffer;
+      if (layer) return true;
       return unpackLanes(readPass(gl, framebuffer, packedWidth, height), width, height);
     } finally {
       if (framebuffer) gl.deleteFramebuffer(framebuffer);
@@ -861,10 +1050,24 @@ function renderPackedPass(
 }
 
 /** buildDirectionalWashShadowCoverage on the GPU, or null. */
-export function renderVegetationWashShadowGl(input: VegetationWashShadowGlInput): Float32Array | null {
+export function renderVegetationWashShadowGl(input: VegetationWashShadowGlInput): Float32Array | null;
+/** The shadow bytes (coverage times `strength`) from the frame's tone into its layer. */
+export function renderVegetationWashShadowGl(
+  input: VegetationWashShadowGlInput,
+  layers: VegetationLayerTargets,
+  strength: number,
+): true | null;
+export function renderVegetationWashShadowGl(
+  input: VegetationWashShadowGlInput,
+  layers?: VegetationLayerTargets,
+  strength = 1,
+): Float32Array | true | null {
   const { width, height } = input.domain;
-  return renderPackedPass(input.domain, input.grainSeed, "washShadow", WASH_SHADOW_FRAGMENT, (gl) => ({
-    uTone: texture(gl, "f32", width, height, input.tone),
+  return renderSingleChannelPass(input.domain, input.grainSeed, "washShadow", {
+    declarations: (layers ? TONE_LAYER : TONE_TEXTURE) + WASH_SHADOW_DECLARATIONS,
+    value: WASH_SHADOW_VALUE,
+  }, (gl) => ({
+    ...(layers ? {} : { uTone: texture(gl, "f32", width, height, input.tone) }),
     uClip: texture(gl, "u8", width, height, input.clip),
   }), {
     uMinus: input.minus,
@@ -872,19 +1075,34 @@ export function renderVegetationWashShadowGl(input: VegetationWashShadowGlInput)
     uPlus: input.plus,
     uShift: [input.shiftX, input.shiftY],
     uWashShadowGrain: input.washShadowGrain,
-  });
+    ...(layers ? { uToneLayer: { int: layers.tone.layer } } : {}),
+  }, layers && { target: layers.washShadow, strength, arrays: { uToneArray: layers.tone.array } });
 }
 
 /** buildNoisyDirectionalShadowCoverage on the GPU, or null. */
-export function renderVegetationMotifShadowGl(input: VegetationMotifShadowGlInput): Float32Array | null {
+export function renderVegetationMotifShadowGl(input: VegetationMotifShadowGlInput): Float32Array | null;
+/** The shadow bytes (coverage times `strength`) into the frame's layer. */
+export function renderVegetationMotifShadowGl(
+  input: VegetationMotifShadowGlInput,
+  layers: VegetationLayerTargets,
+  strength: number,
+): true | null;
+export function renderVegetationMotifShadowGl(
+  input: VegetationMotifShadowGlInput,
+  layers?: VegetationLayerTargets,
+  strength = 1,
+): Float32Array | true | null {
   const { width, height } = input.domain;
-  return renderPackedPass(input.domain, input.grainSeed, "motifShadow", MOTIF_SHADOW_FRAGMENT, (gl) => ({
+  return renderSingleChannelPass(input.domain, input.grainSeed, "motifShadow", {
+    declarations: MOTIF_SHADOW_DECLARATIONS,
+    value: MOTIF_SHADOW_VALUE,
+  }, (gl) => ({
     uAlpha: texture(gl, "unorm8", width, height, input.alpha),
     uClip: texture(gl, "u8", width, height, input.clip),
   }), {
     uShift: [input.shiftX, input.shiftY],
     uGrainRadius: input.grainRadius,
-  });
+  }, layers && { target: layers.motifShadow, strength });
 }
 
 export interface StandWashGlInput {
@@ -941,6 +1159,7 @@ uniform float uEdgeTo;
 uniform float uWashStrength;
 uniform float uWashCellStrength;
 uniform float uLightStrength;
+uniform int uPremultiply;
 uniform vec3 uWash;
 uniform vec3 uWarm;
 layout(location = 0) out vec4 outFill;
@@ -1017,6 +1236,7 @@ void main() {
       wash = toBytes(wash + delta);
     }
   }
+  if (uPremultiply == 1) wash = floor(wash * washAlpha / 255.0 + 0.5);
   outFill = vec4(fill, 255.0) / 255.0;
   outWash = vec4(wash, washAlpha) / 255.0;
 }
@@ -1029,6 +1249,38 @@ void main() {
 export function renderStandWashGl(
   input: StandWashGlInput,
 ): { fill: Uint8ClampedArray<ArrayBuffer>; wash: Uint8ClampedArray<ArrayBuffer> } | null {
+  const { width, height } = input;
+  return drawStandWash(input, false, (gl, framebuffer) => ({
+    fill: readPassBytes(gl, framebuffer, 0, width, height),
+    wash: readPassBytes(gl, framebuffer, 1, width, height),
+  }));
+}
+
+/** The same textures as images that stay on the GPU, for canvases to draw from. */
+export function renderStandWashImages(input: StandWashGlInput): { fill: ImageBitmap; wash: ImageBitmap } | null {
+  const { width, height } = input;
+  return drawStandWash(input, true, (gl, framebuffer) => {
+    const canvas = gl.canvas as OffscreenCanvas;
+    const image = (attachment: number): ImageBitmap => {
+      // Every transfer takes the drawing buffer away; the canvas gets a new one.
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, framebuffer);
+      gl.readBuffer(gl.COLOR_ATTACHMENT0 + attachment);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+      // Texel row 0 is the image's top row, which the canvas keeps at its highest y.
+      gl.blitFramebuffer(0, 0, width, height, 0, height, width, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      return canvas.transferToImageBitmap();
+    };
+    canvas.width = width;
+    canvas.height = height;
+    return { fill: image(0), wash: image(1) };
+  });
+}
+
+function drawStandWash<T>(
+  input: StandWashGlInput,
+  premultiply: boolean,
+  output: (gl: WebGL2RenderingContext, framebuffer: WebGLFramebuffer) => T,
+): T | null {
   const { width, height } = input;
   if (input.mw <= 0 || input.mh <= 0) return null;
   return withField(Math.max(width, input.mw), Math.max(height, input.mh), (field) => {
@@ -1064,6 +1316,7 @@ export function renderStandWashGl(
         fragment: STAND_WASH_FRAGMENT,
         width,
         height,
+        checkOnce: premultiply,
         formats: ["rgba8", "rgba8"],
         textures,
         uniforms: {
@@ -1082,16 +1335,14 @@ export function renderStandWashGl(
           uWashStrength: input.washStrength,
           uWashCellStrength: input.washCellStrength,
           uLightStrength: input.lightStrength,
+          uPremultiply: { int: premultiply ? 1 : 0 },
           uWash: [input.wash[0], input.wash[1], input.wash[2]],
           uWarm: [input.warm[0], input.warm[1], input.warm[2]],
         },
       });
       owned.push(...pass.targets);
       framebuffer = pass.framebuffer;
-      return {
-        fill: readPassBytes(gl, framebuffer, 0, width, height),
-        wash: readPassBytes(gl, framebuffer, 1, width, height),
-      };
+      return output(gl, framebuffer);
     } finally {
       if (framebuffer) gl.deleteFramebuffer(framebuffer);
       for (const owner of owned) gl.deleteTexture(owner);
@@ -1489,3 +1740,17 @@ function gapTexels(gaps: Float32Array): Float32Array {
   }
   return texels;
 }
+
+registerTileProgram({ key: "potential", fragment: POTENTIAL_FRAGMENT, outputs: ["rgba32f"] });
+registerTileProgram({ key: "backgroundLayers", fragment: backgroundFragment(true), outputs: ["f32", "f32", "f32"] });
+registerTileProgram({
+  key: "washShadowLayer",
+  fragment: byteLayerFragment(TONE_LAYER + WASH_SHADOW_DECLARATIONS, WASH_SHADOW_VALUE),
+  outputs: ["u8"],
+});
+registerTileProgram({
+  key: "motifShadowLayer",
+  fragment: byteLayerFragment(MOTIF_SHADOW_DECLARATIONS, MOTIF_SHADOW_VALUE),
+  outputs: ["u8"],
+});
+registerTileProgram({ key: "standWash", fragment: STAND_WASH_FRAGMENT, outputs: ["rgba8", "rgba8"] });

@@ -120,6 +120,8 @@ export function mountainIllustrationInkAlpha(illustration: MountainIllustration)
   return ink;
 }
 
+const MAX_STYLES_PER_ILLUSTRATION = 2;
+
 function buildMountainCameraIllustration(
   illustration: MountainIllustration | MountainCameraIllustrationLayers,
   style: MountainCameraIllustrationStyle,
@@ -189,6 +191,10 @@ function buildMountainCameraIllustration(
     inkAlpha[i] = Math.round(alpha * 255);
   }
   const built = { rgba: output, inkAlpha };
+  // Dragging a color picker asks for a new texture per step: keep the last few.
+  while (styleCache.size >= MAX_STYLES_PER_ILLUSTRATION) {
+    styleCache.delete(styleCache.keys().next().value!);
+  }
   styleCache.set(cacheKey, built);
   return built;
 }

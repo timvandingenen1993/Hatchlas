@@ -203,6 +203,9 @@ export function getContourTangentAt(
     : { tx: -ddy / length, ty: ddx / length, valid: true };
 }
 
+/** Columns the distance transform copies together. */
+const DISTANCE_COLUMN_BLOCK = 16;
+
 /** Exact Euclidean distance from non-zero cells to the nearest zero cell. */
 export function buildDistanceField(
   insideMask: Uint8Array,
@@ -220,16 +223,17 @@ export function buildDistanceField(
   const envelope = new Int32Array(maxLength);
   const boundaries = new Float64Array(maxLength + 1);
 
-  const transformLine = (length: number): void => {
+  /** Transforms the cells `from`..`length` of the line. */
+  const transformLine = (from: number, length: number): void => {
     let firstFinite = -1;
-    for (let i = 0; i < length; i++) {
+    for (let i = from; i < length; i++) {
       if (lineValues[i] < finiteLimit) {
         firstFinite = i;
         break;
       }
     }
     if (firstFinite < 0) {
-      lineDistance.fill(inf, 0, length);
+      lineDistance.fill(inf, from, length);
       return;
     }
     let k = 0;
@@ -256,7 +260,7 @@ export function buildDistanceField(
       boundaries[k + 1] = Number.POSITIVE_INFINITY;
     }
     k = 0;
-    for (let q = 0; q < length; q++) {
+    for (let q = from; q < length; q++) {
       while (k < length - 1 && boundaries[k + 1] < q) k++;
       const source = envelope[k];
       const delta = q - source;
@@ -264,19 +268,58 @@ export function buildDistanceField(
     }
   };
 
+  // Along a row the nearest zero cell is the last one on either side.
   for (let y = 0; y < height; y++) {
     const offset = y * width;
-    for (let x = 0; x < width; x++) lineValues[x] = insideMask[offset + x] ? inf : 0;
-    transformLine(width);
-    rowSquared.set(lineDistance.subarray(0, width), offset);
+    let nearest = -1;
+    for (let x = 0; x < width; x++) {
+      if (!insideMask[offset + x]) nearest = x;
+      const delta = x - nearest;
+      rowSquared[offset + x] = nearest < 0 ? inf : delta * delta;
+    }
+    if (nearest < 0) continue;
+    for (let x = nearest - 1; x >= 0; x--) {
+      if (!insideMask[offset + x]) nearest = x;
+      const delta = nearest - x;
+      const squared = delta * delta;
+      if (squared < rowSquared[offset + x]) rowSquared[offset + x] = squared;
+    }
   }
-  for (let x = 0; x < width; x++) {
-    for (let y = 0; y < height; y++) lineValues[y] = rowSquared[y * width + x];
-    transformLine(height);
+  // Columns are copied in and out a block at a time, so each row's cache
+  // line serves the whole block.
+  const block = new Float32Array(DISTANCE_COLUMN_BLOCK * height);
+  for (let x0 = 0; x0 < width; x0 += DISTANCE_COLUMN_BLOCK) {
+    const columns = Math.min(DISTANCE_COLUMN_BLOCK, width - x0);
     for (let y = 0; y < height; y++) {
-      const squared = lineDistance[y];
-      distance[y * width + x] =
-        squared >= finiteLimit ? 1e6 : Math.min(1e6, Math.sqrt(Math.max(0, squared)));
+      const offset = y * width + x0;
+      for (let column = 0; column < columns; column++) block[column * height + y] = rowSquared[offset + column];
+    }
+    for (let column = 0; column < columns; column++) {
+      const start = column * height;
+      // Nothing beyond a zero cell can be nearer than the zero cell itself,
+      // so each run between two of them is transformed on its own.
+      let from = 0;
+      while (from < height) {
+        if (block[start + from] === 0) {
+          from++;
+          continue;
+        }
+        const first = Math.max(0, from - 1);
+        let end = from;
+        while (end < height && block[start + end] !== 0) end++;
+        const last = Math.min(height, end + 1);
+        for (let y = first; y < last; y++) lineValues[y] = block[start + y];
+        transformLine(first, last);
+        for (let y = from; y < end; y++) {
+          const squared = lineDistance[y];
+          block[start + y] = squared >= finiteLimit ? 1e6 : Math.min(1e6, Math.sqrt(squared));
+        }
+        from = end;
+      }
+    }
+    for (let y = 0; y < height; y++) {
+      const offset = y * width + x0;
+      for (let column = 0; column < columns; column++) distance[offset + column] = block[column * height + y];
     }
   }
   return distance;
@@ -382,6 +425,12 @@ export function paintInkDisk(
   }
 }
 
+/** The farthest from its axis a stroke of `radius` can leave ink. */
+export function inkReach(radius: number, smoothing: number, solidCore = false): number {
+  const variation = 0.6 / (1 + smoothing * 0.8);
+  return radius * (solidCore ? 1 : 1 + variation * 0.65 + 0.0825) + 0.65;
+}
+
 export function paintInkSegment(
   alpha: Uint8Array,
   clip: Uint8Array,
@@ -419,11 +468,7 @@ export function paintInkSegment(
   const invLengthSquared = 1 / lengthSquared;
   const variation = 0.6 / (1 + smoothing * 0.8);
   const inkOpacity = clamp01(opacity);
-  const searchRadius = Math.max(3, radius * 2.6 + 2.5);
-  const maxLocalRadius = radius * (
-    solidCore ? 1 : 1 + variation * 0.65 + 0.0825
-  );
-  const maxDistance = maxLocalRadius + 0.65;
+  const maxDistance = inkReach(radius, smoothing, solidCore);
   const maxDistanceSquared = maxDistance * maxDistance;
   // Pressure is sampled for every candidate pixel. Resolve the lookup table
   // once per segment instead of rebuilding its key and map lookup for every
@@ -436,19 +481,19 @@ export function paintInkSegment(
   // min/max and optional-clip lookups for every row in the brush footprint.
   const minY = Math.max(
     clipRect?.minY ?? 0,
-    Math.floor(Math.min(y0, y1) - searchRadius),
+    Math.floor(Math.min(y0, y1) - maxDistance),
   );
   const maxY = Math.min(
     clipRect?.maxY ?? (height - 1),
-    Math.ceil(Math.max(y0, y1) + searchRadius),
+    Math.ceil(Math.max(y0, y1) + maxDistance),
   );
   const minX = Math.max(
     clipRect?.minX ?? 0,
-    Math.floor(Math.min(x0, x1) - searchRadius),
+    Math.floor(Math.min(x0, x1) - maxDistance),
   );
   const maxX = Math.min(
     clipRect?.maxX ?? (width - 1),
-    Math.ceil(Math.max(x0, x1) + searchRadius),
+    Math.ceil(Math.max(x0, x1) + maxDistance),
   );
   for (let y = minY; y <= maxY; y++) {
     const rowOffset = y * width;
@@ -580,11 +625,11 @@ export function paintInkSegmentsBatched(
   maxYs.fill(0);
   for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
     const segment = segments[segmentIndex];
-    const searchRadius = Math.max(3, segment.radius * 2.6 + 2.5);
-    const minX = Math.max(0, Math.floor(Math.min(segment.x0, segment.x1) - searchRadius));
-    const maxX = Math.min(width - 1, Math.ceil(Math.max(segment.x0, segment.x1) + searchRadius));
-    const minY = Math.max(0, Math.floor(Math.min(segment.y0, segment.y1) - searchRadius));
-    const maxY = Math.min(height - 1, Math.ceil(Math.max(segment.y0, segment.y1) + searchRadius));
+    const reach = inkReach(segment.radius, segment.smoothing, segment.solidCore);
+    const minX = Math.max(0, Math.floor(Math.min(segment.x0, segment.x1) - reach));
+    const maxX = Math.min(width - 1, Math.ceil(Math.max(segment.x0, segment.x1) + reach));
+    const minY = Math.max(0, Math.floor(Math.min(segment.y0, segment.y1) - reach));
+    const maxY = Math.min(height - 1, Math.ceil(Math.max(segment.y0, segment.y1) + reach));
     minXs[segmentIndex] = minX;
     minYs[segmentIndex] = minY;
     maxXs[segmentIndex] = maxX;
@@ -664,18 +709,24 @@ export function paintInkSegmentsBatched(
   }
 }
 
-const EMPTY_POISSON_CELL: readonly number[] = [];
+/** Most cells a PoissonGrid allocates (16 MB); larger maps get larger cells. */
+const MAX_POISSON_CELLS = 4_194_304;
 
+/**
+ * Placed circles in a flat grid, to test whether another one fits. The cell
+ * size affects only the speed, never the answer.
+ */
 export class PoissonGrid {
   private readonly width: number;
   private readonly height: number;
   private readonly cellSize: number;
   private readonly columns: number;
   private readonly rows: number;
-  /** Cells are materialized only when they contain at least one point. */
-  /** Cells are materialized only when they contain at least one point. */
-  private readonly grid = new Map<number, number[]>();
-  private readonly points: Array<{ x: number; y: number; radius: number }> = [];
+  /** Per cell the last point placed in it; `next` leads to the ones before. */
+  private readonly head: Int32Array;
+  private next = new Int32Array(256);
+  private circles = new Float64Array(256 * 3);
+  private count = 0;
   private maximumRadius = 0;
 
   constructor(
@@ -685,32 +736,36 @@ export class PoissonGrid {
   ) {
     this.width = width;
     this.height = height;
-    this.cellSize = Math.max(1, minimumRadius / Math.SQRT2);
+    this.cellSize = Math.max(
+      1,
+      minimumRadius / Math.SQRT2,
+      Math.sqrt((width * height) / MAX_POISSON_CELLS),
+    );
     this.columns = Math.ceil(width / this.cellSize);
     this.rows = Math.ceil(height / this.cellSize);
+    this.head = new Int32Array(this.columns * this.rows).fill(-1);
   }
 
   isClear(x: number, y: number, radius: number): boolean {
     if (x < 0 || x >= this.width || y < 0 || y >= this.height) return false;
-    const gx = Math.floor(x / this.cellSize);
-    const gy = Math.floor(y / this.cellSize);
+    const { cellSize, columns, head, next, circles } = this;
     // A point can be excluded by the sum of its radius and a previously
     // placed point's radius. Search far enough to include the largest stored
     // point before applying that exact pairwise test below.
-    const reach = Math.ceil((radius + this.maximumRadius) / this.cellSize) + 1;
-    for (let oy = -reach; oy <= reach; oy++) {
-      const row = gy + oy;
-      if (row < 0 || row >= this.rows) continue;
-      for (let ox = -reach; ox <= reach; ox++) {
-        const column = gx + ox;
-        if (column < 0 || column >= this.columns) continue;
-        for (const pointIndex of this.grid.get(row * this.columns + column) ?? EMPTY_POISSON_CELL) {
-          const point = this.points[pointIndex];
+    const reach = radius + this.maximumRadius;
+    const column0 = Math.max(0, Math.floor((x - reach) / cellSize));
+    const column1 = Math.min(columns - 1, Math.floor((x + reach) / cellSize));
+    const row0 = Math.max(0, Math.floor((y - reach) / cellSize));
+    const row1 = Math.min(this.rows - 1, Math.floor((y + reach) / cellSize));
+    for (let row = row0; row <= row1; row++) {
+      const offset = row * columns;
+      for (let column = column0; column <= column1; column++) {
+        for (let point = head[offset + column]; point >= 0; point = next[point]) {
           // For equal-sized lines this is exactly 2 * radius, keeping their
           // rendered footprints from touching or overlapping.
-          const required = radius + point.radius;
-          const dx = x - point.x;
-          const dy = y - point.y;
+          const required = radius + circles[point * 3 + 2];
+          const dx = x - circles[point * 3];
+          const dy = y - circles[point * 3 + 1];
           if (dx * dx + dy * dy < required * required) return false;
         }
       }
@@ -719,17 +774,23 @@ export class PoissonGrid {
   }
 
   add(x: number, y: number, radius: number): void {
-    const index = this.points.length;
-    this.points.push({ x, y, radius });
-    this.maximumRadius = Math.max(this.maximumRadius, radius);
-    const gx = Math.floor(x / this.cellSize);
-    const gy = Math.floor(y / this.cellSize);
-    const cellIndex = gy * this.columns + gx;
-    let cell = this.grid.get(cellIndex);
-    if (!cell) {
-      cell = [];
-      this.grid.set(cellIndex, cell);
+    // Nothing is ever clear outside the map, so points there exclude nobody.
+    if (!(x >= 0 && x < this.width && y >= 0 && y < this.height)) return;
+    const point = this.count++;
+    if (point === this.next.length) {
+      const next = new Int32Array(point * 2);
+      next.set(this.next);
+      this.next = next;
+      const circles = new Float64Array(point * 6);
+      circles.set(this.circles);
+      this.circles = circles;
     }
-    cell.push(index);
+    this.circles[point * 3] = x;
+    this.circles[point * 3 + 1] = y;
+    this.circles[point * 3 + 2] = radius;
+    this.maximumRadius = Math.max(this.maximumRadius, radius);
+    const cell = Math.floor(y / this.cellSize) * this.columns + Math.floor(x / this.cellSize);
+    this.next[point] = this.head[cell];
+    this.head[cell] = point;
   }
 }
