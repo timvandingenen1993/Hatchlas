@@ -190,7 +190,7 @@ describe('water renderer', () => {
       }
     }
     expect(painted).toBeGreaterThan(500);
-  }, 30_000);
+  });
 
   it('unifies river mouths seamlessly into the ocean with continuous bank outlines', () => {
     const width = 72;

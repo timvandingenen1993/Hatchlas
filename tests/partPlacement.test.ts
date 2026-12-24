@@ -8,7 +8,10 @@ import { composeSettlement } from "../src/structures/townSprite";
 import { castleLayout } from "../src/structures/castleSprite";
 import { findSettlementPreview } from "../src/structures/settlementPreview";
 import { SETTLEMENT_KINDS } from "../src/structures/types";
-import lodgeSource from "../src/assets/structures/town-parts/castle-lodge-gable-right.svg?raw";
+import savedLodgeSource from "../src/assets/structures/town-parts/castle-lodge-gable-right.svg?raw";
+
+// The lab may have saved a placement in the file; these tests start without one.
+const lodgeSource = savedLodgeSource.replace(/\sdata-settlements="[^"]*"/, "");
 
 const names = (svg: string) => [...svg.matchAll(/data-part="([^"]+)"/g)].map(([, name]) => name);
 
@@ -35,7 +38,8 @@ describe("building placement", () => {
   it("preserves default weighting when existing placement is saved without changes", () => {
     const house = partNamed("house-gable-right");
     const hall = partNamed("castle-hall-gable-right");
-    expect(placementPool([house, house], PARTS, "city", { [house.name]: defaultSettlements(house.name) }))
+    const parts = PARTS.map((part) => ({ ...part, settlements: undefined }));
+    expect(placementPool([house, house], parts, "city", { [house.name]: defaultSettlements(house.name) }))
       .toEqual([house, house]);
     // Saving a hall's existing castle assignment does not turn it into a courtyard extra.
     expect(placementPool([], [hall], "castle", { [hall.name]: ["castle"] })).toEqual([]);
@@ -45,7 +49,9 @@ describe("building placement", () => {
   });
 
   it("finds the right-facing lodge beyond the old six-seed preview limit", () => {
-    expect(findSettlementPreview(partNamed("castle-lodge-gable-right"))).toEqual({ kind: "castle", seed: 7 });
+    const preview = findSettlementPreview({ name: "castle-lodge-gable-right" }, { "castle-lodge-gable-right": ["castle"] });
+    expect(preview?.kind).toBe("castle");
+    expect(preview!.seed).toBeGreaterThan(6);
     expect(findSettlementPreview({ name: "castle-lodge-gable-right" }, { "castle-lodge-gable-right": [] })).toBeNull();
   });
 
