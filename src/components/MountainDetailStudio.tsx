@@ -3,6 +3,7 @@
  */
 import { INSPECTOR_BOUNDS } from "../config/inspectorBounds";
 import { DESERT_DEFAULT_SPOT_COLOR, DESERT_DUNE_DEFAULTS } from "../rendering/desertDunes";
+import { FARMLAND_DEFAULTS } from "../rendering/farmland";
 import {
   lazy,
   Suspense,
@@ -134,7 +135,9 @@ import type {
   FullTerrainCameraType,
 } from "../rendering/fullTerrainCameraRenderer";
 import { downloadGrayscale16BitPng } from "../utils/heightmapExport";
-import defaultHeightmapUrl from "../assets/nz-linz-dem.tif";
+import defaultHeightmapUrl from "../assets/default-region-dem.tif";
+import { DEFAULT_HEIGHTMAP_SOURCE_NAME } from "../structures/defaultStructures";
+import { STRUCTURES_STORAGE_KEY } from "../structures/structureStore";
 import currentSettingsText from "../../currentSettings?raw";
 const baselineSettings = JSON.parse(currentSettingsText) as Record<string, unknown>;
 /** Default tree, shrub and clustering values of one biome, for the inspector's reset. */
@@ -354,7 +357,21 @@ interface MountainDetailSettingsSnapshot {
   vegetationSwirlStrength: number;
   vegetationTerrainFollowing: number;
   vegetationDesertDunes: boolean;
+  vegetationCoastalDunes: boolean;
+  vegetationCoastalDuneSpacingKm: number;
+  vegetationCoastalDuneStrength: number;
+  coastalBeachWidth: number;
   vegetationDesertDuneSpacingKm: number;
+  farmlandEnabled: boolean;
+  farmlandReach: number;
+  farmlandParcelScale: number;
+  farmlandOceanSetback: number;
+  farmlandMaxSlopeDeg: number;
+  farmlandMaxElevation: number;
+  farmlandIntensity: number;
+  farmlandPastureShare: number;
+  farmlandHedgerowDensity: number;
+  farmlandClearForests: boolean;
   vegetationDesertHighlight: number;
   vegetationDesertWashShadow: number;
   vegetationDesertLineBreaks: number;
@@ -460,6 +477,12 @@ interface MountainDetailSettingsSnapshot {
   wetlandPoolContourLength: number;
   wetlandPuddleSeed: number;
   oceanRippleCount: number;
+  coastBathymetryTerraces: number;
+  coastBathymetryContourOpacity: number;
+  oceanWatercolorGrain: number;
+  deepOceanWaveInkOpacity: number;
+  waterRiverBankHalo: number;
+  waterCenterSheen: number;
   deepOceanSwells: boolean;
   deepOceanSwellDensity: number;
   lakeFullDepthM: number;
@@ -739,7 +762,21 @@ export function MountainDetailStudio({
   const [vegetationSwirlStrength, setVegetationSwirlStrength] = useState<number>(0.65);
   const [vegetationTerrainFollowing, setVegetationTerrainFollowing] = useState<number>(0.35);
   const [vegetationDesertDunes, setVegetationDesertDunes] = useState<boolean>(DESERT_DUNE_DEFAULTS.enabled);
+  const [vegetationCoastalDunes, setVegetationCoastalDunes] = useState<boolean>(DESERT_DUNE_DEFAULTS.coastalDunes);
+  const [vegetationCoastalDuneSpacingKm, setVegetationCoastalDuneSpacingKm] = useState<number>(DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm);
+  const [vegetationCoastalDuneStrength, setVegetationCoastalDuneStrength] = useState<number>(DESERT_DUNE_DEFAULTS.coastalDuneStrength);
+  const [coastalBeachWidth, setCoastalBeachWidth] = useState<number>(1);
   const [vegetationDesertDuneSpacingKm, setVegetationDesertDuneSpacingKm] = useState<number>(DESERT_DUNE_DEFAULTS.spacingKm);
+  const [farmlandEnabled, setFarmlandEnabled] = useState<boolean>(FARMLAND_DEFAULTS.enabled);
+  const [farmlandReach, setFarmlandReach] = useState<number>(FARMLAND_DEFAULTS.reach);
+  const [farmlandParcelScale, setFarmlandParcelScale] = useState<number>(FARMLAND_DEFAULTS.parcelScale);
+  const [farmlandOceanSetback, setFarmlandOceanSetback] = useState<number>(FARMLAND_DEFAULTS.oceanSetback);
+  const [farmlandMaxSlopeDeg, setFarmlandMaxSlopeDeg] = useState<number>(FARMLAND_DEFAULTS.maxSlopeDeg);
+  const [farmlandMaxElevation, setFarmlandMaxElevation] = useState<number>(FARMLAND_DEFAULTS.maxElevation);
+  const [farmlandIntensity, setFarmlandIntensity] = useState<number>(FARMLAND_DEFAULTS.intensity);
+  const [farmlandPastureShare, setFarmlandPastureShare] = useState<number>(FARMLAND_DEFAULTS.pastureShare);
+  const [farmlandHedgerowDensity, setFarmlandHedgerowDensity] = useState<number>(FARMLAND_DEFAULTS.hedgerowDensity);
+  const [farmlandClearForests, setFarmlandClearForests] = useState<boolean>(FARMLAND_DEFAULTS.clearForests);
   const [vegetationDesertHighlight, setVegetationDesertHighlight] = useState<number>(DESERT_DUNE_DEFAULTS.highlight);
   const [vegetationDesertWashShadow, setVegetationDesertWashShadow] = useState<number>(DESERT_DUNE_DEFAULTS.washShadow);
   const [vegetationDesertLineBreaks, setVegetationDesertLineBreaks] = useState<number>(DESERT_DUNE_DEFAULTS.lineBreaks);
@@ -901,7 +938,13 @@ export function MountainDetailStudio({
     useState<number>(1.8);
   const [wetlandPuddleSeed, setWetlandPuddleSeed] =
     useState<number>(23817);
-  const [oceanRippleCount, setOceanRippleCount] = useState<number>(5);
+  const [oceanRippleCount, setOceanRippleCount] = useState<number>(4);
+  const [coastBathymetryTerraces, setCoastBathymetryTerraces] = useState<number>(0.72);
+  const [coastBathymetryContourOpacity, setCoastBathymetryContourOpacity] = useState<number>(0.48);
+  const [oceanWatercolorGrain, setOceanWatercolorGrain] = useState<number>(0.78);
+  const [deepOceanWaveInkOpacity, setDeepOceanWaveInkOpacity] = useState<number>(0.84);
+  const [waterRiverBankHalo, setWaterRiverBankHalo] = useState<number>(0.5);
+  const [waterCenterSheen, setWaterCenterSheen] = useState<number>(0.44);
   const [deepOceanSwells, setDeepOceanSwells] = useState<boolean>(true);
   const [deepOceanSwellDensity, setDeepOceanSwellDensity] = useState<number>(0.18);
   const [lakeFullDepthM, setLakeFullDepthM] = useState<number>(15);
@@ -992,7 +1035,7 @@ export function MountainDetailStudio({
     oceanMask?: Uint8Array;
   } | null>(null);
   const [heightmapSourceName, setHeightmapSourceName] = useState<string>(
-    "nz-linz-dem.tif",
+    DEFAULT_HEIGHTMAP_SOURCE_NAME,
   );
   /** Real-world scale of the current heightmap; null for plain images and the bundled map. */
   const [heightmapMetadata, setHeightmapMetadata] = useState<HeightmapGeoMetadata | null>(null);
@@ -1435,7 +1478,21 @@ export function MountainDetailStudio({
       setVegetationSwirlStrength(readStoredNumber(stored, "vegetationSwirlStrength", 0.65, 0, 1));
       setVegetationTerrainFollowing(readStoredNumber(stored, "vegetationTerrainFollowing", 0.35, 0, 1));
       setVegetationDesertDunes(readStoredBoolean(stored, "vegetationDesertDunes", DESERT_DUNE_DEFAULTS.enabled));
+      setVegetationCoastalDunes(readStoredBoolean(stored, "vegetationCoastalDunes", DESERT_DUNE_DEFAULTS.coastalDunes));
+      setVegetationCoastalDuneSpacingKm(readStoredNumber(stored, "vegetationCoastalDuneSpacingKm", DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm, 0.08, 12));
+      setVegetationCoastalDuneStrength(readStoredNumber(stored, "vegetationCoastalDuneStrength", DESERT_DUNE_DEFAULTS.coastalDuneStrength, 0, 1));
+      setCoastalBeachWidth(readStoredNumber(stored, "coastalBeachWidth", 1, 0.25, 2.5));
       setVegetationDesertDuneSpacingKm(readStoredNumber(stored, "vegetationDesertDuneSpacingKm", DESERT_DUNE_DEFAULTS.spacingKm, 0.05, 50));
+      setFarmlandEnabled(readStoredBoolean(stored, "farmlandEnabled", FARMLAND_DEFAULTS.enabled));
+      setFarmlandReach(readStoredNumber(stored, "farmlandReach", FARMLAND_DEFAULTS.reach, 0.25, 2.5));
+      setFarmlandParcelScale(readStoredNumber(stored, "farmlandParcelScale", FARMLAND_DEFAULTS.parcelScale, 0.5, 2.2));
+      setFarmlandOceanSetback(readStoredNumber(stored, "farmlandOceanSetback", FARMLAND_DEFAULTS.oceanSetback, 0, 2.5));
+      setFarmlandMaxSlopeDeg(readStoredNumber(stored, "farmlandMaxSlopeDeg", FARMLAND_DEFAULTS.maxSlopeDeg, 2, 15));
+      setFarmlandMaxElevation(readStoredNumber(stored, "farmlandMaxElevation", FARMLAND_DEFAULTS.maxElevation, 0.08, 0.65));
+      setFarmlandIntensity(readStoredNumber(stored, "farmlandIntensity", FARMLAND_DEFAULTS.intensity, 0.1, 1.5));
+      setFarmlandPastureShare(readStoredNumber(stored, "farmlandPastureShare", FARMLAND_DEFAULTS.pastureShare, 0, 1));
+      setFarmlandHedgerowDensity(readStoredNumber(stored, "farmlandHedgerowDensity", FARMLAND_DEFAULTS.hedgerowDensity, 0, 1));
+      setFarmlandClearForests(readStoredBoolean(stored, "farmlandClearForests", FARMLAND_DEFAULTS.clearForests));
       setVegetationDesertHighlight(readStoredNumber(stored, "vegetationDesertHighlight", DESERT_DUNE_DEFAULTS.highlight, 0, 1));
       setVegetationDesertWashShadow(readStoredNumber(stored, "vegetationDesertWashShadow", DESERT_DUNE_DEFAULTS.washShadow, 0, 1));
       setVegetationDesertLineBreaks(readStoredNumber(stored, "vegetationDesertLineBreaks", DESERT_DUNE_DEFAULTS.lineBreaks, 0, 1));
@@ -1797,7 +1854,13 @@ export function MountainDetailStudio({
       setWetlandPuddleSeed(
         readStoredNumber(stored, "wetlandPuddleSeed", 23817, 0, 2147483647, true),
       );
-      setOceanRippleCount(readStoredNumber(stored, "oceanRippleCount", 5, 1, 12, true));
+      setOceanRippleCount(readStoredNumber(stored, "oceanRippleCount", 4, 0, 8, true));
+      setCoastBathymetryTerraces(readStoredNumber(stored, "coastBathymetryTerraces", 0.72, 0, 1));
+      setCoastBathymetryContourOpacity(readStoredNumber(stored, "coastBathymetryContourOpacity", 0.48, 0, 1));
+      setOceanWatercolorGrain(readStoredNumber(stored, "oceanWatercolorGrain", 0.78, 0, 1));
+      setDeepOceanWaveInkOpacity(readStoredNumber(stored, "deepOceanWaveInkOpacity", 0.84, 0, 1));
+      setWaterRiverBankHalo(readStoredNumber(stored, "waterRiverBankHalo", 0.5, 0, 1));
+      setWaterCenterSheen(readStoredNumber(stored, "waterCenterSheen", 0.44, 0, 1));
       setDeepOceanSwells(readStoredBoolean(stored, "deepOceanSwells", true));
       setDeepOceanSwellDensity(readStoredNumber(stored, "deepOceanSwellDensity", 0.18, 0, 1.0));
       setLakeFullDepthM(readStoredNumber(stored, "lakeFullDepthM", 15, 1, 200));
@@ -1977,7 +2040,21 @@ export function MountainDetailStudio({
       vegetationSwirlStrength,
       vegetationTerrainFollowing,
       vegetationDesertDunes,
+      vegetationCoastalDunes,
+      vegetationCoastalDuneSpacingKm,
+      vegetationCoastalDuneStrength,
+      coastalBeachWidth,
       vegetationDesertDuneSpacingKm,
+      farmlandEnabled,
+      farmlandReach,
+      farmlandParcelScale,
+      farmlandOceanSetback,
+      farmlandMaxSlopeDeg,
+      farmlandMaxElevation,
+      farmlandIntensity,
+      farmlandPastureShare,
+      farmlandHedgerowDensity,
+      farmlandClearForests,
       vegetationDesertHighlight,
       vegetationDesertWashShadow,
       vegetationDesertLineBreaks,
@@ -2083,6 +2160,12 @@ export function MountainDetailStudio({
       wetlandPoolContourLength,
       wetlandPuddleSeed,
       oceanRippleCount,
+      coastBathymetryTerraces,
+      coastBathymetryContourOpacity,
+      oceanWatercolorGrain,
+      deepOceanWaveInkOpacity,
+      waterRiverBankHalo,
+      waterCenterSheen,
       deepOceanSwells,
       deepOceanSwellDensity,
       lakeFullDepthM,
@@ -2159,7 +2242,21 @@ export function MountainDetailStudio({
     vegetationSwirlStrength,
     vegetationTerrainFollowing,
     vegetationDesertDunes,
+    vegetationCoastalDunes,
+    vegetationCoastalDuneSpacingKm,
+    vegetationCoastalDuneStrength,
+    coastalBeachWidth,
     vegetationDesertDuneSpacingKm,
+    farmlandEnabled,
+    farmlandReach,
+    farmlandParcelScale,
+    farmlandOceanSetback,
+    farmlandMaxSlopeDeg,
+    farmlandMaxElevation,
+    farmlandIntensity,
+    farmlandPastureShare,
+    farmlandHedgerowDensity,
+    farmlandClearForests,
     vegetationDesertHighlight,
     vegetationDesertWashShadow,
     vegetationDesertLineBreaks,
@@ -2262,6 +2359,12 @@ export function MountainDetailStudio({
     waterShallowColor,
     waterDeepColor,
     oceanRippleCount,
+    coastBathymetryTerraces,
+    coastBathymetryContourOpacity,
+    oceanWatercolorGrain,
+    deepOceanWaveInkOpacity,
+    waterRiverBankHalo,
+    waterCenterSheen,
     deepOceanSwells,
     deepOceanSwellDensity,
     lakeFullDepthM,
@@ -2330,11 +2433,11 @@ export function MountainDetailStudio({
     setLoadError(null);
 
     loadHeightmapImage(defaultHeightmapUrl)
-      .then(({ width, height, rawLuminance: data, oceanMask }) => {
+      .then(({ width, height, rawLuminance: data, oceanMask, metadata }) => {
         if (requestId !== sourceLoadIdRef.current) return;
         setRawLuminance({ width, height, data: calibrateBundledMountainHeightmap(data), oceanMask });
-        setHeightmapSourceName("nz-linz-dem.tif");
-        setHeightmapMetadata(null);
+        setHeightmapSourceName(DEFAULT_HEIGHTMAP_SOURCE_NAME);
+        setHeightmapMetadata(metadata ?? null);
       })
       .catch((err) => {
         if (requestId !== sourceLoadIdRef.current) return;
@@ -2521,6 +2624,7 @@ export function MountainDetailStudio({
         biomeRegionScaleKm,
         biomeEdgeNoiseScaleM,
         biomeEdgeStrength: vegetationBiomeTransitionStrength,
+        coastalBeachWidth,
         waterStageScale,
         // A river widens as it matures: each evolution step raises the bank-full stage.
         waterStageGrowthPerStep: 0.125,
@@ -2637,6 +2741,12 @@ export function MountainDetailStudio({
       showWaterDetails,
       showOceanDetails,
       oceanRippleCount,
+      coastBathymetryTerraces,
+      coastBathymetryContourOpacity,
+      oceanWatercolorGrain,
+      deepOceanWaveInkOpacity,
+      waterRiverBankHalo,
+      waterCenterSheen,
       deepOceanSwells,
       deepOceanSwellDensity,
       lakeFullDepthM,
@@ -2686,6 +2796,18 @@ export function MountainDetailStudio({
       contourOpacity,
       contourColor,
       contourIndexColor,
+      farmland: {
+        enabled: farmlandEnabled,
+        reach: farmlandReach,
+        parcelScale: farmlandParcelScale,
+        oceanSetback: farmlandOceanSetback,
+        maxSlopeDeg: farmlandMaxSlopeDeg,
+        maxElevation: farmlandMaxElevation,
+        intensity: farmlandIntensity,
+        pastureShare: farmlandPastureShare,
+        hedgerowDensity: farmlandHedgerowDensity,
+        clearForests: farmlandClearForests,
+      },
       vegetation: {
         preset: "adaptive",
         seed: vegetationSeed,
@@ -2694,6 +2816,9 @@ export function MountainDetailStudio({
         swirlStrength: vegetationSwirlStrength,
         terrainFollowing: vegetationTerrainFollowing,
         desertDunes: vegetationDesertDunes,
+        coastalDunes: vegetationCoastalDunes,
+        coastalDuneSpacingKm: vegetationCoastalDuneSpacingKm,
+        coastalDuneStrength: vegetationCoastalDuneStrength,
         desertDuneSpacingKm: vegetationDesertDuneSpacingKm,
         // Crests run across the climate wind (Terrain › Climate › Wind direction).
         desertWindFromDeg: windAzimuthDeg,
@@ -2986,6 +3111,12 @@ export function MountainDetailStudio({
     showWaterDetails,
     showOceanDetails,
     oceanRippleCount,
+    coastBathymetryTerraces,
+    coastBathymetryContourOpacity,
+    oceanWatercolorGrain,
+    deepOceanWaveInkOpacity,
+    waterRiverBankHalo,
+    waterCenterSheen,
     deepOceanSwells,
     deepOceanSwellDensity,
     lakeFullDepthM,
@@ -3053,7 +3184,21 @@ export function MountainDetailStudio({
     vegetationSwirlStrength,
     vegetationTerrainFollowing,
     vegetationDesertDunes,
+    vegetationCoastalDunes,
+    vegetationCoastalDuneSpacingKm,
+    vegetationCoastalDuneStrength,
+    coastalBeachWidth,
     vegetationDesertDuneSpacingKm,
+    farmlandEnabled,
+    farmlandReach,
+    farmlandParcelScale,
+    farmlandOceanSetback,
+    farmlandMaxSlopeDeg,
+    farmlandMaxElevation,
+    farmlandIntensity,
+    farmlandPastureShare,
+    farmlandHedgerowDensity,
+    farmlandClearForests,
     windAzimuthDeg,
     vegetationDesertHighlight,
     vegetationDesertWashShadow,
@@ -3431,6 +3576,7 @@ export function MountainDetailStudio({
         MOUNTAIN_SETTINGS_STORAGE_KEY,
         JSON.stringify(parsed),
       );
+      window.localStorage.removeItem(STRUCTURES_STORAGE_KEY);
       window.location.reload();
     } catch (error) {
       console.error("Failed to reset to currentSettings:", error);
@@ -3824,6 +3970,7 @@ export function MountainDetailStudio({
         biomeRegionScaleKm,
         biomeEdgeNoiseScaleM,
         biomeEdgeStrength: vegetationBiomeTransitionStrength,
+        coastalBeachWidth,
         waterStageScale,
         // A river widens as it matures: each evolution step raises the bank-full stage.
         waterStageGrowthPerStep: 0.125,
@@ -3883,6 +4030,12 @@ export function MountainDetailStudio({
         showWaterDetails,
         showOceanDetails,
         oceanRippleCount,
+        coastBathymetryTerraces,
+        coastBathymetryContourOpacity,
+        oceanWatercolorGrain,
+        deepOceanWaveInkOpacity,
+        waterRiverBankHalo,
+        waterCenterSheen,
         deepOceanSwells,
         deepOceanSwellDensity,
         lakeFullDepthM,
@@ -3932,6 +4085,18 @@ export function MountainDetailStudio({
         contourOpacity,
         contourColor,
         contourIndexColor,
+        farmland: {
+          enabled: farmlandEnabled,
+          reach: farmlandReach,
+          parcelScale: farmlandParcelScale,
+          oceanSetback: farmlandOceanSetback,
+          maxSlopeDeg: farmlandMaxSlopeDeg,
+          maxElevation: farmlandMaxElevation,
+          intensity: farmlandIntensity,
+          pastureShare: farmlandPastureShare,
+          hedgerowDensity: farmlandHedgerowDensity,
+          clearForests: farmlandClearForests,
+        },
         vegetation: {
           preset: "adaptive",
           seed: vegetationSeed,
@@ -3940,6 +4105,9 @@ export function MountainDetailStudio({
           swirlStrength: vegetationSwirlStrength,
           terrainFollowing: vegetationTerrainFollowing,
         desertDunes: vegetationDesertDunes,
+        coastalDunes: vegetationCoastalDunes,
+        coastalDuneSpacingKm: vegetationCoastalDuneSpacingKm,
+        coastalDuneStrength: vegetationCoastalDuneStrength,
         desertDuneSpacingKm: vegetationDesertDuneSpacingKm,
         // Crests run across the climate wind (Terrain › Climate › Wind direction).
         desertWindFromDeg: windAzimuthDeg,
@@ -4434,12 +4602,12 @@ export function MountainDetailStudio({
    * Typed values may leave the slider range; `limits` sets hard bounds where a value would be invalid.
    */
   const num = (label: string, value: number, onChange: (value: number) => void, min: number, max: number, step: number,
-    options: { unit?: string; key?: string; commit?: boolean; log?: boolean; power?: number; disabled?: boolean; title?: string;
+    options: { unit?: string; key?: string; defaultValue?: number; commit?: boolean; log?: boolean; power?: number; disabled?: boolean; title?: string;
       limits?: readonly [number, number] } = {}) =>
     <NumericControl key={label} label={label} value={value} onChange={onChange} min={min} max={max} step={step}
       unit={options.unit} power={options.power} disabled={options.disabled} title={options.title} limits={options.limits}
       logarithmic={options.log ?? (options.unit !== "%" && min > 0 && max / min >= 8)}
-      defaultValue={options.key ? baselineSettings[options.key] as number | undefined : undefined}
+      defaultValue={options.defaultValue ?? (options.key ? baselineSettings[options.key] as number | undefined : undefined)}
       onCommit={options.commit ? commitAnalysisControls : undefined} />;
 
 
@@ -5052,6 +5220,31 @@ export function MountainDetailStudio({
             </> : <InspectorNote>Off: sand desert uses the ground pattern flow lines.</InspectorNote>}
           </InspectorSection>
 
+          <InspectorSection title="Coastal dunes" aside={<input type="checkbox" aria-label="Draw coastal dunes" title="Draw sandy coastlines and spits with fine wind-sculpted coastal dunes and sand stipple" checked={vegetationCoastalDunes} onChange={(event) => setVegetationCoastalDunes(event.target.checked)} />}>
+            {vegetationCoastalDunes ? <>
+              <InspectorNote>Low sandy coastlines, barrier spits, and bay beaches reuse the dune pen at coastal scale.</InspectorNote>
+              {num("Beach width", coastalBeachWidth, setCoastalBeachWidth, 0.25, 2.5, 0.05, { unit: "×", key: "coastalBeachWidth", defaultValue: 1, commit: true, log: false, title: "Width of flat sandy beaches and coastal dune belts along open shores" })}
+              {num("Dune spacing", vegetationCoastalDuneSpacingKm, setVegetationCoastalDuneSpacingKm, 0.2, 3, 0.05, { unit: "km", key: "vegetationCoastalDuneSpacingKm", defaultValue: DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm, log: true, title: "Distance between coastal dune crests" })}
+              {num("Dune strength", vegetationCoastalDuneStrength, setVegetationCoastalDuneStrength, 0, 1, 0.05, { unit: "%", key: "vegetationCoastalDuneStrength", defaultValue: DESERT_DUNE_DEFAULTS.coastalDuneStrength, title: "Strength of coastal dune hatching and sunlit sand relief" })}
+              <InspectorColor label="Beach sand" value={vegetationBiomeColors[11]} onChange={(color) => setVegetationBiomeColors((previous) => ({ ...previous, 11: color }))} />
+            </> : <InspectorNote>Off: sandy beaches use standard ground pattern flow lines.</InspectorNote>}
+          </InspectorSection>
+
+          <InspectorSection title="Settlement farmland" aside={<input type="checkbox" aria-label="Draw settlement farmland" title="Draw plowed patchwork fields around placed settlements on flat arable terrain" checked={farmlandEnabled} onChange={(event) => setFarmlandEnabled(event.target.checked)} />}>
+            {farmlandEnabled ? <>
+              <InspectorNote>Plowed patchwork fields, pastures, and hedgerows grow organically around placed towns on flat fertile land.</InspectorNote>
+              {num("Hinterland reach", farmlandReach, setFarmlandReach, 0.3, 2.5, 0.05, { unit: "×", key: "farmlandReach", defaultValue: FARMLAND_DEFAULTS.reach, log: false, title: "How far farmland extends around each settlement (scaled by town size)" })}
+              {num("Parcel scale", farmlandParcelScale, setFarmlandParcelScale, 0.5, 2.2, 0.05, { unit: "×", key: "farmlandParcelScale", defaultValue: FARMLAND_DEFAULTS.parcelScale, log: false, title: "Size of individual plowed field polygons" })}
+              {num("Pasture share", farmlandPastureShare, setFarmlandPastureShare, 0, 1, 0.02, { unit: "%", key: "farmlandPastureShare", defaultValue: FARMLAND_DEFAULTS.pastureShare, title: "Share of fields kept as open green pastures & hay meadows instead of plowed crops" })}
+              {num("Hedgerow trees", farmlandHedgerowDensity, setFarmlandHedgerowDensity, 0, 1, 0.02, { unit: "%", key: "farmlandHedgerowDensity", defaultValue: FARMLAND_DEFAULTS.hedgerowDensity, title: "Density of living bushes and corner trees along field borders" })}
+              {num("Ocean setback", farmlandOceanSetback, setFarmlandOceanSetback, 0, 2.5, 0.05, { unit: "×", key: "farmlandOceanSetback", defaultValue: FARMLAND_DEFAULTS.oceanSetback, log: false, title: "Saltwater coastal buffer keeping fields off beaches and spits (rivers remain arable)" })}
+              {num("Max slope", farmlandMaxSlopeDeg, setFarmlandMaxSlopeDeg, 2, 15, 0.5, { unit: "°", key: "farmlandMaxSlopeDeg", defaultValue: FARMLAND_DEFAULTS.maxSlopeDeg, log: false, title: "Maximum terrain slope for plowed fields" })}
+              {num("Max elevation", farmlandMaxElevation, setFarmlandMaxElevation, 0.08, 0.65, 0.01, { unit: "%", key: "farmlandMaxElevation", defaultValue: FARMLAND_DEFAULTS.maxElevation, title: "Maximum map elevation for arable valleys (raise to farm upland valleys)" })}
+              {num("Field strength", farmlandIntensity, setFarmlandIntensity, 0.2, 1.4, 0.05, { unit: "%", key: "farmlandIntensity", defaultValue: FARMLAND_DEFAULTS.intensity, title: "Opacity of golden parcel washes, curved furrows, and hedgerows" })}
+              <InspectorToggle label="Clear forest stands" checked={farmlandClearForests} onChange={setFarmlandClearForests} title="Carve farmland clearings out of bordering forests around settlements" />
+            </> : <InspectorNote>Off: no procedural fields are drawn around settlements.</InspectorNote>}
+          </InspectorSection>
+
           <InspectorSection title="Trees and shrubs">
             <ForestRenderControls
               settings={forestSettings}
@@ -5174,6 +5367,11 @@ export function MountainDetailStudio({
             {num("Charcoal density", waterFlowDensity, setWaterFlowDensity, 0, 2.5, 0.05, { unit: "×", key: "waterFlowDensity", disabled: !showWaterDetails })}
             {num("Charcoal opacity", waterFlowOpacity, setWaterFlowOpacity, 0, 1, 0.05, { unit: "%", key: "waterFlowOpacity", disabled: !showWaterDetails })}
             <InspectorColor label="Charcoal color" value={waterFlowColor} onChange={setWaterFlowColor} disabled={!showWaterDetails} />
+            {num("Riverbank lip", waterRiverBankHalo, setWaterRiverBankHalo, 0, 1, 0.02, { unit: "%", key: "waterRiverBankHalo", defaultValue: 0.5, disabled: !showWaterDetails, title: "Warm sandy-earth embankment halo outside inland rivers and lakes" })}
+            {num("Center water sheen", waterCenterSheen, setWaterCenterSheen, 0, 1, 0.02, { unit: "%", key: "waterCenterSheen", defaultValue: 0.44, title: "Luminous pale watercolor highlight along river centers and shallow lake rims" })}
+            {num("Bathymetry terraces", coastBathymetryTerraces, setCoastBathymetryTerraces, 0, 1, 0.02, { unit: "%", key: "coastBathymetryTerraces", defaultValue: 0.72, title: "0% smooth coastal gradient; higher values form stepped watercolor depth bands" })}
+            {num("Bathymetry contours", coastBathymetryContourOpacity, setCoastBathymetryContourOpacity, 0, 1, 0.02, { unit: "%", key: "coastBathymetryContourOpacity", defaultValue: 0.48, disabled: !showWaterDetails, title: "Opacity of hand-inked blue bathymetry depth lines offshore" })}
+            {num("Coastal bands", oceanRippleCount, (next) => setOceanRippleCount(Math.round(next)), 0, 6, 1, { key: "oceanRippleCount", defaultValue: 4, limits: [0, 8], disabled: !showWaterDetails, log: false, title: "Number of broken shoreline-hugging ripple rings (0 disables)" })}
             <InspectorFold title="Advanced line settings">
               {num("Wave stroke length", waterOutlineLength, setWaterOutlineLength, 0.2, 10, 0.05, { unit: "×", key: "waterOutlineLength", disabled: !showWaterDetails })}
               <InspectorSelect label="Outline smoothing" value={waterOutlineSmoothing} disabled={!showWaterDetails}
@@ -5182,7 +5380,6 @@ export function MountainDetailStudio({
               {num("Charcoal thickness", waterFlowThickness, setWaterFlowThickness, 0.2, 3, 0.01, { unit: "×", key: "waterFlowThickness", disabled: !showWaterDetails })}
               <InspectorSelect label="Charcoal smoothing" value={waterFlowSmoothing} disabled={!showWaterDetails}
                 options={SMOOTHING_LABELS.map((label, passes) => [passes, label] as const)} onChange={setWaterFlowSmoothing} />
-              {num("Coastal bands", oceanRippleCount, (next) => setOceanRippleCount(Math.round(next)), 1, 12, 1, { key: "oceanRippleCount", limits: [1, 12], disabled: !showWaterDetails, log: false })}
               {num("Lake full depth", lakeFullDepthM, setLakeFullDepthM, 1, 200, 1, { unit: "m", key: "lakeFullDepthM", title: "Lake depth that reaches the deep water colour" })}
             </InspectorFold>
           </InspectorSection>
@@ -5192,6 +5389,8 @@ export function MountainDetailStudio({
               {num("Density", deepOceanSwellDensity, setDeepOceanSwellDensity, 0, 1, 0.02, { unit: "%", key: "deepOceanSwellDensity", disabled: !showWaterDetails })}
               {num("Length", deepOceanWaveLength, setDeepOceanWaveLength, 0.2, 10, 0.05, { unit: "×", key: "deepOceanWaveLength", disabled: !showWaterDetails })}
               {num("Thickness", deepOceanStrokeThickness, setDeepOceanStrokeThickness, 0, 3, 0.01, { unit: "px", key: "deepOceanStrokeThickness", disabled: !showWaterDetails })}
+              {num("Wave ink opacity", deepOceanWaveInkOpacity, setDeepOceanWaveInkOpacity, 0, 1, 0.02, { unit: "%", key: "deepOceanWaveInkOpacity", defaultValue: 0.84, disabled: !showWaterDetails, title: "Dark inked wave trough strokes separated from white crest foam" })}
+              {num("Ocean wash grain", oceanWatercolorGrain, setOceanWatercolorGrain, 0, 1, 0.02, { unit: "%", key: "oceanWatercolorGrain", defaultValue: 0.78, title: "Tactile watercolor paper mottling and pigment texture across open ocean" })}
               <InspectorFold title="Advanced turbulence and shading">
                 {num("Face / trough scale", deepOceanWaveShadingScale, setDeepOceanWaveShadingScale, 0.5, 8, 0.05, { unit: "×", key: "deepOceanWaveShadingScale", disabled: !showWaterDetails })}
                 {num("Shading intensity", deepOceanWaveShadingIntensity, setDeepOceanWaveShadingIntensity, 0, 4, 0.05, { unit: "×", key: "deepOceanWaveShadingIntensity", disabled: !showWaterDetails })}

@@ -21,10 +21,18 @@ import { hash01 } from "./cartographicStrokeRenderer";
 
 /** Sand Desert & Dunes. Rocky desert (16) keeps the flow-line marks. */
 export const DESERT_DUNE_BIOME_ID = 15;
+/** Sandy Beach & Coastal Dunes. Reuses the procedural dune pen at finer coastal scale. */
+export const SANDY_BEACH_BIOME_ID = 11;
 
 export interface DesertDuneOptions {
   /** Draw procedural dunes in sand desert. Off falls back to flow-line marks. */
   desertDunes?: boolean;
+  /** Draw delicate coastal dunes & sand stipple along Sandy Beach coastlines (biome 11). */
+  coastalDunes?: boolean;
+  /** Distance between coastal dune crests, km. */
+  coastalDuneSpacingKm?: number;
+  /** 0 to 1: strength of coastal dune hatching, crests, and relief wash. */
+  coastalDuneStrength?: number;
   /** Distance between crests, km. */
   desertDuneSpacingKm?: number;
   /** Compass direction the wind blows from, degrees (0 = north). */
@@ -59,6 +67,9 @@ export interface DesertDuneOptions {
 
 export interface ResolvedDesertDuneOptions {
   enabled: boolean;
+  coastalDunes: boolean;
+  coastalDuneSpacingKm: number;
+  coastalDuneStrength: number;
   spacingKm: number;
   windFromDeg: number;
   crestScallop: number;
@@ -77,6 +88,9 @@ export interface ResolvedDesertDuneOptions {
 
 export const DESERT_DUNE_DEFAULTS: ResolvedDesertDuneOptions = {
   enabled: true,
+  coastalDunes: true,
+  coastalDuneSpacingKm: 0.75,
+  coastalDuneStrength: 0.62,
   spacingKm: 2.5,
   windFromDeg: 340,
   crestScallop: 0.8,
@@ -105,6 +119,9 @@ export function resolveDesertDuneOptions(
   const d = DESERT_DUNE_DEFAULTS;
   return {
     enabled: options?.desertDunes ?? d.enabled,
+    coastalDunes: options?.coastalDunes ?? d.coastalDunes,
+    coastalDuneSpacingKm: clamp(options?.coastalDuneSpacingKm ?? d.coastalDuneSpacingKm, 0.08, 12),
+    coastalDuneStrength: clamp(options?.coastalDuneStrength ?? d.coastalDuneStrength, 0, 1),
     spacingKm: clamp(options?.desertDuneSpacingKm ?? d.spacingKm, 0.05, 50),
     windFromDeg: (((options?.desertWindFromDeg ?? d.windFromDeg) % 360) + 360) % 360,
     crestScallop: clamp(options?.desertCrestScallop ?? d.crestScallop, 0, 1),
@@ -158,12 +175,49 @@ export function shadeDuneSand(
   ];
 }
 
-/** True when a pixel of `biomeId` is drawn by the dune renderer. */
+/** True when a pixel of `biomeId` is drawn by the desert dune renderer. */
 export function isDesertDunePixel(
   options: ResolvedDesertDuneOptions,
   biomeId: number,
 ): boolean {
   return options.enabled && biomeId === DESERT_DUNE_BIOME_ID;
+}
+
+/** True when a pixel of `biomeId` is drawn by the coastal dune renderer. */
+export function isCoastalDunePixel(
+  options: ResolvedDesertDuneOptions,
+  biomeId: number,
+): boolean {
+  return options.coastalDunes && biomeId === SANDY_BEACH_BIOME_ID;
+}
+
+/** True when a pixel uses procedural dunes (either desert or coastal beach). */
+export function isAnyDunePixel(
+  options: ResolvedDesertDuneOptions,
+  biomeId: number,
+): boolean {
+  return isDesertDunePixel(options, biomeId) || isCoastalDunePixel(options, biomeId);
+}
+
+/** Coastal-scale dune settings derived from the shared dune parameters. */
+export function resolveCoastalDuneOptions(
+  options: ResolvedDesertDuneOptions,
+): ResolvedDesertDuneOptions {
+  const strength = options.coastalDuneStrength;
+  return {
+    ...options,
+    enabled: options.coastalDunes,
+    spacingKm: options.coastalDuneSpacingKm,
+    crestScallop: options.crestScallop * 0.72,
+    shadowLength: clamp(options.shadowLength * 0.86, 0.08, 0.4),
+    shadowStrength: clamp(options.shadowStrength * strength * 0.78, 0, 1),
+    rippleLines: Math.min(2, options.rippleLines),
+    lineBreaks: clamp(options.lineBreaks + 0.16, 0, 1),
+    dots: clamp(options.dots * 1.15 + 0.25, 0, 1),
+    highlight: clamp(options.highlight * strength * 0.85, 0, 1),
+    washShadow: clamp(options.washShadow * strength * 0.82, 0, 1),
+    colorVariation: clamp(options.colorVariation * 0.55, 0, 1),
+  };
 }
 
 // The brink sits mid-phase. Lobes are chosen per crest row, which leaves a
@@ -260,12 +314,14 @@ export function paintDesertDunes(
    * same weight and tone.
    */
   pixelScale = 1,
+  /** Biome id to paint dunes on (defaults to sand desert; pass SANDY_BEACH_BIOME_ID for coastal dunes). */
+  targetBiomeId: number = DESERT_DUNE_BIOME_ID,
 ): void {
   if (!options.enabled) return;
   const { width, height } = dem;
   let any = false;
   for (let i = 0; i < dem.biomeType.length; i++) {
-    if (dem.biomeType[i] === DESERT_DUNE_BIOME_ID && clip[i] !== 0) {
+    if (dem.biomeType[i] === targetBiomeId && clip[i] !== 0) {
       any = true;
       break;
     }
@@ -420,7 +476,7 @@ export function paintDesertDunes(
     const row = y * width;
     for (let x = 0; x < width; x++) {
       const index = row + x;
-      if (dem.biomeType[index] !== DESERT_DUNE_BIOME_ID || clip[index] === 0) continue;
+      if (dem.biomeType[index] !== targetBiomeId || clip[index] === 0) continue;
       const sx = raster.sourceXByPixel[x];
       if (patchNoise) {
         // Two octaves at a physical size, so patches keep their size in km
@@ -593,9 +649,11 @@ export function paintDesertDunes(
         ink = Math.max(ink, 0.7 * penInk(distance, crestHalfWidth * 0.7, rippleTaper));
       }
 
-      // A light scatter of single dots on open sand.
+      // A light scatter of single dots on open sand (slightly denser on sandy beaches).
       if (options.dots > 0) {
-        ink = Math.max(ink, speckInk(sx, sy, 37, options.dots * 0.0035, 0.6));
+        const dotDensity = targetBiomeId === SANDY_BEACH_BIOME_ID ? 0.0085 : 0.0035;
+        const dotAlpha = targetBiomeId === SANDY_BEACH_BIOME_ID ? 0.56 : 0.6;
+        ink = Math.max(ink, speckInk(sx, sy, 37, options.dots * dotDensity, dotAlpha));
       }
 
       if (ink > 0) {

@@ -44,6 +44,7 @@ export interface MountainDEMData {
   /** Half-width used when regional climate fields classify biome zones. */
   biomeEdgeNoiseScaleM?: number;
   biomeEdgeStrength?: number;
+  coastalBeachWidth?: number;
   biomeRegionScaleKm?: number;
   dxMeters: number;
   dyMeters: number;
@@ -184,6 +185,8 @@ export interface BaseDEMOptions {
   wetlandElevationThresholdM?: number; // Maximum elevation for the legacy valley floodplain/wetland rule
   biomeEdgeNoiseScaleM?: number;
   biomeEdgeStrength?: number;
+  /** Multiplier on sandy beach and coastal dune belt width (default: 1.0). */
+  coastalBeachWidth?: number;
   biomeRegionScaleKm?: number; // Half-width of the regional climate window used for biome zones
   erosionStrength?: number; // 0 = disabled, 1 = full bounded fluvial incision
   marineErosionStrength?: number; // 0 = disabled, 1 = marine erosion at the evolution strength
@@ -1019,6 +1022,7 @@ function classifyCoastalBiomes(
   dyMeters: number,
   noiseScaleM = DEFAULT_BIOME_EDGE_NOISE_SCALE_M,
   edgeStrength = 1,
+  coastalBeachWidth = 1,
 ): void {
   const cellSizeM = Math.max(1, Math.min(dxMeters, dyMeters));
   const totalCells = width * height;
@@ -1039,9 +1043,19 @@ function classifyCoastalBiomes(
   // On coarse cells a real shore is narrower than one cell. Like a river's
   // thalweg it still keeps the first coastal row (1.5 cells reaches diagonals)
   // so the coast reads as a band, not as scattered sand where noise widens it.
+  // On regional maps (>10 km across), widen flat sandy dune coasts in physical
+  // map units (resolution-independent so preview and 8K/16K exports agree) so
+  // spits, barrier beaches, and low bay shores remain readable cartographically.
+  const mapSpanKm = Math.max(width * dxMeters, height * dyMeters) / 1000;
+  const beachScale = Math.max(0.15, Math.min(3, coastalBeachWidth));
+  const regionalCoastScale =
+    (1 + Math.min(3.5, Math.max(0, (mapSpanKm - 10) / 45))) * beachScale;
   const minimumShoreWidthM =
     cellSizeM > WATER_REFERENCE_CELL_M ? 1.5 * cellSizeM : 0;
-  const maximumCoastWidthM = Math.max(600, minimumShoreWidthM);
+  const maximumCoastWidthM = Math.max(
+    600 * regionalCoastScale,
+    minimumShoreWidthM,
+  );
   const elevationRangeM = Math.max(1, maxElevationM - minElevationM);
 
   // 2. Outer Coastline processing:
@@ -1062,7 +1076,7 @@ function classifyCoastalBiomes(
       const widthVariation = Math.exp(noise * Math.min(3, edgeStrength) * 1.6);
       const shoreWidthM = Math.max(
         minimumShoreWidthM,
-        Math.min(maximumCoastWidthM, 180 * widthVariation),
+        Math.min(maximumCoastWidthM, 180 * regionalCoastScale * widthVariation),
       );
       const localSlope = slopeDeg[index];
       // Coastal material follows physical terrain, not climate-region smoothing.
@@ -1078,12 +1092,20 @@ function classifyCoastalBiomes(
         biomeType[index] = 14; // Coastal Cliff
       } else if (materialSlope >= 14.0) {
         biomeType[index] = 13; // Rocky Shore
-      } else if (coastalReliefM <= 12 + 8 * (noise + 1) &&
-        coastDistanceCells * cellSizeM <= Math.max(
-          minimumShoreWidthM,
-          shoreWidthM / (1 + materialSlope * 0.12),
-        )) {
-        biomeType[index] = 11; // Sandy Beach
+      } else {
+        const maxBeachReliefM =
+          (12 + 8 * (noise + 1)) * (1 + (regionalCoastScale - 1) * 0.45);
+        const slopeTaper = regionalCoastScale > 1.05 ? 0.24 : 0.12;
+        if (
+          coastalReliefM <= maxBeachReliefM &&
+          materialSlope < 10.5 &&
+          coastDistanceCells * cellSizeM <= Math.max(
+            minimumShoreWidthM,
+            shoreWidthM / (1 + materialSlope * slopeTaper),
+          )
+        ) {
+          biomeType[index] = 11; // Sandy Beach & Coastal Dunes
+        }
       }
     }
   }
@@ -3697,6 +3719,7 @@ export function processMountainBaseDEM(
     dyMeters,
     Math.max(1, options.biomeEdgeNoiseScaleM ?? DEFAULT_BIOME_EDGE_NOISE_SCALE_M),
     Math.max(0, options.biomeEdgeStrength ?? 1),
+    Math.max(0.15, Math.min(3, options.coastalBeachWidth ?? 1)),
   );
   biomeStepStop?.();
   biomeStop?.();
@@ -3709,6 +3732,7 @@ export function processMountainBaseDEM(
     biomeRegionScaleKm,
     biomeEdgeNoiseScaleM: Math.max(1, options.biomeEdgeNoiseScaleM ?? DEFAULT_BIOME_EDGE_NOISE_SCALE_M),
     biomeEdgeStrength: Math.max(0, options.biomeEdgeStrength ?? 1),
+    coastalBeachWidth: Math.max(0.15, Math.min(3, options.coastalBeachWidth ?? 1)),
     dxMeters,
     dyMeters,
     minElevationM: minElevM,

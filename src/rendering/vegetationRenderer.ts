@@ -28,9 +28,11 @@ import {
 import { VEGETATION_MOTIF_DEFINITIONS } from "./vegetationMotifs";
 import {
   DESERT_DUNE_BIOME_ID,
+  SANDY_BEACH_BIOME_ID,
   desertDuneSignature,
-  isDesertDunePixel,
+  isAnyDunePixel,
   paintDesertDunes,
+  resolveCoastalDuneOptions,
   resolveDesertDuneOptions,
   type DesertDuneOptions,
   type ResolvedDesertDuneOptions,
@@ -2732,7 +2734,7 @@ export function placeMotifsAlongPath(
     const placementBiome = borderBiomeId ?? biomeAt(dem, sample.x, sample.y);
     // Streamlines seeded next door can run into sand desert; the dune
     // renderer owns those pixels, so no flow-line marks are placed there.
-    if (borderBiomeId === undefined && isDesertDunePixel(options.desertDunes, placementBiome)) {
+    if (borderBiomeId === undefined && isAnyDunePixel(options.desertDunes, placementBiome)) {
       placementIndex++;
       continue;
     }
@@ -4792,8 +4794,8 @@ function buildVegetationFlowGeometry(
         const y = (row + 0.5 + (hash01(key, 43) - 0.5) * 0.74) * spacing;
         if (x < 1 || y < 1 || x >= dem.width - 1 || y >= dem.height - 1)
           continue;
-        // Sand desert is drawn by the procedural dune renderer, not flow lines.
-        if (isDesertDunePixel(options.desertDunes, biomeAt(dem, x, y))) continue;
+        // Sand desert and coastal dune beaches use the procedural dune renderer, not flow lines.
+        if (isAnyDunePixel(options.desertDunes, biomeAt(dem, x, y))) continue;
         const suitability = sampleVegetationSuitabilityAt(
           dem,
           x,
@@ -8580,26 +8582,46 @@ export function renderVegetationOverlay(
       flowMotifSegments,
     );
     const duneStop = profiler?.begin("vegetation desert dunes");
-    if (options.desertDunes.enabled) {
+    if (options.desertDunes.enabled || options.desertDunes.coastalDunes) {
       const duneSampling = createVegetationFlowSampling(dem, options);
-      paintDesertDunes(
-        alpha,
-        clip,
-        dem,
-        options.desertDunes,
-        {
-          sourceXByPixel: duneSampling.sourceXByPixel,
-          sourceYByPixel: duneSampling.sourceYByPixel,
-          sourcePerPixel:
-            duneSampling.sourceXRange / duneSampling.outputXDenominator,
-        },
-        options.seed,
-        options.strokeThickness,
-        undefined,
-        undefined,
-        sunAzimuthDeg,
-        outputPixelScale,
-      );
+      const duneRaster = {
+        sourceXByPixel: duneSampling.sourceXByPixel,
+        sourceYByPixel: duneSampling.sourceYByPixel,
+        sourcePerPixel:
+          duneSampling.sourceXRange / duneSampling.outputXDenominator,
+      };
+      if (options.desertDunes.enabled) {
+        paintDesertDunes(
+          alpha,
+          clip,
+          dem,
+          options.desertDunes,
+          duneRaster,
+          options.seed,
+          options.strokeThickness,
+          undefined,
+          undefined,
+          sunAzimuthDeg,
+          outputPixelScale,
+          DESERT_DUNE_BIOME_ID,
+        );
+      }
+      if (options.desertDunes.coastalDunes) {
+        paintDesertDunes(
+          alpha,
+          clip,
+          dem,
+          resolveCoastalDuneOptions(options.desertDunes),
+          duneRaster,
+          options.seed + 7919,
+          options.strokeThickness * 0.78,
+          undefined,
+          undefined,
+          sunAzimuthDeg,
+          outputPixelScale,
+          SANDY_BEACH_BIOME_ID,
+        );
+      }
     }
     duneStop?.();
     const inkOpacityStop = profiler?.begin("vegetation ink opacity");
@@ -8635,7 +8657,8 @@ export function renderVegetationOverlay(
     // The dune wash is lit by the sun. Dunes are on by default, so key the
     // sun only when this map has dune cells; otherwise a sun edit would
     // rebuild a background it cannot affect.
-    options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)
+    (options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)) ||
+    (options.desertDunes.coastalDunes && dem.biomeType.includes(SANDY_BEACH_BIOME_ID))
       ? sunAzimuthDeg
       : null,
   ]);
@@ -8649,7 +8672,10 @@ export function renderVegetationOverlay(
   profiler?.recordCache("vegetation flow background", backgroundCacheHit);
   const backgroundStop = profiler?.begin("vegetation flow background");
   // Dunes paint over the wash on the CPU.
-  const washFrame = options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID) ? undefined : frame;
+  const hasAnyDunes =
+    (options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)) ||
+    (options.desertDunes.coastalDunes && dem.biomeType.includes(SANDY_BEACH_BIOME_ID));
+  const washFrame = hasAnyDunes ? undefined : frame;
   if (!background && washFrame) {
     background = drawFlowBackground(washFrame, dem, clip, options, profiler);
   }
@@ -8661,27 +8687,48 @@ export function renderVegetationOverlay(
       profiler,
       geometry.flowCache,
     );
-    if (options.desertDunes.enabled) {
-      // Sand desert takes its wash from the dunes: lit windward slopes and
-      // shaded slip faces that line up with the dune ink.
+    if (options.desertDunes.enabled || options.desertDunes.coastalDunes) {
+      // Sand desert and coastal dune beaches take their wash from the dunes:
+      // lit windward slopes and shaded slip faces that line up with the dune ink.
       const duneSampling = createVegetationFlowSampling(dem, options);
-      paintDesertDunes(
-        undefined,
-        clip,
-        dem,
-        options.desertDunes,
-        {
-          sourceXByPixel: duneSampling.sourceXByPixel,
-          sourceYByPixel: duneSampling.sourceYByPixel,
-          sourcePerPixel:
-            duneSampling.sourceXRange / duneSampling.outputXDenominator,
-        },
-        options.seed,
-        options.strokeThickness,
-        background.tone,
-        background.noise,
-        sunAzimuthDeg,
-      );
+      const duneRaster = {
+        sourceXByPixel: duneSampling.sourceXByPixel,
+        sourceYByPixel: duneSampling.sourceYByPixel,
+        sourcePerPixel:
+          duneSampling.sourceXRange / duneSampling.outputXDenominator,
+      };
+      if (options.desertDunes.enabled) {
+        paintDesertDunes(
+          undefined,
+          clip,
+          dem,
+          options.desertDunes,
+          duneRaster,
+          options.seed,
+          options.strokeThickness,
+          background.tone,
+          background.noise,
+          sunAzimuthDeg,
+          1,
+          DESERT_DUNE_BIOME_ID,
+        );
+      }
+      if (options.desertDunes.coastalDunes) {
+        paintDesertDunes(
+          undefined,
+          clip,
+          dem,
+          resolveCoastalDuneOptions(options.desertDunes),
+          duneRaster,
+          options.seed + 7919,
+          options.strokeThickness * 0.78,
+          background.tone,
+          background.noise,
+          sunAzimuthDeg,
+          1,
+          SANDY_BEACH_BIOME_ID,
+        );
+      }
     }
     if (stageCache) {
       stageCache.backgroundKey = backgroundKey;

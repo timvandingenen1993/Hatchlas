@@ -321,9 +321,17 @@ export interface RoadRenderPath {
   bridges: RouteCrossing[];
 }
 
+/** Settlement footprint handed to the renderer for surrounding farmland. */
+export interface FarmlandSettlement {
+  u: number;
+  v: number;
+  size: number;
+}
+
 export interface StructureRenderOptions {
   roads: RoadRenderPath[];
   style: RoadStyle;
+  towns?: readonly FarmlandSettlement[];
 }
 
 export function createStructureId(prefix: string): string {

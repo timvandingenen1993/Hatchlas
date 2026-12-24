@@ -280,16 +280,23 @@ void main() {
       bands.z = floor(ridge * 255.0 + 0.5);
       bands.w = floor(82.0 + 38.0 * (ripple + 1.0) * 0.5 + 0.5);
     }
-    if (acrossMagnitude < uInkWidth && endpointFade > 0.0) {
-      float inkEdge = 1.0 - waveStep(uInkWidth * 0.38, uInkWidth, acrossMagnitude);
-      float ink = inkEdge * endpointFade * inkCoverage(vSeed, along) * 0.9;
-      if (ink > 0.012) markBytes.x = toByte(ink);
-    }
     float cluster = foamCoverage(vSeed, along);
-    float foamWidth = max(0.5 * uMarkScale, uWaveThickness * (0.48 + 0.27 * (ripple + 1.0)));
-    float foamEdge = 1.0 - waveStep(foamWidth * 0.45, foamWidth, acrossMagnitude);
-    float foam = cluster * foamEdge * endpointFade * 0.82;
+    float foamWidth = max(0.32 * uMarkScale, uWaveThickness * (0.34 + 0.18 * (ripple + 1.0)));
+    float foamEdge = 1.0 - waveStep(foamWidth * 0.55, foamWidth, acrossMagnitude);
+    float foam = cluster * foamEdge * endpointFade * 0.85;
     if (foam > 0.015) markBytes.y = floor(foam * 255.0 + 0.5);
+
+    float foamClearance = 1.0 - waveStep(0.05, 0.24, cluster);
+    if (foamClearance > 0.01 && endpointFade > 0.0) {
+      float inkDrift = smoothWaveNoise(vSeed + 3109, along / (11.0 * uMarkScale)) * 0.55 * uMarkScale;
+      float inkOffset = max(2.1 * uMarkScale, uWaveThickness * 1.65) + inkDrift;
+      float inkAcross = abs(across - inkOffset);
+      if (inkAcross < uInkWidth) {
+        float inkEdge = 1.0 - waveStep(uInkWidth * 0.58, uInkWidth, inkAcross);
+        float ink = inkEdge * endpointFade * foamClearance * inkCoverage(vSeed, along) * 0.85;
+        if (ink > 0.012) markBytes.x = toByte(ink);
+      }
+    }
   }
   outBands = bands / 255.0;
   outMarks = markBytes / 255.0;

@@ -265,7 +265,10 @@ void main() {
   vec4 color = terrain;
   float shows = texelFetch(uShows, p, 0).r;
   if (shows < 1.0) {
-    vec3 inked = floor(mix(uRidgeColor, terrain.rgb, shows) + 0.5);
+    // Cool alpine snow ridges gently toward glacial slate-blue instead of harsh dark ink.
+    float snowMix = smoothstep(185.0, 228.0, min(terrain.r, min(terrain.g, terrain.b)));
+    vec3 ridgeTint = mix(uRidgeColor, vec3(78.0, 106.0, 132.0), snowMix * 0.72);
+    vec3 inked = floor(mix(ridgeTint, terrain.rgb, shows) + 0.5);
     float cover;
     if (uCoverNearest == 1) {
       uint flags;

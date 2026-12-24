@@ -1225,9 +1225,9 @@ function shapeLandRun(
         return `${point.x},${point.y}`;
       }));
       const cleaned = cutThroughHairpinStacks(terrain, dropShortLegs(terrain, corners, params, fixed), params, fixed);
-      shaped = filletCorners(cleaned, 2.5);
+      shaped = filletCorners(cleaned, 4.5);
     } else {
-      shaped = chaikinCells(simplifyCells(cells.map(toPoint), 0.75), 2);
+      shaped = chaikinCells(simplifyCells(cells.map(toPoint), 1.35), 3);
     }
     for (let index = result.length > 0 ? 1 : 0; index < shaped.length; index++) result.push(shaped[index]);
   }

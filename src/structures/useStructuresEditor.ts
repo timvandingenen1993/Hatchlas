@@ -27,6 +27,7 @@ import {
   saveStoredStructures,
   type StoredStructures,
 } from "./structureStore";
+import { withDefaultRegionStructures } from "./defaultStructures";
 import {
   createStructureId,
   DEFAULT_TOWN_SIZE,
@@ -151,7 +152,7 @@ export function useStructuresEditor({
   waterSurface,
   vegetationCover,
 }: StructuresEditorOptions) {
-  const [initialStored] = useState(loadStoredStructures);
+  const [initialStored] = useState(() => withDefaultRegionStructures(loadStoredStructures()));
   // Every heightmap keeps its own structures; switching sources swaps them.
   const [maps, setMaps] = useState<Record<string, MapStructures>>(initialStored.maps);
   const [routing, setRouting] = useState<RoutingSettings>(initialStored.routing);
@@ -350,10 +351,13 @@ export function useStructuresEditor({
     return result;
   }, [signatures, routes]);
 
-  // Only route results and road styles change the rendered map, so dragging
-  // a waypoint does not restart the preview render on every mouse move.
+  // Only route results, road styles, and settlement locations/sizes change the
+  // rendered map, so dragging a waypoint or renaming a town does not restart
+  // the preview render on every mouse move.
   const roadStyleKey = JSON.stringify(structures.roads.map((road) =>
     [road.id, road.visible, road.kind]));
+  const townFarmKey = JSON.stringify(structures.towns.map((town) =>
+    [town.u, town.v, town.size]));
   // Kept as text, so routes that come out the same do not either.
   const renderKey = useMemo(() => {
     const styles = JSON.parse(roadStyleKey) as
@@ -363,8 +367,12 @@ export function useStructuresEditor({
         const route = visible ? drawnRoutes[id]?.route : undefined;
         return route ? [{ points: route.points, bridges: route.bridges, kind }] : [];
       });
-    return roads.length > 0 ? JSON.stringify({ roads, style: roadStyle }) : "";
-  }, [roadStyleKey, drawnRoutes, roadStyle]);
+    const towns = (JSON.parse(townFarmKey) as [number, number, number][])
+      .map(([u, v, size]) => ({ u, v, size }));
+    return roads.length > 0 || towns.length > 0
+      ? JSON.stringify({ roads, style: roadStyle, towns })
+      : "";
+  }, [roadStyleKey, townFarmKey, drawnRoutes, roadStyle]);
   const renderOptions = useMemo(
     () => renderKey ? JSON.parse(renderKey) as StructureRenderOptions : undefined,
     [renderKey],

@@ -494,6 +494,12 @@ export function prepareFullTerrainCameraRidges(
     const thicknessAt = (x: number, y: number): number => 1 + Math.max(0, Math.min(1,
       (sampleScalarField(dem.elevation, meshWidth, meshHeight, x, y) - dem.minElevationM)
         / Math.max(1, dem.maxElevationM - dem.minElevationM)));
+    const hasSlopeField = dem.slopeDeg?.length === meshWidth * meshHeight;
+    const hasBiomeField = dem.biomeType?.length === meshWidth * meshHeight;
+    const smoothSlopeFade = (deg: number): number => {
+      const t = Math.max(0, Math.min(1, (deg - 2.2) / (7.5 - 2.2)));
+      return t * t * (3 - 2 * t);
+    };
     let order = 0;
     for (const path of requested.ridgePaths ?? []) {
       if (path.kind !== 'ridge' || !path.primary) continue;
@@ -532,6 +538,20 @@ export function prepareFullTerrainCameraRidges(
             x: previous.x * (1 - endT) + current.x * endT,
             y: previous.y * (1 - endT) + current.y * endT,
           };
+          const midX = (sourceA.x + sourceB.x) * 0.5;
+          const midY = (sourceA.y + sourceB.y) * 0.5;
+          let segmentOpacity = opacity;
+          if (hasSlopeField) {
+            const slopeDeg = sampleScalarField(dem.slopeDeg, meshWidth, meshHeight, midX, midY);
+            const slopeFade = smoothSlopeFade(slopeDeg);
+            if (slopeFade < 0.04) continue;
+            segmentOpacity *= slopeFade;
+          }
+          if (hasBiomeField) {
+            const bx = Math.max(0, Math.min(meshWidth - 1, Math.round(midX)));
+            const by = Math.max(0, Math.min(meshHeight - 1, Math.round(midY)));
+            if (dem.biomeType[by * meshWidth + bx] === 0) segmentOpacity *= 0.58;
+          }
           const a = projectPathPoint(sourceA.x, sourceA.y);
           const b = projectPathPoint(sourceB.x, sourceB.y);
           const thickness = requested.charcoalRidges
@@ -542,7 +562,7 @@ export function prepareFullTerrainCameraRidges(
             ? Math.max(0.35 * inkScale,
               baseRadius * 1.4 * (0.85 + hash01(path.key + subdivision, 169) * 0.3) * taper)
             : Math.max(1.15, baseRadius);
-          const segment = { a, b, radius, opacity, order: order++ };
+          const segment = { a, b, radius, opacity: segmentOpacity, order: order++ };
           const minX = Math.min(a.x, b.x) - radius - 1;
           const maxX = Math.max(a.x, b.x) + radius + 1;
           if (maxX < 0 || minX >= width) continue;

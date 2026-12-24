@@ -83,11 +83,12 @@ const INTEGERS = [
   "width", "height", "cells", "cropX", "cropY", "cropWidth", "cropHeight", "cropCells",
   "offsetX", "offsetY", "segments", "segmentBase", "minOceanCells",
   "bankStride", "contourOffsetX", "contourOffsetY", "contourStride", "seed", "contourSeed",
-  "ring", "contours", "turbulence", "waves", "ridgeRadius",
+  "ring", "contours", "turbulence", "waves", "ridgeRadius", "coastRippleCount",
 ] as const;
 const FLOATS = [
   "threshold", "bridgeGap", "band", "inlandScale", "lakeFullDepth", "flowClearance",
   "ringHalf", "ringOpacity", "ringNoise", "washPixels",
+  "bathyTerraces", "bathyContours", "oceanGrain",
   "cScale", "halfWidth", "thinInk", "targetDepth", "mouthClearance", "poolSegment", "riverSegment",
   "densityShift", "poolFirst", "poolSpacing", "tooth", "fullPoolDepth", "minPoolFirst", "minPoolSpacing",
   "twinBank", "minCentre", "contourOpacity",
@@ -757,25 +758,57 @@ fn contourInk(x: i32, y: i32) -> f32 {
     if (band > 3.0) { return 0.0; }
     bandCentre = firstDepth + band * ringSpacing + wobble;
   } else {
-    let inward = depthAt(fx + g.x / gradient * P.targetDepth, fy + g.y / gradient * P.targetDepth);
-    if (inward < P.targetDepth * 1.2) { return 0.0; }
+    let firstDepth = max(P.targetDepth, P.halfWidth * 1.4 + 2.6 * P.cScale);
+    let ringSpacing = max(3.8 * P.cScale, P.halfWidth * 2.2 + 3.4 * P.cScale);
+    let wobbleSpacing = 12.0 * P.cScale * segmentLength;
+    let wobble = (valueNoise(globalX / wobbleSpacing, globalY / wobbleSpacing, P.contourSeed + 517, 517) - 0.5) * 2.0
+      * min(ringSpacing * 0.28, 1.6 * P.cScale);
+    band = max(0.0, jsRound((depth - wobble - firstDepth) / ringSpacing));
+    if (band > 2.0) { return 0.0; }
+    bandCentre = firstDepth + band * ringSpacing + wobble;
+    if (band == 0.0) {
+      let inward = depthAt(fx + g.x / gradient * P.targetDepth, fy + g.y / gradient * P.targetDepth);
+      if (inward < P.targetDepth * 1.15) { return 0.0; }
+    } else if (gradient < 1.32) {
+      return 0.0;
+    }
   }
   let away = abs(depth - bandCentre);
   if (away > P.halfWidth + 0.5) { return 0.0; }
-  let arcSpacing = select(20.0, 16.0 * fit, isPool) * P.cScale * segmentLength * (1.0 - 0.15 * band);
-  let breakNoise = valueNoise(globalX / arcSpacing + band * 7.3, globalY / arcSpacing - band * 3.1, P.contourSeed + 463, 463);
-  let breaks = array<f32, 4>(0.5, 0.57, 0.63, 0.68);
-  let threshold = min(0.85, max(0.1, breaks[i32(band)] - P.densityShift));
-  if (breakNoise < threshold) { return 0.0; }
-  let strength = smoothStep(threshold, threshold + 0.1, breakNoise);
-  let strokeHalf = P.halfWidth * (0.45 + 0.55 * strength);
-  if (away > strokeHalf + 0.5) { return 0.0; }
+  let arcSpacing = select(13.5, 17.0 * fit, isPool) * P.cScale * segmentLength * (1.0 - 0.14 * band);
+  let breakNoise =
+    valueNoise(globalX / arcSpacing + band * 7.3, globalY / arcSpacing - band * 3.1, P.contourSeed + 463, 463) * 0.68 +
+    valueNoise(globalX / (arcSpacing * 0.42) - band * 4.7, globalY / (arcSpacing * 0.42) + band * 6.1, P.contourSeed + 521, 521) * 0.32;
+  let breaks = array<f32, 4>(0.58, 0.66, 0.73, 0.79);
+  let effectiveShift = clamp(P.densityShift * 0.52, -0.14, 0.11);
+  let threshold = min(0.86, max(0.46, breaks[i32(band)] - effectiveShift));
   let grain = bitcast<u32>((y + P.contourOffsetY) * P.contourStride + x + P.contourOffsetX);
-  let toothInk = 1.0 - P.tooth + P.tooth * hash01(grain, 469);
-  let fade = P.thinInk * 0.82 * pow(0.88, band) * (0.55 + 0.45 * strength) * narrowFade;
-  var alpha = jsRound(clamp01(strokeHalf + 0.5 - away) * toothInk * fade * 255.0);
+  var strokeHalf = 0.0;
+  var strength = 0.0;
+  if (breakNoise >= threshold) {
+    strength = smoothStep(threshold, threshold + 0.13, breakNoise);
+    strokeHalf = P.halfWidth * 0.78 * (0.44 + 0.56 * strength);
+  } else if (breakNoise >= threshold - 0.075 && away <= P.halfWidth * 0.7) {
+    let dotStep = max(2.0, 2.8 * P.cScale);
+    let dcx = i32(floor(globalX / dotStep));
+    let dcy = i32(floor(globalY / dotStep));
+    let dotKey = bitcast<u32>((dcx * 73856093) ^ (dcy * 19349663) + i32(band) * 97);
+    if (hash01(dotKey, 481u) > 0.76) {
+      let dfx = (globalX / dotStep - f32(dcx) - 0.5) * dotStep;
+      let dfy = (globalY / dotStep - f32(dcy) - 0.5) * dotStep;
+      let dotR = max(0.45, P.halfWidth * 0.62);
+      if (length(vec2f(dfx, dfy)) <= dotR) {
+        strength = 0.72;
+        strokeHalf = dotR;
+      }
+    }
+  }
+  if (strokeHalf <= 0.0 || away > strokeHalf + 0.5) { return 0.0; }
+  let cleanTooth = 1.0 - min(0.14, P.tooth) + min(0.14, P.tooth) * hash01(grain, 469);
+  let fade = P.thinInk * 0.88 * pow(0.80, band) * (0.58 + 0.42 * strength) * narrowFade;
+  var alpha = jsRound(clamp01(strokeHalf + 0.5 - away) * cleanTooth * fade * 255.0);
   if (P.contourOpacity < 1.0) { alpha = jsRound(alpha * P.contourOpacity); }
-  return select(0.0, alpha + 256.0 * jsRound(60.0 + hash01(grain, 477) * 50.0), alpha > 0.0);
+  return select(0.0, alpha + 256.0 * jsRound(52.0 + hash01(grain, 477) * 44.0), alpha > 0.0);
 }
 
 /** The outline ring (paintBankRing). */
@@ -817,23 +850,16 @@ fn openWaterTangent(x: i32, y: i32) -> vec2f {
   let mixedSize = length(mixed);
   return select(coast, mixed / mixedSize, mixedSize > 1e-4);
 }
-/** buildOceanTurbulenceAlpha for one open-sea cell. */
+/** buildOceanTurbulenceAlpha for one open-sea cell (domain-warped world-space noise). */
 fn turbulenceInk(x: i32, y: i32) -> f32 {
-  let x0 = max(0, x - 2);
-  let x1 = min(P.width - 1, x + 2);
-  let y0 = max(0, y - 2);
-  let y1 = min(P.height - 1, y + 2);
-  let gradient = vec2f((at(eff_, x1, y) - at(eff_, x0, y)) / f32(max(1, x1 - x0)),
-    (at(eff_, x, y1) - at(eff_, x, y0)) / f32(max(1, y1 - y0)));
-  let size = length(gradient);
-  var t: vec2f;
-  if (size > 1e-4) { t = vec2f(-gradient.y, gradient.x) / size; } else { t = openWaterTangent(x, y); }
-  let p = vec2f(f32(x + P.offsetX), f32(y + P.offsetY));
-  let along = dot(p, t) / P.alongPeriod;
-  let across = dot(p, vec2f(t.y, -t.x)) / P.acrossPeriod;
-  let broad = (valueNoise(along, across, P.seed + 2381, 601) - 0.5) * 2.0;
-  let fine = (valueNoise(along * 2.7, across * 2.4, P.seed + 2671, 613) - 0.5) * 2.0;
-  let darken = (0.04 + 0.05 * (broad * 0.72 + fine * 0.28 + 1.0) * 0.5) * P.turbulenceStrength;
+  let period = max(1.0, (P.alongPeriod + P.acrossPeriod) * 0.65);
+  let gx = f32(x + P.offsetX) / period;
+  let gy = f32(y + P.offsetY) / period;
+  let wx = (valueNoise(gx * 0.55, gy * 0.55, P.seed + 2351, 593) - 0.5) * 1.1;
+  let wy = (valueNoise(gx * 0.55 + 4.7, gy * 0.55 + 2.3, P.seed + 2371, 599) - 0.5) * 1.1;
+  let broad = (valueNoise(gx + wx, gy + wy, P.seed + 2381, 601) - 0.5) * 2.0;
+  let fine = (valueNoise(gx * 2.6 + wx * 1.3, gy * 2.6 + wy * 1.3, P.seed + 2671, 613) - 0.5) * 2.0;
+  let darken = (0.03 + 0.045 * (broad * 0.72 + fine * 0.28 + 1.0) * 0.5) * P.turbulenceStrength;
   return jsRound(clamp01(darken) * 255.0);
 }
 
@@ -864,25 +890,102 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
   if (cx < 0 || cy < 0 || cx >= P.cropWidth || cy >= P.cropHeight) { return; }
   var tone = cell(tone_, i);
   if (water > 0.0 && oceanCov < 128.0) {
-    // Inland water darkens away from its shore, lakes with their depth too.
-    let inland = smoothStep(0.5, 14.0 * P.inlandScale, cell(toLand_, i));
-    tone = 222.0 - inland * 34.0;
+    // Mike Schley watercolor wash: richer blue pooling along banks brightening
+    // into a luminous ice-blue sheen down the river center, with NW bank shade.
+    let dLand = cell(toLand_, i);
+    let bankBloom = smoothStep(0.4, 5.2 * P.inlandScale, dLand);
+    let dxL = atClamped(toLand_, x + 1, y) - atClamped(toLand_, x - 1, y);
+    let dyL = atClamped(toLand_, x, y + 1) - atClamped(toLand_, x, y - 1);
+    let nwShade = clamp01((dxL + dyL) * 0.35) * (1.0 - smoothStep(0.4, 4.2 * P.inlandScale, dLand));
+    let grainN = valueNoise(f32(x + P.offsetX) / (18.0 * P.inlandScale), f32(y + P.offsetY) / (18.0 * P.inlandScale), P.seed + 4391, 769);
+    tone = 168.0 + bankBloom * 80.0 - nwShade * 28.0 + (grainN - 0.5) * 14.0;
     let lake = cell(lake_, i);
-    if (lake > 0.0) { tone = min(tone, 127.5 * (1.0 + cos(clamp01(lake / P.lakeFullDepth) * inland * 3.141592653589793))); }
-    tone = jsRound(tone);
+    if (lake > 0.0) {
+      let basinFade = smoothStep(3.0 * P.inlandScale, 16.0 * P.inlandScale, dLand);
+      let lakeT = clamp01(lake / P.lakeFullDepth) * basinFade;
+      let deepLakeTone = 148.0 + 98.0 * (0.5 * (1.0 + cos(lakeT * 3.141592653589793)));
+      tone = min(tone, deepLakeTone);
+    }
+    tone = jsRound(clamp(tone, 0.0, 255.0));
   }
   let ring = outline(x, y, i);
+  var flowVal = cell(flow_, i);
   if (detail) {
     // Next to the traced shoreline the fill already follows the curve.
     if (abs(cell(shore_, i)) >= 1.5) { water = max(water, jsRound(cell(ocean_, i) * 255.0)); }
-    let t = clamp01(cell(coastD_, i) / P.washPixels);
-    tone = jsRound(clamp01(0.5 * (1.0 + cos(t * 3.141592653589793))) * 255.0);
+    let dist = cell(coastD_, i);
+    let globalX = f32(x + P.offsetX);
+    let globalY = f32(y + P.offsetY);
+    let invScale = 1.0 / max(1.0, P.washPixels * 2.35);
+    let sx = globalX * invScale;
+    let sy = globalY * invScale;
+    let wx = (valueNoise(sx, sy, P.seed + 4111, 701) - 0.5) * 1.55;
+    let wy = (valueNoise(sx + 5.3, sy + 1.7, P.seed + 4127, 709) - 0.5) * 1.55;
+    let broad = valueNoise(sx * 1.15 + wx, sy * 1.15 + wy, P.seed + 4133, 719);
+    let fine = valueNoise(sx * 3.1 + wx * 1.4, sy * 3.1 + wy * 1.4, P.seed + 4153, 727);
+    let micro = valueNoise(sx * 7.4 + wx * 2.0, sy * 7.4 + wy * 2.0, P.seed + 4177, 743);
+    let ms = max(0.25, P.inlandScale);
+    let paperTooth = valueNoise(globalX / (7.5 * ms), globalY / (7.5 * ms), P.seed + 4199, 747);
+    let plume = smoothStep(0.22, 0.80, broad);
+    let localWash = max(1.0, P.washPixels * (0.35 + 2.35 * plume));
+    let shelfD = dist / localWash;
+    let step1 = smoothStep(0.21, 0.27, shelfD);
+    let step2 = smoothStep(0.51, 0.57, shelfD);
+    let step3 = smoothStep(0.83, 0.89, shelfD);
+    let terraced = 0.96 - step1 * 0.31 - step2 * 0.31 - step3 * 0.31;
+    let continuous = 0.5 * (1.0 + cos(clamp01(shelfD) * 3.141592653589793));
+    let watercolorGrain = ((fine * 0.48 + micro * 0.30 + paperTooth * 0.22) - 0.5) * (0.06 + 0.24 * P.oceanGrain);
+    let coastShallow = clamp01(terraced * P.bathyTerraces + continuous * (1.0 - P.bathyTerraces) + watercolorGrain);
+    tone = jsRound(coastShallow * 255.0);
+
+    // Crisp Mike Schley bathymetric contours + tight broken parallel coastal ripples.
+    if (P.contours == 1 && channel <= 28.0) {
+      let lineHalf = max(0.45, 0.36 * ms);
+      let bWobble = (fine - 0.5) * 2.2 * ms;
+      let bBreak = smoothStep(0.18, 0.42, valueNoise(globalX / (42.0 * ms), globalY / (42.0 * ms), P.seed + 4211, 751));
+      var coastInk = 0.0;
+      if (P.bathyContours > 0.005) {
+        let bScale = P.bathyContours / 0.46;
+        let bVals = array<f32, 3>(0.24, 0.54, 0.86);
+        let bOpac = array<f32, 3>(0.46, 0.35, 0.24);
+        for (var b = 0; b < 3; b++) {
+          let pxAway = abs((shelfD - bVals[b]) * localWash + bWobble);
+          if (pxAway < lineHalf + 0.7) {
+            let stroke = (1.0 - smoothStep(lineHalf * 0.45, lineHalf + 0.65, pxAway)) * bOpac[b] * bScale * (0.45 + 0.55 * bBreak);
+            coastInk = max(coastInk, stroke);
+          }
+        }
+      }
+      let rippleBands = min(6, P.coastRippleCount);
+      if (rippleBands > 0 && dist >= 2.2 * ms && dist <= 56.0 * ms) {
+        let rWobble = (valueNoise(globalX / (14.0 * ms), globalY / (14.0 * ms), P.seed + 4231, 757) - 0.5) * 1.5 * ms;
+        let dw = dist + rWobble;
+        let rPos = array<f32, 6>(4.8, 11.0, 18.8, 28.0, 38.5, 50.0);
+        let rOpac = array<f32, 6>(0.60, 0.44, 0.30, 0.19, 0.13, 0.09);
+        let rTh = array<f32, 6>(0.22, 0.35, 0.47, 0.57, 0.64, 0.70);
+        for (var r = 0; r < rippleBands; r++) {
+          let rDist = abs(dw - rPos[r] * ms);
+          if (rDist < lineHalf + 0.6) {
+            let sp = max(10.0, 24.0 - f32(r) * 2.5) * ms;
+            let brk = valueNoise(globalX / sp + f32(r) * 5.7, globalY / sp - f32(r) * 3.1, P.seed + 4253, 761);
+            let rFade = smoothStep(rTh[r], rTh[r] + 0.18, brk);
+            let stroke = (1.0 - smoothStep(lineHalf * 0.4, lineHalf + 0.55, rDist)) * rOpac[r] * rFade;
+            coastInk = max(coastInk, stroke);
+          }
+        }
+      }
+      let inkByte = jsRound(clamp01(coastInk * P.ringOpacity) * 255.0);
+      let existingAlpha = flowVal - floor(flowVal / 256.0) * 256.0;
+      if (inkByte > existingAlpha) {
+        flowVal = inkByte + 256.0 * 75.0;
+      }
+    }
   }
   var turbulence = 0.0;
   if (P.turbulence == 1 && openSea) { turbulence = turbulenceInk(x, y); }
   let o = cy * P.cropWidth + cx;
   result[o] = u32(water) | (u32(jsRound(clamp01(cell(pool_, i)) * 255.0)) << 8u) | (u32(tone) << 16u) | (u32(ring) << 24u);
-  result[P.cropCells + o] = u32(turbulence) | (u32(cell(flow_, i)) << 8u);
+  result[P.cropCells + o] = u32(turbulence) | (u32(flowVal) << 8u);
 }
 `;
 
@@ -1021,6 +1124,7 @@ export class WaterTileGpu extends TileComputeChain<EntryPoint> {
       turbulence: settings.turbulence.strength > 0 ? 1 : 0,
       waves: input.skipWaves ? 0 : 1,
       ridgeRadius: contour.ridgeRadius,
+      coastRippleCount: settings.oceanRippleCount,
     };
     const { turbulence } = settings;
     const floats: Record<(typeof FLOATS)[number], number> = {
@@ -1034,6 +1138,9 @@ export class WaterTileGpu extends TileComputeChain<EntryPoint> {
       ringOpacity: settings.outlineOpacity,
       ringNoise: 0.06 / (1 + settings.outlineSmoothing),
       washPixels: settings.coastWashPixels(input.dxMeters, input.dyMeters),
+      bathyTerraces: settings.coastBathymetryTerraces,
+      bathyContours: settings.coastBathymetryContourOpacity,
+      oceanGrain: settings.oceanWatercolorGrain,
       cScale: contour.scale,
       halfWidth: contour.halfWidth,
       thinInk: contour.thinLineInk,

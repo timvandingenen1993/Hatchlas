@@ -103,8 +103,14 @@ export interface WaterRendererOptions {
   /** Full output dimensions used for procedural geometry edge tests. */
   wetlandPuddleCoordinateDomainWidth?: number;
   wetlandPuddleCoordinateDomainHeight?: number;
-  /** Number of concentric contour ripple bands in ocean (default: 5, range: 1 to 7). */
+  /** Number of concentric contour ripple bands in ocean (default: 4, range: 0 to 8). */
   oceanRippleCount?: number;
+  /** 0 to 1: strength of Mike Schley stepped coastal bathymetry terraces vs smooth gradient. */
+  coastBathymetryTerraces?: number;
+  /** 0 to 1: opacity of hand-inked coastal bathymetry contour lines. */
+  coastBathymetryContourOpacity?: number;
+  /** 0 to 1: watercolor paper mottling & pigment grain across open ocean water. */
+  oceanWatercolorGrain?: number;
   /** Legacy ocean-wave density control. */
   oceanRippleDensity?: number;
   /** @deprecated Ocean wave thickness follows outlineThickness. */
@@ -3222,47 +3228,91 @@ function buildUnifiedInlandWaterContours(
         if (band > 3) continue;
         bandCenter = firstDepth + band * ringSpacing + wobble;
       } else {
-        // Wider rivers: one line along each bank, only where the channel is
-        // at least ~1.6x as wide as the inset (depth there is 2W - 2d).
-        const inward = depthAt(
-          x + (gx / gradient) * targetDepth,
-          y + (gy / gradient) * targetDepth,
-        );
-        if (inward < targetDepth * 1.2) continue;
+        // Wide rivers, meanders, and lakes: up to 3 concentric broken flow/ripple
+        // arcs inset cleanly from the dark bank outline so wide stretches and
+        // lakes carry graceful Mike Schley current lines instead of flat blue.
+        const firstDepth = Math.max(targetDepth, halfWidth * 1.4 + 2.6 * coordinateScale);
+        const ringSpacing = Math.max(3.8 * coordinateScale, halfWidth * 2.2 + 3.4 * coordinateScale);
+        const wobbleSpacing = 12 * coordinateScale * segmentLength;
+        const wobble =
+          (sampleWetlandValueNoise(
+            globalX / wobbleSpacing,
+            globalY / wobbleSpacing,
+            layout.seed + 517,
+            517,
+          ) - 0.5) *
+          2 *
+          Math.min(ringSpacing * 0.28, 1.6 * coordinateScale);
+        band = Math.max(0, Math.round((depth - wobble - firstDepth) / ringSpacing));
+        if (band > 2) continue;
+        bandCenter = firstDepth + band * ringSpacing + wobble;
+        if (band === 0) {
+          const inward = depthAt(
+            x + (gx / gradient) * targetDepth,
+            y + (gy / gradient) * targetDepth,
+          );
+          if (inward < targetDepth * 1.15) continue;
+        } else if (gradient < 1.32) {
+          continue;
+        }
       }
       const distanceToBand = Math.abs(depth - bandCenter);
       if (distanceToBand > halfWidth + edgeSoftness) continue;
 
-      const arcSpacing = (isPool ? 16 * fit : 20) * coordinateScale *
-        segmentLength * (1 - 0.15 * band);
-      const breakNoise = sampleWetlandValueNoise(
-        globalX / arcSpacing + band * 7.3,
-        globalY / arcSpacing - band * 3.1,
-        layout.seed + 463,
-        463,
-      );
+      const arcSpacing = (isPool ? 17 * fit : 13.5) * coordinateScale *
+        segmentLength * (1 - 0.14 * band);
+      const breakNoise =
+        sampleWetlandValueNoise(
+          globalX / arcSpacing + band * 7.3,
+          globalY / arcSpacing - band * 3.1,
+          layout.seed + 463,
+          463,
+        ) * 0.68 +
+        sampleWetlandValueNoise(
+          globalX / (arcSpacing * 0.42) - band * 4.7,
+          globalY / (arcSpacing * 0.42) + band * 6.1,
+          layout.seed + 521,
+          521,
+        ) * 0.32;
+      const effectiveShift = Math.max(-0.14, Math.min(0.11, layout.densityShift * 0.52));
       const threshold = Math.min(
-        0.85,
-        Math.max(0.1, INLAND_ARC_BREAKS[Math.min(3, band)] - layout.densityShift),
+        0.86,
+        Math.max(0.46, INLAND_ARC_BREAKS[Math.min(3, band)] - effectiveShift),
       );
-      if (breakNoise < threshold) continue;
-      // Taper: arcs thin out and fade toward their broken ends.
-      const strength = smoothstep(threshold, threshold + 0.1, breakNoise);
-      const strokeHalfWidth = halfWidth * (0.45 + 0.55 * strength);
-      if (distanceToBand > strokeHalfWidth + edgeSoftness) continue;
-
       const globalIndex =
         Math.round(globalY) * layout.stride + Math.round(globalX);
+      let strokeHalfWidth = 0;
+      let strength = 0;
+      if (breakNoise >= threshold) {
+        // Taper: arcs thin out and fade toward their broken ends.
+        strength = smoothstep(threshold, threshold + 0.13, breakNoise);
+        strokeHalfWidth = halfWidth * 0.78 * (0.44 + 0.56 * strength);
+      } else if (breakNoise >= threshold - 0.075 && distanceToBand <= halfWidth * 0.7) {
+        // Occasional crisp pen-lift ink dots in short gaps between current dashes.
+        const dotStep = Math.max(2, 2.8 * coordinateScale);
+        const dcx = Math.floor(globalX / dotStep);
+        const dcy = Math.floor(globalY / dotStep);
+        if (hash01(((dcx * 73856093) ^ (dcy * 19349663)) + band * 97, 481) > 0.76) {
+          const dfx = (globalX / dotStep - dcx - 0.5) * dotStep;
+          const dfy = (globalY / dotStep - dcy - 0.5) * dotStep;
+          const dotR = Math.max(0.45, halfWidth * 0.62);
+          if (Math.hypot(dfx, dfy) <= dotR) {
+            strength = 0.72;
+            strokeHalfWidth = dotR;
+          }
+        }
+      }
+      if (strokeHalfWidth <= 0 || distanceToBand > strokeHalfWidth + edgeSoftness) continue;
+
       const edgeCoverage = clamp01(
         (strokeHalfWidth + edgeSoftness - distanceToBand) / edgeFalloff,
       );
-      const tooth =
-        1 - toothVariation + toothVariation * hash01(globalIndex, 469);
+      const cleanTooth = 1 - Math.min(0.14, toothVariation) + Math.min(0.14, toothVariation) * hash01(globalIndex, 469);
       const ringFade =
-        layout.thinLineInk * 0.82 * Math.pow(0.88, band) * (0.55 + 0.45 * strength) *
+        layout.thinLineInk * 0.88 * Math.pow(0.80, band) * (0.58 + 0.42 * strength) *
         narrowFade;
-      alpha[index] = Math.round(edgeCoverage * tooth * ringFade * 255);
-      tone[index] = Math.round(60 + hash01(globalIndex, 477) * 50);
+      alpha[index] = Math.round(edgeCoverage * cleanTooth * ringFade * 255);
+      tone[index] = Math.round(52 + hash01(globalIndex, 477) * 44);
     }
   }
 
@@ -4077,37 +4127,6 @@ function paintTaperedOceanFoam(
   }
 }
 
-function paintOceanWaveInkDot(
-  alpha: Uint8Array,
-  oceanClip: Uint8Array,
-  width: number,
-  height: number,
-  centerX: number,
-  centerY: number,
-  radius: number,
-  strength: number,
-  seed: number,
-  offsetX: number,
-  offsetY: number,
-  coordinateStride: number,
-): void {
-  for (let y = Math.max(0, Math.floor(centerY - radius - 1));
-    y <= Math.min(height - 1, Math.ceil(centerY + radius + 1)); y++) {
-    for (let x = Math.max(0, Math.floor(centerX - radius - 1));
-      x <= Math.min(width - 1, Math.ceil(centerX + radius + 1)); x++) {
-      const index = y * width + x;
-      if (oceanClip[index] === 0) continue;
-      const globalIndex =
-        Math.floor(y + offsetY) * coordinateStride + Math.floor(x + offsetX);
-      const localRadius = radius * (0.9 + hash01(Math.imul(globalIndex, 11) + seed, 2957) * 0.16);
-      const distance = Math.hypot(x - centerX, y - centerY);
-      if (distance >= localRadius) continue;
-      const edge = 1 - smoothstep(localRadius * 0.52, localRadius, distance);
-      alpha[index] = Math.max(alpha[index], Math.round(clamp01(strength * edge) * 255));
-    }
-  }
-}
-
 /** Per-path constants of the wave painter, shared by the CPU and GPU painters. */
 export interface OceanWavePaint {
   softScale: number;
@@ -4136,7 +4155,9 @@ export function oceanWavePaint(
   const lightBase = Math.max(2.2 * markScale, waveThickness * 2.2);
   const bandScale = Math.max(0.25, shadingScale * 1.9);
   const ridgeWidth = Math.max(0.45 * markScale, waveThickness * 0.52);
-  const inkWidth = Math.max(0.65 * markScale, waveThickness * 0.5);
+  // Keep offshore wave ink razor-fine so close-ups read as pen lines, not blurry worms.
+  const inkWidth = Math.max(0.28 * markScale, waveThickness * 0.24);
+  const inkOffset = Math.max(2.1 * markScale, waveThickness * 1.65);
   return {
     softScale: 1 / (1 + Math.max(0, smoothing) * 0.2),
     pathStart: path[0].along,
@@ -4160,7 +4181,7 @@ export function oceanWavePaint(
       shadowBase * bandScale + 3.3 * markScale * bandScale,
       lightBase * bandScale + 2.7 * markScale * bandScale,
     ) + 1.15 * markScale * bandScale,
-    marksReach: Math.max(ridgeWidth, inkWidth, 0.5 * markScale, waveThickness * 1.02),
+    marksReach: Math.max(ridgeWidth, inkOffset + inkWidth + 0.65 * markScale, 0.5 * markScale, waveThickness * 1.02),
   };
 }
 
@@ -4448,19 +4469,27 @@ function paintOceanWaveSegments(
           tone[index] = Math.max(tone[index], Math.round(82 + 38 * (ripple + 1) * 0.5));
         }
 
-        if (acrossMagnitude < inkWidth && endpointFade > 0) {
-          const inkEdge = 1 - smoothstep(inkWidth * 0.38, inkWidth, acrossMagnitude);
-          const ink = inkEdge * endpointFade * waveInkCoverage(seed, along, markScale) * 0.9;
-          if (ink > 0.012) {
-            inkAlpha[index] = Math.max(inkAlpha[index], Math.round(clamp01(ink) * 255));
+        const cluster = waveFoamCoverage(seed, along, markScale);
+        const foamWidth = Math.max(0.32 * markScale, waveThickness * (0.34 + 0.18 * (ripple + 1)));
+        const foamEdge = 1 - smoothstep(foamWidth * 0.55, foamWidth, acrossMagnitude);
+        const foam = cluster * foamEdge * endpointFade * 0.85;
+        if (foam > 0.015) foamAlpha[index] = Math.max(foamAlpha[index], Math.round(foam * 255));
+
+        // Keep dark ink strokes mutually exclusive with white foam stretches and
+        // displaced into the shadowed trough so white & dark lines never braid side-by-side.
+        const foamClearance = 1 - smoothstep(0.05, 0.24, cluster);
+        if (foamClearance > 0.01 && endpointFade > 0) {
+          const inkDrift = sampleSmoothWaveNoise(seed + 3109, along / (11 * markScale)) * 0.55 * markScale;
+          const inkOffset = Math.max(2.1 * markScale, waveThickness * 1.65) + inkDrift;
+          const inkAcross = Math.abs(across - inkOffset);
+          if (inkAcross < inkWidth) {
+            const inkEdge = 1 - smoothstep(inkWidth * 0.58, inkWidth, inkAcross);
+            const ink = inkEdge * endpointFade * foamClearance * waveInkCoverage(seed, along, markScale) * 0.85;
+            if (ink > 0.012) {
+              inkAlpha[index] = Math.max(inkAlpha[index], Math.round(clamp01(ink) * 255));
+            }
           }
         }
-
-        const cluster = waveFoamCoverage(seed, along, markScale);
-        const foamWidth = Math.max(0.5 * markScale, waveThickness * (0.48 + 0.27 * (ripple + 1)));
-        const foamEdge = 1 - smoothstep(foamWidth * 0.45, foamWidth, acrossMagnitude);
-        const foam = cluster * foamEdge * endpointFade * 0.82;
-        if (foam > 0.015) foamAlpha[index] = Math.max(foamAlpha[index], Math.round(foam * 255));
       }
     }
   });
@@ -4606,33 +4635,8 @@ function paintOceanWaveAccents(
     );
   }
 
-  // Occasional map-ink dots sit beside the ridge and continue its direction.
-  const inkDotSpacing = 4.4 * markScale;
-  for (let slot = Math.ceil(path[0].along / inkDotSpacing);
-    slot <= Math.floor(path[path.length - 1].along / inkDotSpacing); slot++) {
-    const slotSeed = seed + slot * 23197;
-    if (hash01(slotSeed, 2963) > 0.16) continue;
-    const along = slot * inkDotSpacing;
-    const closest = findOceanWavePointAt(path, along);
-    const side = hash01(slotSeed, 2971) < 0.5 ? -1 : 1;
-    const offset = side * (0.2 + hash01(slotSeed, 2999) * 0.65) * markScale;
-    const centerX = closest.x + closest.shoreNormalX * offset;
-    const centerY = closest.y + closest.shoreNormalY * offset;
-    paintOceanWaveInkDot(
-      inkAlpha,
-      oceanClip,
-      width,
-      height,
-      centerX,
-      centerY,
-      (0.95 + hash01(slotSeed, 3011) * 0.4) * markScale,
-      0.5 + hash01(slotSeed, 3023) * 0.18,
-      slotSeed,
-      coordinateOffsetX,
-      coordinateOffsetY,
-      coordinateStride,
-    );
-  }
+  // Skip clunky round polka-dot ink blobs alongside ocean waves so close-ups stay crisp.
+  void inkAlpha;
 }
 
 function softenOceanWaveBand(
@@ -5560,6 +5564,19 @@ function paintOceanLineMarks(
             const sign = tangent.tx * prevTx + tangent.ty * prevTy < 0 ? -1 : 1;
             const alignedTx = tangent.tx * sign;
             const alignedTy = tangent.ty * sign;
+            // Break wave paths cleanly at medial-axis V-kinks (sharp turns or colliding coast gradients).
+            if (prevTx * alignedTx + prevTy * alignedTy < 0.76) break;
+            const gx0 = Math.max(0, Math.min(width - 1, Math.round(curX) - 2));
+            const gx1 = Math.max(0, Math.min(width - 1, Math.round(curX) + 2));
+            const gy0 = Math.max(0, Math.min(height - 1, Math.round(curY) - 2));
+            const gy1 = Math.max(0, Math.min(height - 1, Math.round(curY) + 2));
+            const rowC = Math.max(0, Math.min(height - 1, Math.round(curY))) * width;
+            const colC = Math.max(0, Math.min(width - 1, Math.round(curX)));
+            const gradMag = Math.hypot(
+              (distanceToCoast[rowC + gx1] - distanceToCoast[rowC + gx0]) / Math.max(1, gx1 - gx0),
+              (distanceToCoast[gy1 * width + colC] - distanceToCoast[gy0 * width + colC]) / Math.max(1, gy1 - gy0),
+            );
+            if (gradMag < 0.56) break;
             const blendedTx = prevTx * 0.5 + alignedTx * 0.5;
             const blendedTy = prevTy * 0.5 + alignedTy * 0.5;
             const length = Math.hypot(blendedTx, blendedTy) || 1;
@@ -6089,65 +6106,33 @@ function getDirectionalWaveTangent(
 
 function buildOceanTurbulenceAlpha(
   oceanClip: Uint8Array,
-  distanceToCoast: Float32Array,
+  _distanceToCoast: Float32Array,
   width: number,
   height: number,
   settings: WaterTileSettings,
 ): Uint8Array {
   const alpha = new Uint8Array(width * height);
-  const { seed, markScale, oceanRippleCount, offsetX, offsetY } = settings;
-  const { strength, spacing, alongPeriod, acrossPeriod } = settings.turbulence;
+  const { seed, offsetX, offsetY } = settings;
+  const { strength, alongPeriod, acrossPeriod } = settings.turbulence;
+  const period = Math.max(1, (alongPeriod + acrossPeriod) * 0.65);
 
+  // Use domain-warped world-space noise instead of projecting global coords onto
+  // rotating coastal tangents, which caused radial "sunburst" spokes off headlands.
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const index = y * width + x;
       if (oceanClip[index] !== 1) continue;
 
-      const x0 = Math.max(0, x - 2);
-      const x1 = Math.min(width - 1, x + 2);
-      const y0 = Math.max(0, y - 2);
-      const y1 = Math.min(height - 1, y + 2);
-      const gradientX =
-        (distanceToCoast[y * width + x1] - distanceToCoast[y * width + x0]) /
-        Math.max(1, x1 - x0);
-      const gradientY =
-        (distanceToCoast[y1 * width + x] - distanceToCoast[y0 * width + x]) /
-        Math.max(1, y1 - y0);
-      const gradientStrength = Math.hypot(gradientX, gradientY);
-      let tx: number;
-      let ty: number;
-      if (gradientStrength > 1e-4) {
-        tx = -gradientY / gradientStrength;
-        ty = gradientX / gradientStrength;
-      } else {
-        const tangent = getPaperAlignedWaterTangent(
-          x,
-          y,
-          distanceToCoast,
-          width,
-          height,
-          seed,
-          markScale,
-          oceanRippleCount,
-          spacing,
-          offsetX,
-          offsetY,
-        );
-        tx = tangent.valid ? tangent.tx : 1;
-        ty = tangent.valid ? tangent.ty : 0;
-      }
-      const nx = ty;
-      const ny = -tx;
-      const globalX = x + offsetX;
-      const globalY = y + offsetY;
-      const along = (globalX * tx + globalY * ty) / alongPeriod;
-      const across = (globalX * nx + globalY * ny) / acrossPeriod;
+      const gx = (x + offsetX) / period;
+      const gy = (y + offsetY) / period;
+      const wx = (sampleWetlandValueNoise(gx * 0.55, gy * 0.55, seed + 2351, 593) - 0.5) * 1.1;
+      const wy = (sampleWetlandValueNoise(gx * 0.55 + 4.7, gy * 0.55 + 2.3, seed + 2371, 599) - 0.5) * 1.1;
       const broad =
-        (sampleWetlandValueNoise(along, across, seed + 2381, 601) - 0.5) * 2;
+        (sampleWetlandValueNoise(gx + wx, gy + wy, seed + 2381, 601) - 0.5) * 2;
       const fine =
-        (sampleWetlandValueNoise(along * 2.7, across * 2.4, seed + 2671, 613) - 0.5) * 2;
+        (sampleWetlandValueNoise(gx * 2.6 + wx * 1.3, gy * 2.6 + wy * 1.3, seed + 2671, 613) - 0.5) * 2;
       const turbulence = broad * 0.72 + fine * 0.28;
-      const darken = (0.04 + 0.05 * (turbulence + 1) * 0.5) * strength;
+      const darken = (0.03 + 0.045 * (turbulence + 1) * 0.5) * strength;
       alpha[index] = Math.round(clamp01(darken) * 255);
     }
   }
@@ -6378,8 +6363,8 @@ void paintOceanRandomWaveMarks;
 /** Where buildUnifiedInlandWaterContours draws its lines, from the options alone. */
 type InlandContourLayout = ReturnType<typeof resolveInlandContourLayout>;
 
-/** Arc break thresholds per ring, sparser toward a pool's centre. */
-const INLAND_ARC_BREAKS = [0.5, 0.57, 0.63, 0.68];
+/** Arc break thresholds per ring, sparser toward a river/lake centre. */
+const INLAND_ARC_BREAKS = [0.58, 0.66, 0.73, 0.79];
 
 function resolveInlandContourLayout(
   options: WaterRendererOptions,
@@ -6473,9 +6458,12 @@ export function resolveWaterTileSettings(options: WaterRendererOptions, width: n
   const inlandToneScale = Math.max(0.25, options.wetlandPuddleCoordinateScale ?? options.oceanPixelScale ?? 1);
   const cellPx = Math.max(1, options.riverCellPx ?? 1);
   const oceanRippleCount = Math.max(
-    1,
-    Math.min(OCEAN_RIPPLE_BANDS.length, Math.round(options.oceanRippleCount ?? 5)),
+    0,
+    Math.min(8, Math.round(options.oceanRippleCount ?? 4)),
   );
+  const coastBathymetryTerraces = clamp01(options.coastBathymetryTerraces ?? 0.72);
+  const coastBathymetryContourOpacity = clamp01(options.coastBathymetryContourOpacity ?? 0.48);
+  const oceanWatercolorGrain = clamp01(options.oceanWatercolorGrain ?? 0.75);
 
   // Typed inspector overrides may exceed the slider maxima.
   const turbulenceScale = Math.max(MIN_POSITIVE_SCALE, options.deepOceanTurbulenceScale ?? 4.5);
@@ -6525,6 +6513,9 @@ export function resolveWaterTileSettings(options: WaterRendererOptions, width: n
     coastWashPixels: (dxMeters: number, dyMeters: number): number =>
       95.0 * markScale * waterWidthCellScale(Math.min(dxMeters, dyMeters) * (options.oceanPixelScale ?? 1)),
     oceanRippleCount,
+    coastBathymetryTerraces,
+    coastBathymetryContourOpacity,
+    oceanWatercolorGrain,
     turbulence: {
       /** 0 leaves the ocean without turbulence. */
       strength: showWaterDetails && options.deepOceanSwells !== false
@@ -7243,18 +7234,33 @@ function renderWaterOverlayInternal(
   if (mode !== "geometry") {
     for (let index = 0; index < totalCells; index++) {
       if (waterAlpha[index] === 0 || oceanCoverage[index] >= 128) continue;
-      const inlandDepth = smoothstep(
-        0.5,
-        14 * inlandToneScale,
-        distanceToLand[index],
+      const x = index % width;
+      const y = (index - x) / width;
+      const dLand = distanceToLand[index];
+      // Mike Schley watercolor river wash: richer cerulean pigment pooling along
+      // banks brightening into a luminous ice-blue sheen down the channel center,
+      // plus a subtle NW overhanging bank shadow.
+      const bankBloom = smoothstep(0.4, 5.2 * inlandToneScale, dLand);
+      const dxL = distanceToLand[y * width + Math.min(width - 1, x + 1)] -
+        distanceToLand[y * width + Math.max(0, x - 1)];
+      const dyL = distanceToLand[Math.min(height - 1, y + 1) * width + x] -
+        distanceToLand[Math.max(0, y - 1) * width + x];
+      const nwShade = clamp01((dxL + dyL) * 0.35) * (1 - smoothstep(0.4, 4.2 * inlandToneScale, dLand));
+      const grainNoise = sampleWetlandValueNoise(
+        (x + settings.offsetX) / (18 * inlandToneScale),
+        (y + settings.offsetY) / (18 * inlandToneScale),
+        seed + 4391,
+        769,
       );
-      let tone = 222 - inlandDepth * 34;
+      let tone = 168 + bankBloom * 80 - nwShade * 28 + (grainNoise - 0.5) * 14;
       const lakeDepth = lakeDepthM?.[index] ?? 0;
       if (lakeDepth > 0) {
-        const lakeT = clamp01(lakeDepth / lakeFullDepthM) * inlandDepth;
-        tone = Math.min(tone, 127.5 * (1 + Math.cos(lakeT * Math.PI)));
+        const basinFade = smoothstep(3.0 * inlandToneScale, 16.0 * inlandToneScale, dLand);
+        const lakeT = clamp01(lakeDepth / lakeFullDepthM) * basinFade;
+        const deepLakeTone = 148 + 98 * (0.5 * (1 + Math.cos(lakeT * Math.PI)));
+        tone = Math.min(tone, deepLakeTone);
       }
-      waterTone[index] = Math.round(tone);
+      waterTone[index] = Math.round(Math.max(0, Math.min(255, tone)));
     }
   }
 
@@ -7748,17 +7754,91 @@ function renderWaterOverlayInternal(
       waterAlpha[index] = 255;
     }
     const dist = distanceToCoast[index];
-    const coastT = Math.max(
-      0,
-      Math.min(1.0, dist / coastWashPixels),
+    const x = index % width;
+    const y = (index - x) / width;
+    const globalX = x + settings.offsetX;
+    const globalY = y + settings.offsetY;
+    const invScale = 1 / Math.max(1, coastWashPixels * 2.35);
+    const sx = globalX * invScale;
+    const sy = globalY * invScale;
+    const wx = (sampleWetlandValueNoise(sx, sy, seed + 4111, 701) - 0.5) * 1.55;
+    const wy = (sampleWetlandValueNoise(sx + 5.3, sy + 1.7, seed + 4127, 709) - 0.5) * 1.55;
+    const broad = sampleWetlandValueNoise(sx * 1.15 + wx, sy * 1.15 + wy, seed + 4133, 719);
+    const fine = sampleWetlandValueNoise(sx * 3.1 + wx * 1.4, sy * 3.1 + wy * 1.4, seed + 4153, 727);
+    const micro = sampleWetlandValueNoise(sx * 7.4 + wx * 2.0, sy * 7.4 + wy * 2.0, seed + 4177, 743);
+    const paperTooth = sampleWetlandValueNoise(
+      globalX / (7.5 * markScale),
+      globalY / (7.5 * markScale),
+      seed + 4199,
+      747,
     );
-    // Keep the broad coast-depth wash; wave shading now follows the actual
-    // traced ridges in oceanWaveLightAlpha and oceanWaveShadowAlpha.
-    const coastShallow = 0.5 * (1.0 + Math.cos(coastT * Math.PI));
-    const toneVal = Math.round(clamp01(coastShallow) * 255);
+    const plume = smoothstep(0.22, 0.80, broad);
+    // Smooth organic bathymetric shelf reach (0.35x off steep cliffs up to ~2.7x in bays/shoals).
+    const localWash = Math.max(1, coastWashPixels * (0.35 + 2.35 * plume));
+    const shelfD = dist / localWash;
+    // Soft-stepped Mike Schley watercolor depth terraces (4 depth bands) blended with continuous wash.
+    const step1 = smoothstep(0.21, 0.27, shelfD);
+    const step2 = smoothstep(0.51, 0.57, shelfD);
+    const step3 = smoothstep(0.83, 0.89, shelfD);
+    const terraced = 0.96 - step1 * 0.31 - step2 * 0.31 - step3 * 0.31;
+    const continuous = 0.5 * (1.0 + Math.cos(clamp01(shelfD) * Math.PI));
+    const tMix = settings.coastBathymetryTerraces;
+    // Tactile Mike Schley watercolor mottling + fine parchment tooth across open water.
+    const watercolorGrain =
+      ((fine * 0.48 + micro * 0.30 + paperTooth * 0.22) - 0.5) *
+      (0.06 + 0.24 * settings.oceanWatercolorGrain);
+    const coastShallow = clamp01(terraced * tMix + continuous * (1 - tMix) + watercolorGrain);
+    const toneVal = Math.round(coastShallow * 255);
     waterTone[index] = toneVal;
     oceanWaterAlpha[index] = 255;
     oceanWaterTone[index] = toneVal;
+
+    // Crisp Mike Schley hand-inked bathymetric contours + tight broken parallel coastline ripples.
+    if (showWaterDetails && riverCenterlineCoverage[index] <= 28) {
+      let coastInk = 0;
+      const lineHalf = Math.max(0.45, 0.36 * markScale);
+      const bWobble = (fine - 0.5) * 2.2 * markScale;
+      const bBreak = smoothstep(0.18, 0.42, sampleWetlandValueNoise(globalX / (42 * markScale), globalY / (42 * markScale), seed + 4211, 751));
+      if (settings.coastBathymetryContourOpacity > 0.005) {
+        const bScale = settings.coastBathymetryContourOpacity / 0.46;
+        const bathyBands: readonly [number, number][] = [[0.24, 0.46], [0.54, 0.35], [0.86, 0.24]];
+        for (let b = 0; b < bathyBands.length; b++) {
+          const pxAway = Math.abs((shelfD - bathyBands[b][0]) * localWash + bWobble);
+          if (pxAway < lineHalf + 0.7) {
+            const stroke = (1 - smoothstep(lineHalf * 0.45, lineHalf + 0.65, pxAway)) * bathyBands[b][1] * bScale * (0.45 + 0.55 * bBreak);
+            if (stroke > coastInk) coastInk = stroke;
+          }
+        }
+      }
+      const rippleBands = Math.min(6, settings.oceanRippleCount);
+      if (rippleBands > 0 && dist >= 2.2 * markScale && dist <= 56 * markScale) {
+        const rWobble = (sampleWetlandValueNoise(globalX / (14 * markScale), globalY / (14 * markScale), seed + 4231, 757) - 0.5) * 1.5 * markScale;
+        const dw = dist + rWobble;
+        const ripples: readonly [number, number, number][] = [
+          [4.8, 0.60, 0.22],
+          [11.0, 0.44, 0.35],
+          [18.8, 0.30, 0.47],
+          [28.0, 0.19, 0.57],
+          [38.5, 0.13, 0.64],
+          [50.0, 0.09, 0.70],
+        ];
+        for (let r = 0; r < rippleBands; r++) {
+          const rDist = Math.abs(dw - ripples[r][0] * markScale);
+          if (rDist < lineHalf + 0.6) {
+            const sp = Math.max(10, (24 - r * 2.5)) * markScale;
+            const brk = sampleWetlandValueNoise(globalX / sp + r * 5.7, globalY / sp - r * 3.1, seed + 4253, 761);
+            const rFade = smoothstep(ripples[r][2], ripples[r][2] + 0.18, brk);
+            const stroke = (1 - smoothstep(lineHalf * 0.4, lineHalf + 0.55, rDist)) * ripples[r][1] * rFade;
+            if (stroke > coastInk) coastInk = stroke;
+          }
+        }
+      }
+      const inkByte = Math.round(clamp01(coastInk * outlineOpacity) * 255);
+      if (inkByte > flowAlpha[index]) {
+        flowAlpha[index] = inkByte;
+        flowTone[index] = 75;
+      }
+    }
     waveField[index] = Math.max(0, coastWaveField[index] ?? 0, oceanFlowAlpha[index] / 255);
   }
   finalToneStop?.();

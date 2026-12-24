@@ -33,7 +33,7 @@ import {
 /** Byte layers, in texture-array order (U8_* in the shader). */
 export const COMPOSITE_U8_LAYERS = [
   "biome", "ocean", "river", "waterAlpha", "wetlandPriority", "waterTone", "waveShadow", "waveLight",
-  "turbulence", "outlineBank", "flowAlpha", "flowTone", "oceanFlowAlpha", "oceanFlowTone", "crest",
+  "turbulence", "outlineBank", "flowAlpha", "flowTone", "oceanFlowAlpha", "oceanFlowTone", "oceanWaveInk", "crest",
   "washShadow", "flowGuide", "vegetationShadow", "vegetationAlpha", "standCover", "propShadow",
   "standShare", "propCharcoal", "mountainInk", "roadClear",
 ] as const;
@@ -78,18 +78,35 @@ export interface VegetationCompositeGlInput {
   showWaterDetails: boolean;
   silt: { color: RGB; layers: number };
   wash: { flowStrength: number; darkStrength: number; lightStrength: number; noiseStrength: number };
-  dune: { enabled: boolean; colorVariation: number; highlight: number; washShadow: number; spot: RGB };
+  dune: { enabled: boolean; coastalEnabled: boolean; colorVariation: number; highlight: number; washShadow: number; spot: RGB };
   contours: {
     show: boolean; interval: number; thickness: number; indexThickness: number; showIndex: boolean;
     indexEvery: number; opacity: number; color: RGB; indexColor: RGB;
   };
   colors: {
     waterShallow: RGB; waterDeep: RGB; waterOutline: RGB; waterFlow: RGB;
+    oceanWaveInk: RGB;
     vegetationInk: RGB; aridInk: RGB; propOutline: RGB; flowGuide: RGB;
     meadow: RGB; dry: RGB;
   };
   biomeTransitionStrength: number;
   motifShadowStrength: number;
+  oceanWaveInkOpacity: number;
+  waterRiverBankHalo?: number;
+  waterCenterSheen?: number;
+  /** Settlements `[worldX, worldY, radiusPx]` driving surrounding farmland. */
+  farmTowns?: readonly (readonly [number, number, number])[];
+  /** Tunable farmland parameters from the inspector. */
+  farmland?: {
+    parcelScale: number;
+    oceanSetback: number;
+    maxSlopeDeg: number;
+    maxElevation: number;
+    intensity: number;
+    pastureShare: number;
+    hedgerowDensity: number;
+    clearForests: boolean;
+  };
   /** Layers already on the GPU; those given above are added to them. */
   frame?: CompositeFrameGl;
   /** Also return the camera's foreground props and the stand cover. */
@@ -169,6 +186,7 @@ uniform float uDarkWash;
 uniform float uLightWash;
 uniform float uWashNoiseStrength;
 uniform int uDuneEnabled;
+uniform int uCoastalDuneEnabled;
 uniform float uDuneColorVariation;
 uniform float uDuneHighlight;
 uniform float uDuneWashShadow;
@@ -186,6 +204,10 @@ uniform vec3 uWaterShallow;
 uniform vec3 uWaterDeep;
 uniform vec3 uWaterOutline;
 uniform vec3 uWaterFlow;
+uniform vec3 uOceanWaveInk;
+uniform float uOceanWaveInkOpacity;
+uniform float uWaterRiverBankHalo;
+uniform float uWaterCenterSheen;
 uniform vec3 uVegetationInk;
 uniform vec3 uAridInk;
 uniform vec3 uPropOutline;
@@ -195,6 +217,16 @@ uniform vec3 uDry;
 uniform float uTransitionStrength;
 uniform float uMotifShadowStrength;
 uniform int uLinearSteps;
+uniform int uFarmTownCount;
+uniform vec3 uFarmTowns[64];
+uniform float uFarmParcelScale;
+uniform float uFarmOceanSetback;
+uniform float uFarmMaxSlope;
+uniform float uFarmMaxElev;
+uniform float uFarmIntensity;
+uniform float uFarmPastureShare;
+uniform float uFarmHedgerowDensity;
+uniform int uFarmClearForests;
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outForeground;
@@ -321,7 +353,317 @@ vec3 tintMountainLand(vec3 base, float slopeDeg, float normElev, float tpi, floa
 
 vec3 waterWash(float shallowness) {
   float t = clamp01(shallowness);
-  return jsRound3(uWaterDeep * (1.0 - t) + uWaterShallow * t);
+  vec3 base = uWaterDeep * (1.0 - t) + uWaterShallow * t;
+  // Luminous pale aqua-white paper sheen down river centers & shallow lake rims.
+  float sheen = smoothstepJs(0.86, 1.0, t) * uWaterCenterSheen;
+  return jsRound3(base * (1.0 - sheen) + vec3(242.0, 250.0, 252.0) * sheen);
+}
+
+bool isInlandWaterAt(ivec2 coord, ivec2 texSize, bool packedWater) {
+  ivec2 c = clamp(coord, ivec2(0), texSize - ivec2(1));
+  if ((uBytePresent & (1 << U8_OCEAN)) != 0 && texelFetch(uBytes, ivec3(c, U8_OCEAN), 0).r > 0u) return false;
+  if (packedWater) {
+    return texelFetch(uRGBA, ivec3(c, RGBA_WATER_BODY), 0).r > 110u;
+  }
+  if ((uBytePresent & (1 << U8_WATER_ALPHA)) == 0) return false;
+  return texelFetch(uBytes, ivec3(c, U8_WATER_ALPHA), 0).r > 110u;
+}
+float computeRiverBankHalo(ivec2 px, float domainScale, bool packedWater) {
+  ivec2 texSize = textureSize(uBytes, 0).xy;
+  int r1 = max(1, int(floor(1.55 * domainScale + 0.5)));
+  int r1d = max(1, int(floor(1.1 * domainScale + 0.5)));
+  int r2 = max(2, int(floor(3.0 * domainScale + 0.5)));
+  int r2d = max(1, int(floor(2.15 * domainScale + 0.5)));
+  int nearHits = 0;
+  if (isInlandWaterAt(px + ivec2(r1, 0), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(-r1, 0), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(0, r1), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(0, -r1), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(r1d, r1d), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(-r1d, r1d), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(r1d, -r1d), texSize, packedWater)) nearHits++;
+  if (isInlandWaterAt(px + ivec2(-r1d, -r1d), texSize, packedWater)) nearHits++;
+  int farHits = 0;
+  if (isInlandWaterAt(px + ivec2(r2, 0), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(-r2, 0), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(0, r2), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(0, -r2), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(r2d, r2d), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(-r2d, r2d), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(r2d, -r2d), texSize, packedWater)) farHits++;
+  if (isInlandWaterAt(px + ivec2(-r2d, -r2d), texSize, packedWater)) farHits++;
+  return clamp01(float(nearHits) * 0.42 + float(farHits) * 0.18);
+}
+
+float farmHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+float farmValueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = farmHash(i);
+  float b = farmHash(i + vec2(1.0, 0.0));
+  float c = farmHash(i + vec2(0.0, 1.0));
+  float d = farmHash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+bool isOceanAt(ivec2 coord, ivec2 texSize) {
+  if ((uBytePresent & (1 << U8_OCEAN)) == 0) return false;
+  ivec2 clamped = clamp(coord, ivec2(0), texSize - ivec2(1));
+  return texelFetch(uBytes, ivec3(clamped, U8_OCEAN), 0).r > 0u;
+}
+float computeOceanClear(ivec2 px, float domainScale) {
+  if ((uBytePresent & (1 << U8_OCEAN)) == 0 || uFarmOceanSetback <= 0.001) return 1.0;
+  float sb = uFarmOceanSetback;
+  ivec2 texSize = textureSize(uBytes, 0).xy;
+  int r0 = max(1, int(floor(4.5 * sb * domainScale + 0.5)));
+  if (isOceanAt(px + ivec2(r0, 0), texSize) || isOceanAt(px + ivec2(-r0, 0), texSize) ||
+      isOceanAt(px + ivec2(0, r0), texSize) || isOceanAt(px + ivec2(0, -r0), texSize)) {
+    return 0.0;
+  }
+  int r1 = max(2, int(floor(9.5 * sb * domainScale + 0.5)));
+  int r1d = max(1, int(floor(6.7 * sb * domainScale + 0.5)));
+  if (isOceanAt(px + ivec2(r1, 0), texSize) || isOceanAt(px + ivec2(-r1, 0), texSize) ||
+      isOceanAt(px + ivec2(0, r1), texSize) || isOceanAt(px + ivec2(0, -r1), texSize) ||
+      isOceanAt(px + ivec2(r1d, r1d), texSize) || isOceanAt(px + ivec2(-r1d, r1d), texSize) ||
+      isOceanAt(px + ivec2(r1d, -r1d), texSize) || isOceanAt(px + ivec2(-r1d, -r1d), texSize)) {
+    return 0.0;
+  }
+  int r2 = max(3, int(floor(16.5 * sb * domainScale + 0.5)));
+  int r2d = max(2, int(floor(11.7 * sb * domainScale + 0.5)));
+  int outerHits = 0;
+  if (isOceanAt(px + ivec2(r2, 0), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(-r2, 0), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(0, r2), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(0, -r2), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(r2d, r2d), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(-r2d, r2d), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(r2d, -r2d), texSize)) outerHits++;
+  if (isOceanAt(px + ivec2(-r2d, -r2d), texSize)) outerHits++;
+  return clamp01(1.0 - float(outerHits) * 0.42);
+}
+bool nearBisector(vec2 q, vec2 a, vec2 b, float tol) {
+  vec2 ab = b - a;
+  float len2 = dot(ab, ab);
+  if (len2 < 1e-4) return false;
+  vec2 mid = 0.5 * (a + b);
+  float dist = abs(dot(q - mid, ab)) / sqrt(len2);
+  return dist <= tol;
+}
+vec4 applyFarmland(vec3 rgb, ivec2 px, vec2 worldPos, float domainScale, int biome, float slopeDeg, float normElev, float siltDepth, float washShade, float roadKeep) {
+  if (uFarmTownCount <= 0) return vec4(rgb, 0.0);
+  if (biome != 3 && biome != 4 && biome != 5 && biome != 7 && biome != 9 && biome != 18 && biome != 20) return vec4(rgb, 0.0);
+  float slopeMask = 1.0 - smoothstepJs(uFarmMaxSlope * 0.55, uFarmMaxSlope, slopeDeg);
+  float elevMask = 1.0 - smoothstepJs(uFarmMaxElev * 0.52, uFarmMaxElev, normElev);
+  float topoMask = slopeMask * elevMask;
+  if (topoMask <= 0.01) return vec4(rgb, 0.0);
+
+  float parcelPx = 17.5 * uFarmParcelScale * domainScale;
+  bool nearAnyTown = false;
+  for (int t = 0; t < 64; t++) {
+    if (t >= uFarmTownCount) break;
+    float maxReach = uFarmTowns[t].z * 1.62 + parcelPx * 1.5;
+    vec2 dt = worldPos - uFarmTowns[t].xy;
+    if (dot(dt, dt) <= maxReach * maxReach) {
+      nearAnyTown = true;
+      break;
+    }
+  }
+  if (!nearAnyTown) return vec4(rgb, 0.0);
+
+  vec2 p = worldPos / parcelPx;
+  vec2 ip = floor(p);
+  float d1 = 999.0;
+  float d2 = 999.0;
+  float d3 = 999.0;
+  vec2 bestCell = ip;
+  vec2 bestCenter = ip;
+  vec2 secondCenter = ip + vec2(1.0, 0.0);
+  vec2 thirdCenter = ip + vec2(0.0, 1.0);
+  vec2 bestDelta = vec2(0.0);
+  for (int oy = -1; oy <= 1; oy++) {
+    for (int ox = -1; ox <= 1; ox++) {
+      vec2 cell = ip + vec2(float(ox), float(oy));
+      vec2 jitter = vec2(
+        0.18 + 0.64 * farmHash(cell + vec2(13.7, 29.3)),
+        0.18 + 0.64 * farmHash(cell + vec2(47.1, 11.9))
+      );
+      vec2 center = cell + jitter;
+      vec2 delta = p - center;
+      float d = length(delta);
+      if (d < d1) {
+        d3 = d2;
+        thirdCenter = secondCenter;
+        d2 = d1;
+        secondCenter = bestCenter;
+        d1 = d;
+        bestCell = cell;
+        bestCenter = center;
+        bestDelta = delta;
+      } else if (d < d2) {
+        d3 = d2;
+        thirdCenter = secondCenter;
+        d2 = d;
+        secondCenter = center;
+      } else if (d < d3) {
+        d3 = d;
+        thirdCenter = center;
+      }
+    }
+  }
+
+  vec2 parcelWorld = bestCenter * parcelPx;
+  float hParcel = farmHash(bestCell + vec2(91.3, 23.7));
+  float warp = (farmValueNoise(parcelWorld / (85.0 * domainScale) + vec2(4.7, 9.1)) - 0.5) * 0.58
+    + (farmValueNoise(parcelWorld / (36.0 * domainScale) + vec2(17.3, 2.5)) - 0.5) * 0.22;
+  float minNormDist = 999.0;
+  for (int t = 0; t < 64; t++) {
+    if (t >= uFarmTownCount) break;
+    float nd = length(parcelWorld - uFarmTowns[t].xy) / max(1.0, uFarmTowns[t].z) + warp;
+    if (nd < minNormDist) minNormDist = nd;
+  }
+  float siltBonus = min(0.14, siltDepth * 0.25);
+  float townInfluence = 1.0 - smoothstepJs(0.68, 1.04, minNormDist + (hParcel - 0.5) * 0.24 - siltBonus);
+  if (townInfluence <= 0.01) return vec4(rgb, 0.0);
+
+  float oceanClear = computeOceanClear(px, domainScale);
+  if (oceanClear <= 0.01) return vec4(rgb, 0.0);
+
+  float farmMask = townInfluence * oceanClear * topoMask;
+  if (farmMask <= 0.01) return vec4(rgb, 0.0);
+
+  float edgeDist = (d2 - d1) * parcelPx;
+  float h1 = farmHash(bestCell + vec2(3.1, 17.3));
+  float h2 = farmHash(bestCell + vec2(31.7, 5.9));
+  float h3 = farmHash(bestCell + vec2(71.3, 43.1));
+  float cropCut = clamp01(1.0 - uFarmPastureShare);
+  bool isPasture = h1 >= cropCut;
+
+  vec3 parcelCol;
+  if (isPasture) {
+    float pt = (h1 - cropCut) / max(0.01, 1.0 - cropCut);
+    parcelCol = pt < 0.37
+      ? vec3(184.0, 204.0, 132.0)
+      : pt < 0.71
+        ? vec3(170.0, 196.0, 124.0)
+        : vec3(198.0, 208.0, 140.0);
+    float mottle = (farmValueNoise(worldPos / (7.5 * domainScale) + vec2(2.3, 8.1)) - 0.5) * 18.0;
+    parcelCol = clamp(parcelCol + vec3(mottle * 0.8, mottle, mottle * 0.5), 0.0, 255.0);
+  } else {
+    float ctNorm = h1 / max(0.01, cropCut);
+    parcelCol = ctNorm < 0.32
+      ? vec3(238.0, 224.0, 178.0)
+      : ctNorm < 0.61
+        ? vec3(226.0, 206.0, 148.0)
+        : ctNorm < 0.82
+          ? vec3(219.0, 201.0, 154.0)
+          : vec3(210.0, 184.0, 140.0);
+  }
+  float washAlpha = min(0.92, farmMask * (isPasture ? 0.68 : 0.78) * uFarmIntensity);
+  vec3 outRgb = jsRound3(mix(rgb, min(vec3(255.0), parcelCol * washShade), washAlpha));
+
+  if (!isPasture) {
+    float theta = h2 * 3.14159265;
+    float ct = cos(theta);
+    float st = sin(theta);
+    float u = bestDelta.x * ct + bestDelta.y * st;
+    float v = -bestDelta.x * st + bestDelta.y * ct;
+    float vCurved = v + sin(u * 3.4 + h3 * 6.2831853) * 0.08;
+    float furrowPx = 1.65 * (0.65 + 0.35 * uFarmParcelScale) * domainScale;
+    float phase = fract((vCurved * parcelPx) / furrowPx);
+    float dFurrow = min(phase, 1.0 - phase) * furrowPx;
+    float strokeHalf = 0.28 * domainScale;
+    float headland = smoothstepJs(1.25 * domainScale, 2.4 * domainScale, edgeDist);
+    float furrowInk = min(0.85, (1.0 - smoothstepJs(strokeHalf * 0.55, strokeHalf + 0.4, dFurrow))
+      * headland * farmMask * 0.42 * uFarmIntensity);
+    if (furrowInk > 0.01) outRgb = blend(outRgb, vec3(88.0, 66.0, 44.0), furrowInk);
+  } else {
+    // Subtle grazed grass tufts & clover specks on pastures.
+    vec2 tuftCell = floor(worldPos / (2.0 * domainScale));
+    float tuftH = farmHash(tuftCell + vec2(53.1, 19.7));
+    if (tuftH > 0.945 && edgeDist > 1.5 * domainScale) {
+      vec2 tf = fract(worldPos / (2.0 * domainScale)) - vec2(0.5);
+      float td = length(tf * vec2(1.0, 1.8));
+      float tuftInk = (1.0 - smoothstepJs(0.18, 0.46, td)) * farmMask * 0.28 * uFarmIntensity;
+      if (tuftInk > 0.01) outRgb = blend(outRgb, vec3(74.0, 98.0, 54.0), tuftInk);
+    }
+  }
+
+  // Subtle field boundary lane / ditch line.
+  float borderInk = min(0.85, (1.0 - smoothstepJs(0.32 * domainScale, 0.82 * domainScale, edgeDist))
+    * farmMask * 0.38 * uFarmIntensity);
+  if (borderInk > 0.01) outRgb = blend(outRgb, vec3(70.0, 64.0, 42.0), borderInk);
+
+  // Living bocage hedgerow bushes & scattered trees along field borders & corners.
+  float hedgeScale = (0.72 + 0.28 * uFarmParcelScale) * domainScale;
+  if (uFarmHedgerowDensity > 0.01 && edgeDist < 3.5 * hedgeScale && roadKeep > 0.1) {
+    vec2 c1 = bestCenter * parcelPx;
+    vec2 c2 = secondCenter * parcelPx;
+    vec2 c3 = thirdCenter * parcelPx;
+    float gridPx = 3.8 * hedgeScale;
+    vec2 gp = floor(worldPos / gridPx);
+    float tol = 1.15 * hedgeScale;
+    float bestShadow = 0.0;
+    float bestCrownAlpha = 0.0;
+    float bestOutlineAlpha = 0.0;
+    vec3 bestCrownCol = vec3(86.0, 122.0, 64.0);
+    for (int hy = -1; hy <= 1; hy++) {
+      for (int hx = -1; hx <= 1; hx++) {
+        vec2 hc = gp + vec2(float(hx), float(hy));
+        float hExist = farmHash(hc + vec2(19.3, 61.7));
+        if (hExist > uFarmHedgerowDensity) continue;
+        vec2 hj = vec2(
+          0.16 + 0.68 * farmHash(hc + vec2(37.1, 83.9)),
+          0.16 + 0.68 * farmHash(hc + vec2(71.7, 13.3))
+        );
+        vec2 treePos = (hc + hj) * gridPx;
+        bool b12 = nearBisector(treePos, c1, c2, tol);
+        bool b13 = nearBisector(treePos, c1, c3, tol);
+        bool b23 = nearBisector(treePos, c2, c3, tol);
+        int hits = (b12 ? 1 : 0) + (b13 ? 1 : 0) + (b23 ? 1 : 0);
+        if (hits == 0) continue;
+
+        float hKind = farmHash(hc + vec2(5.7, 97.1));
+        float hR = farmHash(hc + vec2(43.3, 29.1));
+        float hA = farmHash(hc + vec2(11.9, 53.7));
+        float hTone = farmHash(hc + vec2(89.1, 7.3));
+        bool isTree = (hits >= 2 && hKind < 0.78) || hKind < 0.30;
+        float radius = (isTree ? (1.28 + 0.72 * hR) : (0.68 + 0.46 * hR)) * hedgeScale;
+
+        vec2 rel = worldPos - treePos;
+        float dShad = length(rel - vec2(0.36, 0.38) * radius);
+        float shad = (1.0 - smoothstepJs(radius * 0.55, radius * 1.15, dShad)) * (isTree ? 0.36 : 0.24);
+        bestShadow = max(bestShadow, shad);
+
+        float dist = length(rel);
+        if (dist > radius * 1.45) continue;
+        float ang = atan(rel.y, rel.x);
+        float lobe = 1.0 + 0.13 * sin(ang * 3.0 + hA * 6.2831853) + 0.07 * cos(ang * 5.0 - hTone * 6.2831853);
+        float rEff = radius * lobe;
+        float soft = max(0.35, 0.24 * hedgeScale);
+        float inside = 1.0 - smoothstepJs(rEff - soft, rEff + soft * 0.6, dist);
+        float outline = (1.0 - smoothstepJs(0.18 * hedgeScale, 0.46 * hedgeScale, abs(dist - rEff))) * (isTree ? 0.86 : 0.74);
+        if (inside > bestCrownAlpha) {
+          bestCrownAlpha = inside;
+          float sunLit = clamp01(0.54 - (rel.x + rel.y) / (1.85 * max(0.5, rEff)));
+          vec3 hiCol = isTree
+            ? mix(vec3(114.0, 152.0, 80.0), vec3(132.0, 162.0, 86.0), hTone)
+            : mix(vec3(106.0, 146.0, 76.0), vec3(126.0, 156.0, 84.0), hTone);
+          vec3 loCol = isTree
+            ? vec3(52.0, 88.0, 46.0)
+            : vec3(62.0, 96.0, 50.0);
+          bestCrownCol = jsRound3(mix(loCol, hiCol, sunLit) * (0.74 + 0.26 * washShade));
+        }
+        bestOutlineAlpha = max(bestOutlineAlpha, outline);
+      }
+    }
+    float hedgeGate = smoothstepJs(0.16, 0.44, farmMask) * roadKeep * min(1.0, uFarmIntensity);
+    if (bestShadow > 0.01) outRgb = blend(outRgb, vec3(48.0, 58.0, 38.0), bestShadow * hedgeGate);
+    if (bestCrownAlpha > 0.01) outRgb = blend(outRgb, bestCrownCol, bestCrownAlpha * 0.94 * hedgeGate);
+    if (bestOutlineAlpha > 0.01) outRgb = blend(outRgb, vec3(36.0, 50.0, 34.0), bestOutlineAlpha * hedgeGate);
+  }
+  return vec4(outRgb, farmMask);
 }
 
 // The biome wash field's sample(): (colour, transition).
@@ -369,7 +711,7 @@ void main() {
   int biome = int(byteLayer(U8_BIOME, 0.0));
   bool ocean = byteLayer(U8_OCEAN, 0.0) > 0.0;
   bool river = byteLayer(U8_RIVER, 0.0) > 0.0;
-  bool dune = uDuneEnabled == 1 && biome == 15;
+  bool dune = (uDuneEnabled == 1 && biome == 15) || (uCoastalDuneEnabled == 1 && biome == 11);
   float siltDepth = floatLayer(F32_SILT_DEPTH, 0.0);
 
   // The vegetation wash.
@@ -437,7 +779,30 @@ void main() {
     rgb = waterAlpha < 1.0 ? jsRound3(rgb * (1.0 - waterAlpha) + water * waterAlpha) : water;
   }
 
-  float standCover = byteLayer(U8_STAND_COVER, 0.0) / 255.0;
+  float rawStandCover = byteLayer(U8_STAND_COVER, 0.0) / 255.0;
+  float roadKeepBase = 1.0 - byteLayer(U8_ROAD_CLEAR, 0.0) / 255.0;
+  float farmMask = 0.0;
+  vec2 worldPos = vec2(float(uTextureOffset.x + pixel.x), float(uTextureOffset.y + pixel.y));
+  float domainScale = max(0.5, float(uGrainStride) / 2048.0);
+  if (!hasWaterWash && !ocean && !river && !dune && (uFarmClearForests == 1 || rawStandCover < 0.055)) {
+    vec4 farm = applyFarmland(rgb, pixel, worldPos, domainScale, biome, floatLayer(F32_SLOPE, 0.0), normElev, siltDepth, washShade, roadKeepBase);
+    rgb = farm.rgb;
+    farmMask = farm.a;
+  }
+  // Warm sandy-earth outer riverbank lip along inland rivers & lakes (Mike Schley style).
+  if (!hasWaterWash && !ocean && !dune && uShowWaterDetails == 1 && uWaterRiverBankHalo > 0.005) {
+    float bankHalo = computeRiverBankHalo(pixel, domainScale, packedWater);
+    if (bankHalo > 0.01) {
+      float bankNoise = 0.66 + 0.54 * farmValueNoise(worldPos / (9.0 * domainScale) + vec2(3.7, 11.2));
+      float slopeSoft = 1.0 - smoothstepJs(16.0, 36.0, floatLayer(F32_SLOPE, 0.0)) * 0.65;
+      float lipAlpha = min(0.68, bankHalo * bankNoise * slopeSoft * uWaterRiverBankHalo);
+      vec3 bankCol = min(vec3(255.0), vec3(226.0, 211.0, 174.0) * washShade);
+      rgb = jsRound3(mix(rgb, bankCol, lipAlpha));
+    }
+  }
+  float farmClear = uFarmClearForests == 1 ? 1.0 - smoothstepJs(0.18, 0.45, farmMask) : 1.0;
+  float standCover = rawStandCover * farmClear;
+  rasterPropCoverage *= farmClear;
 
   if (!hasWaterWash && uShowContours == 1 && uContourOpacity > 0.0) {
     float elevation = floatLayer(F32_CONTOUR_ELEVATION, 0.0);
@@ -461,10 +826,11 @@ void main() {
   float guideAlpha = byteLayer(U8_FLOW_GUIDE, 0.0) / 255.0 * siltClip;
   if (guideAlpha > 0.0) rgb = blend(rgb, uFlowGuide, guideAlpha * 0.78);
 
-  vec3 flowInk = (biome == 15 || biome == 16) ? uAridInk : uVegetationInk;
-  float shadowAlpha = dune ? 0.0 : byteLayer(U8_VEGETATION_SHADOW, 0.0) / 255.0 * siltClip;
+  vec3 flowInk = (biome == 15 || biome == 16 || (uCoastalDuneEnabled == 1 && biome == 11)) ? uAridInk : uVegetationInk;
+  float farmInkClip = 1.0 - farmMask * 0.85;
+  float shadowAlpha = dune ? 0.0 : byteLayer(U8_VEGETATION_SHADOW, 0.0) / 255.0 * siltClip * farmInkClip;
   if (shadowAlpha > 0.0) rgb = blend(rgb, max(vec3(0.0), jsRound3(flowInk * 0.62)), shadowAlpha);
-  float vegetationAlpha = byteLayer(U8_VEGETATION_ALPHA, 0.0) / 255.0 * siltClip;
+  float vegetationAlpha = byteLayer(U8_VEGETATION_ALPHA, 0.0) / 255.0 * siltClip * farmInkClip;
   if (vegetationAlpha > 0.0) rgb = blend(rgb, flowInk, vegetationAlpha);
 
   // Water details (a water overlay is always present on this path).
@@ -486,6 +852,11 @@ void main() {
       rgb = blend(rgb, jsRound3(waveColor), min(1.0, oceanWave * tooth));
     }
     float foam = byteLayer(U8_CREST, 0.0) / 255.0 * (1.0 - rasterPropCoverage);
+    float oceanWaveInk = byteLayer(U8_OCEAN_WAVE_INK, 0.0) / 255.0 * (1.0 - rasterPropCoverage)
+      * uOceanWaveInkOpacity * max(0.0, 1.0 - foam * 1.6);
+    if (oceanWaveInk > 0.0) {
+      rgb = blend(rgb, uOceanWaveInk, min(0.92, oceanWaveInk));
+    }
     if (foam > 0.0) {
       vec3 foamColor = mixRGB(uWaterShallow, vec3(246.0, 242.0, 224.0), 0.78);
       rgb = blend(rgb, jsRound3(foamColor), min(0.9, foam));
@@ -516,7 +887,7 @@ void main() {
   }
   if (standCover > 0.0) rgb = blend(rgb, ground, standCover);
   vec4 standWash = rgbaLayer(RGBA_STAND_WASH);
-  float standWashAmount = standWash.a / 255.0;
+  float standWashAmount = standWash.a / 255.0 * farmClear;
   if (standWashAmount > 0.0) {
     rgb = vec3(
       mixPaintChannel(rgb.r, standWash.r, standWashAmount),
@@ -524,31 +895,32 @@ void main() {
       mixPaintChannel(rgb.b, standWash.b, standWashAmount));
   }
 
-  // Props on top, kept off the user roads' corridor (the roads are painted
-  // over this result on the CPU).
-  float roadKeep = 1.0 - byteLayer(U8_ROAD_CLEAR, 0.0) / 255.0;
-  float propShadow = byteLayer(U8_PROP_SHADOW, 0.0) / 255.0 * uMotifShadowStrength * roadKeep;
+  // Props on top, kept off user roads' corridors and cleared farmland around settlements.
+  float propKeep = (1.0 - byteLayer(U8_ROAD_CLEAR, 0.0) / 255.0) * farmClear;
+  float propShadow = byteLayer(U8_PROP_SHADOW, 0.0) / 255.0 * uMotifShadowStrength * propKeep;
   if (propShadow > 0.0) rgb = blend(rgb, max(vec3(0.0), jsRound3(uVegetationInk * 0.62)), propShadow);
   float standShare = byteLayer(U8_STAND_SHARE, 0.0) / 255.0;
-  float propAlpha = prop.a / 255.0 * roadKeep;
+  float propAlpha = prop.a / 255.0 * propKeep;
   float propTerrainShade = uHasPropShade == 1 ? 1.0 - uPropShadeStrength * terrainDarkness : 1.0;
   if (propAlpha > 0.0) {
     float propShade = 1.0 - (1.0 - propTerrainShade) * (1.0 - standShare);
     rgb = blend(rgb, prop.rgb * propShade, propAlpha);
   }
-  float keptCharcoal = propCharcoal * roadKeep;
+  float keptCharcoal = propCharcoal * propKeep;
   if (keptCharcoal > 0.0) rgb = blend(rgb, uPropOutline, keptCharcoal);
 
   outColor = vec4(clamp(rgb, 0.0, 255.0) / 255.0, 1.0);
 
-  // The props on their own for the terrain camera (createForegroundPropRGBA).
-  vec4 foreground = prop;
+  // The props on their own for the terrain camera (createForegroundPropRGBA),
+  // also cleared over farmland so 3D camera props do not reappear on plowed fields.
+  vec4 foreground = vec4(prop.rgb, jsRound(prop.a * farmClear));
+  float fgPropCharcoal = propCharcoal * farmClear;
   float foregroundShade = 1.0 - (1.0 - propTerrainShade) * (1.0 - standShare);
   if (foregroundShade < 1.0) foreground.rgb = roundEven(foreground.rgb * foregroundShade);
-  if (propCharcoal > 0.0) {
-    float under = foreground.a / 255.0 * (1.0 - propCharcoal);
-    float alpha = propCharcoal + under;
-    foreground = vec4(jsRound3((uPropOutline * propCharcoal + foreground.rgb * under) / alpha), jsRound(alpha * 255.0));
+  if (fgPropCharcoal > 0.0) {
+    float under = foreground.a / 255.0 * (1.0 - fgPropCharcoal);
+    float alpha = fgPropCharcoal + under;
+    foreground = vec4(jsRound3((uPropOutline * fgPropCharcoal + foreground.rgb * under) / alpha), jsRound(alpha * 255.0));
   }
   outForeground = foreground / 255.0;
 }
@@ -1055,6 +1427,7 @@ function drawComposition(
     set("uLightWash", input.wash.lightStrength);
     set("uWashNoiseStrength", input.wash.noiseStrength);
     set("uDuneEnabled", input.dune.enabled);
+    set("uCoastalDuneEnabled", input.dune.coastalEnabled);
     set("uDuneColorVariation", input.dune.colorVariation);
     set("uDuneHighlight", input.dune.highlight);
     set("uDuneWashShadow", input.dune.washShadow);
@@ -1072,6 +1445,10 @@ function drawComposition(
     set("uWaterDeep", input.colors.waterDeep);
     set("uWaterOutline", input.colors.waterOutline);
     set("uWaterFlow", input.colors.waterFlow);
+    set("uOceanWaveInk", input.colors.oceanWaveInk);
+    set("uOceanWaveInkOpacity", input.oceanWaveInkOpacity);
+    set("uWaterRiverBankHalo", input.waterRiverBankHalo ?? 0.50);
+    set("uWaterCenterSheen", input.waterCenterSheen ?? 0.44);
     set("uVegetationInk", input.colors.vegetationInk);
     set("uAridInk", input.colors.aridInk);
     set("uPropOutline", input.colors.propOutline);
@@ -1081,6 +1458,29 @@ function drawComposition(
     set("uTransitionStrength", input.biomeTransitionStrength);
     set("uMotifShadowStrength", input.motifShadowStrength);
     set("uLinearSteps", LINEAR_TO_SRGB_STEPS, true);
+    const farmTowns = input.farmTowns ?? [];
+    const farmTownCount = Math.min(64, farmTowns.length);
+    set("uFarmTownCount", farmTownCount, true);
+    set("uFarmParcelScale", input.farmland?.parcelScale ?? 1.0);
+    set("uFarmOceanSetback", input.farmland?.oceanSetback ?? 1.0);
+    set("uFarmMaxSlope", input.farmland?.maxSlopeDeg ?? 7.0);
+    set("uFarmMaxElev", input.farmland?.maxElevation ?? 0.21);
+    set("uFarmIntensity", input.farmland?.intensity ?? 1.0);
+    set("uFarmPastureShare", input.farmland?.pastureShare ?? 0.38);
+    set("uFarmHedgerowDensity", input.farmland?.hedgerowDensity ?? 0.62);
+    set("uFarmClearForests", input.farmland?.clearForests ?? true);
+    if (farmTownCount > 0) {
+      const farmTownLoc = gl.getUniformLocation(linked, "uFarmTowns") ?? gl.getUniformLocation(linked, "uFarmTowns[0]");
+      if (farmTownLoc) {
+        const flat = new Float32Array(farmTownCount * 3);
+        for (let t = 0; t < farmTownCount; t++) {
+          flat[t * 3] = farmTowns[t][0];
+          flat[t * 3 + 1] = farmTowns[t][1];
+          flat[t * 3 + 2] = farmTowns[t][2];
+        }
+        gl.uniform3fv(farmTownLoc, flat);
+      }
+    }
     gl.viewport(0, 0, width, height);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     return { textures, bytePresent };
