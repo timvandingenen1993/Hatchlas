@@ -395,7 +395,14 @@ export class MountainLayerWorkerPool {
           rejectReady,
         });
         worker.onmessage = event => this.handleMessage(worker, event.data as WorkerMessage);
-        worker.onerror = event => this.handleWorkerError(worker, event.error ?? new Error(event.message));
+        worker.onerror = event => {
+          // Handled here; unhandled it would also fail the worker that owns this pool.
+          event.preventDefault?.();
+          this.handleWorkerError(worker, event.error ?? new Error(event.message));
+        };
+        // A result too large for the memory left arrives as this event only.
+        worker.onmessageerror = () =>
+          this.handleWorkerError(worker, new Error("Parallel layer result could not be received"));
         this.workers.push(worker);
         this.idle.push(worker);
       } catch {

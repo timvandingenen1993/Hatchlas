@@ -304,6 +304,12 @@ async function prepare(message: PrepareMessage): Promise<void> {
   }
 }
 
+// A job too large for the memory left arrives as this event only. Failing the
+// worker tells the pool, which would otherwise wait for the job forever.
+self.onmessageerror = () => {
+  throw new Error("Parallel layer job could not be received");
+};
+
 self.postMessage({ type: "ready", readyAt: absoluteNow() });
 
 self.onmessage = (event: MessageEvent<PrepareMessage | CancelMessage | WarmPlacementMessage>) => {

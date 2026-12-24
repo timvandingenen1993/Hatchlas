@@ -475,3 +475,40 @@ export function roadPropClearanceAt(layer: RoadLayer, index: number): number {
     layer.bridgeOutline?.[index] ?? 0,
   ) / 255;
 }
+
+/** roadPropClearanceAt for every pixel, as bytes (0..255), for the GPU composition. */
+export function roadPropClearanceMask(layer: RoadLayer, length: number): Uint8Array {
+  const mask = new Uint8Array(length);
+  for (let index = 0; index < length; index++) {
+    mask[index] = Math.max(
+      layer.clear?.[index] ?? 0,
+      layer.outline?.[index] ?? 0,
+      layer.ink[index],
+      layer.fill[index],
+      layer.bridgeOutline?.[index] ?? 0,
+    );
+  }
+  return mask;
+}
+
+/**
+ * Paints the road layer over one pixel, `rgb` in place: shadow, outline,
+ * ink, bridge fill and bridge outline, each darkened by `shade`.
+ */
+export function blendRoadPixel(rgb: Float64Array, layer: RoadLayer, index: number, shade: number): void {
+  const over = (color: readonly number[], alpha: number): void => {
+    rgb[0] = Math.round(rgb[0] * (1.0 - alpha) + color[0] * shade * alpha);
+    rgb[1] = Math.round(rgb[1] * (1.0 - alpha) + color[1] * shade * alpha);
+    rgb[2] = Math.round(rgb[2] * (1.0 - alpha) + color[2] * shade * alpha);
+  };
+  const shadow = (layer.shadow?.alpha[index] ?? 0) / 255 * layer.opacity;
+  if (shadow > 0 && layer.shadow) over(layer.shadow.colors[layer.shadow.colorIndex[index]], shadow);
+  const outline = (layer.outline?.[index] ?? 0) / 255 * layer.opacity;
+  if (outline > 0) over(layer.outlineColors[layer.outlineColorIndex![index]], outline);
+  const ink = layer.ink[index] / 255 * layer.opacity;
+  if (ink > 0) over(layer.inkColors[layer.inkColorIndex[index]] ?? layer.inkColors[0], ink);
+  const fill = layer.fill[index] / 255 * layer.opacity;
+  if (fill > 0) over(layer.bridgeColor, fill);
+  const bridgeOutline = (layer.bridgeOutline?.[index] ?? 0) / 255 * layer.opacity;
+  if (bridgeOutline > 0) over(layer.bridgeOutlineColor, bridgeOutline);
+}

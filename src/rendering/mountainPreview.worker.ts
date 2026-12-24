@@ -21,13 +21,14 @@ import {
   needsMountainIllustrationStage,
   renderMountainIllustrationStageFromInputs,
   renderMountainDetailDEMWithCache,
+  renderMountainDetailLive,
   scaleWaterPresentationOptions,
   validateMountainRenderStageCache,
   WATER_REFERENCE_LONG_EDGE,
   type MountainRenderOptions,
   type MountainRenderStageCache,
 } from "./mountainDetailRenderer";
-import { buildCameraGrid } from "../structures/viewProjection";
+import { buildCameraGrid, type CameraGrid } from "../structures/viewProjection";
 import type { VegetationCoverGrid } from "../structures/roadRouting";
 import {
   vegetationFlowGeometryStageKey,
@@ -78,7 +79,8 @@ import {
   type MountainProfiler,
 } from "./mountainProfiler";
 import { createRenderExecution } from "./renderExecution";
-import { releaseCompositeTextures } from "./mountainCompositeGl";
+import type { FullTerrainCameraProjection } from "./fullTerrainCameraRenderer";
+import { presentLiveFrame } from "./livePreviewGl";
 import {
   MountainLayerWorkerCancelledError,
   MountainLayerWorkerPool,
@@ -125,6 +127,11 @@ let finalPreviewDem: MountainDEMData | null = null;
 // user is waiting for refinement.
 let renderCache = createMountainRenderStageCache();
 let draftRenderCache = createMountainRenderStageCache();
+// The final cache belongs to a finished frame of the current analysis, so live
+// frames can redraw it.
+let liveFramesReady = false;
+/** The camera whose click grid the studio has. */
+let postedCameraProjection: FullTerrainCameraProjection | undefined;
 let mountainFieldBackend: MountainIllustrationFieldBackend | null = null;
 let mountainFieldBackendMode: "auto" | "cpu" | undefined;
 let mountainGpuSession: MountainGpuSession | null = null;
@@ -1172,6 +1179,19 @@ function buildDraftDEM(source: MountainDEMData, longEdge = 768): MountainDEMData
   };
 }
 
+/**
+ * Brings a reduced DEM's shading in line with its source after the sun moved.
+ * The object stays the same, so the stages cached for it stay valid: only the
+ * final composition reads these fields.
+ */
+function refreshReducedLighting(reduced: MountainDEMData | null, source: MountainDEMData): void {
+  if (!reduced || (reduced.width === source.width && reduced.height === source.height)) return;
+  const resample = (field: Float32Array, components: number): Float32Array =>
+    resamplePreviewFloatField(field, source.width, source.height, reduced.width, reduced.height, components);
+  reduced.normals = resample(source.normals, 3);
+  reduced.hillshade = resample(source.hillshade, 1);
+}
+
 function profileAnalysisSettings(
   request: Extract<MountainPreviewRequest, { type: "analyze" }>,
 ): Record<string, unknown> {
@@ -1399,6 +1419,8 @@ function analyze(request: Extract<MountainPreviewRequest, { type: "analyze" }>):
     profiler?.recordCache("lighting updates", false);
     post({ type: "status", requestId: request.requestId, phase: "lighting" });
     recomputeMountainLighting(dem!, split.lighting, profiler);
+    refreshReducedLighting(finalPreviewDem, dem!);
+    refreshReducedLighting(draftDem, dem!);
     lightingKey = nextLightingKey;
   } else {
     profiler?.recordCache("lighting updates", true);
@@ -1447,6 +1469,80 @@ function analyze(request: Extract<MountainPreviewRequest, { type: "analyze" }>):
   }
 }
 
+function withVegetationAssets(options: MountainRenderOptions): MountainRenderOptions {
+  return {
+    ...options,
+    vegetation: options.vegetation
+      ? {
+          ...options.vegetation,
+          motifAssets: vegetationMotifs ?? undefined,
+          rasterPropAssets: rasterProps ?? undefined,
+        }
+      : undefined,
+  };
+}
+
+/** The options of a final frame rendered on the reduced `renderDem`. */
+function finalPreviewOptions(
+  options: MountainRenderOptions,
+  renderDem: MountainDEMData,
+  fullRenderDem: MountainDEMData,
+): MountainRenderOptions {
+  const previewScale = Math.min(
+    (renderDem.width - 1) / Math.max(1, fullRenderDem.width - 1),
+    (renderDem.height - 1) / Math.max(1, fullRenderDem.height - 1),
+  );
+  return {
+    ...options,
+    // Water marks are authored against the reference preview DEM, exactly
+    // as the export scales them to its output size.
+    ...scaleWaterPresentationOptions(
+      options,
+      previewScale *
+        Math.max(fullRenderDem.width, fullRenderDem.height) /
+        WATER_REFERENCE_LONG_EDGE,
+    ),
+    mountainPatternPixelScale: previewScale,
+    // Preserve the source-domain placement of flow fields while the
+    // expensive preview stages run on the reduced DEM.
+    ...(options.vegetation && {
+      vegetation: {
+        ...options.vegetation,
+        // Forest placement sizes are converted from the normalized map
+        // scale inside the shared geometry builder. Only the canvas ink
+        // support needs the reduced-raster scale before the final resize.
+        forestRenderScale: (options.vegetation.forestRenderScale ?? 1) * previewScale,
+        coordinateStride: renderDem.width,
+        coordinateHeight: renderDem.height,
+        coordinateSourceWidth: fullRenderDem.width,
+        coordinateSourceHeight: fullRenderDem.height,
+      },
+    }),
+  };
+}
+
+/** Draws the last final frame with new settings, or returns null when a stage is missing. */
+function renderLiveFrame(
+  request: Extract<MountainPreviewRequest, { type: "live" }>,
+): { bitmap: ImageBitmap; cameraGrid?: CameraGrid } | null {
+  if (!liveFramesReady || request.analysisRevision !== analysisRevision) return null;
+  let options = withVegetationAssets(request.options);
+  const fullRenderDem = visualWaterDem;
+  if (!fullRenderDem || visualWaterKey !== waterKey(options)) return null;
+  let renderDem = fullRenderDem;
+  if (Math.max(fullRenderDem.width, fullRenderDem.height) > FINAL_PREVIEW_INTERNAL_LONG_EDGE) {
+    if (!finalPreviewDem || finalPreviewDemSource !== fullRenderDem) return null;
+    renderDem = finalPreviewDem;
+    options = finalPreviewOptions(options, renderDem, fullRenderDem);
+  }
+  const frame = renderMountainDetailLive(renderDem, options, renderCache);
+  const bitmap = frame && presentLiveFrame(frame, fullRenderDem.width, fullRenderDem.height);
+  if (!bitmap) return null;
+  const moved = frame.cameraProjection && frame.cameraProjection !== postedCameraProjection;
+  if (moved) postedCameraProjection = frame.cameraProjection;
+  return { bitmap, cameraGrid: moved ? buildCameraGrid(frame.cameraProjection!) : undefined };
+}
+
 const renderCoordinator = new LatestRequestCoordinator<
   Extract<MountainPreviewRequest, { type: "render" }>
 >(async (request) => {
@@ -1458,16 +1554,7 @@ const renderCoordinator = new LatestRequestCoordinator<
   await execution.checkpoint(true);
   if (execution.cancelled()) return;
   const started = performance.now();
-  const requestedOptions: MountainRenderOptions = {
-    ...request.options,
-    vegetation: request.options.vegetation
-      ? {
-          ...request.options.vegetation,
-          motifAssets: vegetationMotifs ?? undefined,
-          rasterPropAssets: rasterProps ?? undefined,
-      }
-      : undefined,
-  };
+  const requestedOptions = withVegetationAssets(request.options);
   let options = resolvePreviewQuality(requestedOptions, request.quality);
   const profilingEnabled = request.profile === true;
   const profileSettings = profilingEnabled
@@ -1524,40 +1611,7 @@ const renderCoordinator = new LatestRequestCoordinator<
        finalPreviewDemSource = fullRenderDem;
      }
      renderDem = finalPreviewDem;
-     const previewScale = Math.min(
-       (renderDem.width - 1) / Math.max(1, fullRenderDem.width - 1),
-       (renderDem.height - 1) / Math.max(1, fullRenderDem.height - 1),
-     );
-     // Water marks are authored against the reference preview DEM, exactly
-     // as the export scales them to its output size.
-     options = {
-       ...options,
-       ...scaleWaterPresentationOptions(
-         options,
-         previewScale *
-           Math.max(fullRenderDem.width, fullRenderDem.height) /
-           WATER_REFERENCE_LONG_EDGE,
-       ),
-       mountainPatternPixelScale: previewScale,
-     };
-     // Preserve the source-domain placement of flow fields while the
-     // expensive preview stages run on the reduced DEM.
-     if (options.vegetation) {
-       options = {
-         ...options,
-         vegetation: {
-           ...options.vegetation,
-           // Forest placement sizes are converted from the normalized map
-           // scale inside the shared geometry builder. Only the canvas ink
-           // support needs the reduced-raster scale before the final resize.
-           forestRenderScale: (options.vegetation.forestRenderScale ?? 1) * previewScale,
-           coordinateStride: renderDem.width,
-           coordinateHeight: renderDem.height,
-           coordinateSourceWidth: fullRenderDem.width,
-           coordinateSourceHeight: fullRenderDem.height,
-          },
-       };
-     }
+     options = finalPreviewOptions(options, renderDem, fullRenderDem);
    }
    profiler?.recordMetric("preview internal width", renderDem.width, "px");
    profiler?.recordMetric("preview internal height", renderDem.height, "px");
@@ -2106,13 +2160,16 @@ const renderCoordinator = new LatestRequestCoordinator<
     }
     : options;
   postRenderStep("Compositing layers", 6);
+  const keepForLive = request.quality !== "draft";
   const renderedImageData = renderMountainDetailDEMWithCache(
     renderDem,
     mountainRenderOptions,
     activeRenderCache,
     profiler,
     preparedFieldSet,
+    { keepForLive },
   );
+  if (keepForLive) liveFramesReady = true;
   if (!retainedPrepared && !preparedFromCache && preparedFieldSet) {
     releaseOversizedPreparedFields(activeRenderCache);
   }
@@ -2122,6 +2179,7 @@ const renderCoordinator = new LatestRequestCoordinator<
   const cameraGrid = renderedImageData.cameraProjection
     ? buildCameraGrid(renderedImageData.cameraProjection)
     : undefined;
+  postedCameraProjection = renderedImageData.cameraProjection;
   const vegetationCover = vegetationCoverIfChanged(activeRenderCache, renderDem.width, renderDem.height);
   const cameraGridBuffers = [
     ...(cameraGrid ? [cameraGrid.x.buffer, cameraGrid.y.buffer, cameraGrid.depth.buffer] : []),
@@ -2249,41 +2307,6 @@ const renderCoordinator = new LatestRequestCoordinator<
   }
 });
 
-/**
- * Frees what the next render rebuilds on its own: the layer workers (and
- * their placement helpers), the GPU field backend and session, the render
- * caches and the derived DEMs. The analysis stays, so the preview only
- * renders cold afterwards instead of analysing again.
- */
-function releaseForExport(): void {
-  renderCoordinator.cancel();
-  layerWorkerPool?.dispose();
-  layerWorkerPool = null;
-  mountainFieldBackend?.dispose();
-  mountainFieldBackend = null;
-  mountainFieldBackendMode = undefined;
-  warmedFieldBackend?.dispose();
-  warmedFieldBackend = null;
-  if (mountainGpuSession) {
-    mountainGpuSessionGeneration += 1;
-    mountainGpuSession.dispose();
-    mountainGpuSession = null;
-    mountainGpuSessionMode = undefined;
-    mountainGpuSessionPromise = undefined;
-  }
-  visualWaterDem = null;
-  visualWaterKey = "";
-  draftDemSource = null;
-  draftDem = null;
-  finalPreviewDemSource = null;
-  finalPreviewDem = null;
-  renderCache = createMountainRenderStageCache();
-  draftRenderCache = createMountainRenderStageCache();
-  retainedPreparedCache = null;
-  previewWindFields = null;
-  releaseCompositeTextures();
-}
-
 self.onmessage = (event: MessageEvent<MountainPreviewRequest>) => {
   const request = event.data;
   try {
@@ -2301,6 +2324,7 @@ self.onmessage = (event: MessageEvent<MountainPreviewRequest>) => {
         evolutionKey = "";
         evolutionStates = [];
         dem = null;
+        liveFramesReady = false;
         visualWaterDem = null;
         draftDemSource = null;
         draftDem = null;
@@ -2313,9 +2337,6 @@ self.onmessage = (event: MessageEvent<MountainPreviewRequest>) => {
         retainedPreparedCache = null;
         previewWindFields = null;
         return;
-      case "releaseForExport":
-        releaseForExport();
-        return;
       case "assets":
         if (request.vegetationMotifs !== undefined)
           vegetationMotifs = request.vegetationMotifs;
@@ -2323,8 +2344,25 @@ self.onmessage = (event: MessageEvent<MountainPreviewRequest>) => {
           rasterProps = request.rasterProps;
         return;
       case "analyze":
+        // Lighting is updated in place, under the kept frame.
+        liveFramesReady = false;
         analyze(request);
         return;
+      case "live": {
+        // The settings a running render draws are already out of date.
+        renderCoordinator.cancel();
+        const frame = renderLiveFrame(request);
+        post(
+          {
+            type: "liveFrame",
+            settingsRevision: request.settingsRevision,
+            analysisRevision: request.analysisRevision,
+            ...frame,
+          },
+          frame ? [frame.bitmap] : [],
+        );
+        return;
+      }
       case "render":
         renderCoordinator.enqueue(request);
         return;

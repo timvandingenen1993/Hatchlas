@@ -44,6 +44,7 @@ export interface MountainDEMData {
   /** Half-width used when regional climate fields classify biome zones. */
   biomeEdgeNoiseScaleM?: number;
   biomeEdgeStrength?: number;
+  coastalBeachWidth?: number;
   biomeRegionScaleKm?: number;
   dxMeters: number;
   dyMeters: number;
@@ -184,6 +185,8 @@ export interface BaseDEMOptions {
   wetlandElevationThresholdM?: number; // Maximum elevation for the legacy valley floodplain/wetland rule
   biomeEdgeNoiseScaleM?: number;
   biomeEdgeStrength?: number;
+  /** Multiplier on sandy beach and coastal dune belt width (default: 1.0). */
+  coastalBeachWidth?: number;
   biomeRegionScaleKm?: number; // Half-width of the regional climate window used for biome zones
   erosionStrength?: number; // 0 = disabled, 1 = full bounded fluvial incision
   marineErosionStrength?: number; // 0 = disabled, 1 = marine erosion at the evolution strength
@@ -500,26 +503,30 @@ export function exactEuclideanDistanceTransform(
   const srcY = new Int16Array(totalCells).fill(-1);
   const INF = 1e8;
 
-  for (let x = 0; x < width; x++) {
-    // Forward scan along column
-    let lastY = -INF;
-    for (let y = 0; y < height; y++) {
-      const idx = y * width + x;
-      if (sourceMask[idx] === 1) lastY = y;
+  // Row by row, so every column is scanned in memory order. Forward: the
+  // nearest source at or above each cell.
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      const lastY = sourceMask[idx] === 1 ? y : y > 0 ? srcY[idx - width] : -1;
+      srcY[idx] = lastY;
       gY[idx] = lastY >= 0 ? (y - lastY) * (y - lastY) : INF;
-      srcY[idx] = lastY >= 0 ? lastY : -1;
     }
-    // Backward scan along column
-    lastY = INF;
-    for (let y = height - 1; y >= 0; y--) {
-      const idx = y * width + x;
-      if (sourceMask[idx] === 1) lastY = y;
-      if (lastY < height) {
-        const distSq = (lastY - y) * (lastY - y);
-        if (distSq < gY[idx]) {
-          gY[idx] = distSq;
-          srcY[idx] = lastY;
-        }
+  }
+  // Backward: the nearest one below, where it is strictly closer.
+  const below = new Int32Array(width).fill(-1);
+  for (let y = height - 1; y >= 0; y--) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const idx = row + x;
+      if (sourceMask[idx] === 1) below[x] = y;
+      const lastY = below[x];
+      if (lastY < 0) continue;
+      const distSq = (lastY - y) * (lastY - y);
+      if (distSq < gY[idx]) {
+        gY[idx] = distSq;
+        srcY[idx] = lastY;
       }
     }
   }
@@ -527,6 +534,7 @@ export function exactEuclideanDistanceTransform(
   // 2. Row pass: compute lower envelope of parabolas using Meijster algorithm
   const s = new Int32Array(width);
   const t = new Int32Array(width);
+  const squared = new Int32Array(width);
 
   for (let y = 0; y < height; y++) {
     const rowOffset = y * width;
@@ -534,28 +542,34 @@ export function exactEuclideanDistanceTransform(
     s[0] = 0;
     t[0] = 0;
 
-    // Separation function between parabolas from column u and column i
-    const f = (i: number, u: number): number => {
-      const gi = gY[rowOffset + i];
-      const gu = gY[rowOffset + u];
-      if (gi >= INF && gu >= INF) return 0;
-      if (gi >= INF) return -INF;
-      if (gu >= INF) return INF;
-      return (u * u - i * i + gu - gi) / (2 * (u - i));
-    };
+    // `squared[q]` keeps the column distance of envelope entry s[q].
+    squared[0] = gY[rowOffset];
 
     for (let u = 1; u < width; u++) {
-      while (q >= 0 && f(s[q], u) <= t[q]) q--;
+      const own = gY[rowOffset + u];
+      // Where the parabola of column u takes over from that of s[q].
+      let crossing = 0;
+      while (q >= 0) {
+        const i = s[q];
+        const other = squared[q];
+        crossing = other >= INF
+          ? own >= INF ? 0 : -INF
+          : own >= INF ? INF : (u * u - i * i + own - other) / (2 * (u - i));
+        if (crossing > t[q]) break;
+        q--;
+      }
       if (q < 0) {
         q = 0;
         s[0] = u;
         t[0] = 0;
+        squared[0] = own;
       } else {
-        const w = 1 + Math.floor(f(s[q], u));
+        const w = 1 + Math.floor(crossing);
         if (w < width) {
           q++;
           s[q] = u;
           t[q] = w;
+          squared[q] = own;
         }
       }
     }
@@ -564,14 +578,12 @@ export function exactEuclideanDistanceTransform(
       const bestX = s[q];
       const bestY = srcY[rowOffset + bestX];
       const idx = rowOffset + u;
-      if (bestY >= 0 && gY[rowOffset + bestX] < INF) {
+      const bestSquared = squared[q];
+      if (bestY >= 0 && bestSquared < INF) {
         const dx = u - bestX;
-        const dy = y - bestY;
-        distance[idx] = Math.hypot(dx, dy);
+        distance[idx] = Math.sqrt(dx * dx + bestSquared);
         nearestX[idx] = bestX;
         nearestY[idx] = bestY;
-      } else {
-        distance[idx] = 1e9;
       }
       if (u === t[q] && q > 0) q--;
     }
@@ -1010,6 +1022,7 @@ function classifyCoastalBiomes(
   dyMeters: number,
   noiseScaleM = DEFAULT_BIOME_EDGE_NOISE_SCALE_M,
   edgeStrength = 1,
+  coastalBeachWidth = 1,
 ): void {
   const cellSizeM = Math.max(1, Math.min(dxMeters, dyMeters));
   const totalCells = width * height;
@@ -1030,9 +1043,19 @@ function classifyCoastalBiomes(
   // On coarse cells a real shore is narrower than one cell. Like a river's
   // thalweg it still keeps the first coastal row (1.5 cells reaches diagonals)
   // so the coast reads as a band, not as scattered sand where noise widens it.
+  // On regional maps (>10 km across), widen flat sandy dune coasts in physical
+  // map units (resolution-independent so preview and 8K/16K exports agree) so
+  // spits, barrier beaches, and low bay shores remain readable cartographically.
+  const mapSpanKm = Math.max(width * dxMeters, height * dyMeters) / 1000;
+  const beachScale = Math.max(0.15, Math.min(3, coastalBeachWidth));
+  const regionalCoastScale =
+    (1 + Math.min(3.5, Math.max(0, (mapSpanKm - 10) / 45))) * beachScale;
   const minimumShoreWidthM =
     cellSizeM > WATER_REFERENCE_CELL_M ? 1.5 * cellSizeM : 0;
-  const maximumCoastWidthM = Math.max(600, minimumShoreWidthM);
+  const maximumCoastWidthM = Math.max(
+    600 * regionalCoastScale,
+    minimumShoreWidthM,
+  );
   const elevationRangeM = Math.max(1, maxElevationM - minElevationM);
 
   // 2. Outer Coastline processing:
@@ -1053,7 +1076,7 @@ function classifyCoastalBiomes(
       const widthVariation = Math.exp(noise * Math.min(3, edgeStrength) * 1.6);
       const shoreWidthM = Math.max(
         minimumShoreWidthM,
-        Math.min(maximumCoastWidthM, 180 * widthVariation),
+        Math.min(maximumCoastWidthM, 180 * regionalCoastScale * widthVariation),
       );
       const localSlope = slopeDeg[index];
       // Coastal material follows physical terrain, not climate-region smoothing.
@@ -1069,12 +1092,20 @@ function classifyCoastalBiomes(
         biomeType[index] = 14; // Coastal Cliff
       } else if (materialSlope >= 14.0) {
         biomeType[index] = 13; // Rocky Shore
-      } else if (coastalReliefM <= 12 + 8 * (noise + 1) &&
-        coastDistanceCells * cellSizeM <= Math.max(
-          minimumShoreWidthM,
-          shoreWidthM / (1 + materialSlope * 0.12),
-        )) {
-        biomeType[index] = 11; // Sandy Beach
+      } else {
+        const maxBeachReliefM =
+          (12 + 8 * (noise + 1)) * (1 + (regionalCoastScale - 1) * 0.45);
+        const slopeTaper = regionalCoastScale > 1.05 ? 0.24 : 0.12;
+        if (
+          coastalReliefM <= maxBeachReliefM &&
+          materialSlope < 10.5 &&
+          coastDistanceCells * cellSizeM <= Math.max(
+            minimumShoreWidthM,
+            shoreWidthM / (1 + materialSlope * slopeTaper),
+          )
+        ) {
+          biomeType[index] = 11; // Sandy Beach & Coastal Dunes
+        }
       }
     }
   }
@@ -3688,6 +3719,7 @@ export function processMountainBaseDEM(
     dyMeters,
     Math.max(1, options.biomeEdgeNoiseScaleM ?? DEFAULT_BIOME_EDGE_NOISE_SCALE_M),
     Math.max(0, options.biomeEdgeStrength ?? 1),
+    Math.max(0.15, Math.min(3, options.coastalBeachWidth ?? 1)),
   );
   biomeStepStop?.();
   biomeStop?.();
@@ -3700,6 +3732,7 @@ export function processMountainBaseDEM(
     biomeRegionScaleKm,
     biomeEdgeNoiseScaleM: Math.max(1, options.biomeEdgeNoiseScaleM ?? DEFAULT_BIOME_EDGE_NOISE_SCALE_M),
     biomeEdgeStrength: Math.max(0, options.biomeEdgeStrength ?? 1),
+    coastalBeachWidth: Math.max(0.15, Math.min(3, options.coastalBeachWidth ?? 1)),
     dxMeters,
     dyMeters,
     minElevationM: minElevM,

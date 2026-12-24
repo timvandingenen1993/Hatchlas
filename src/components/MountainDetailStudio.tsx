@@ -3,6 +3,7 @@
  */
 import { INSPECTOR_BOUNDS } from "../config/inspectorBounds";
 import { DESERT_DEFAULT_SPOT_COLOR, DESERT_DUNE_DEFAULTS } from "../rendering/desertDunes";
+import { FARMLAND_DEFAULTS } from "../rendering/farmland";
 import {
   lazy,
   Suspense,
@@ -17,6 +18,7 @@ import {
   getMountainClimateZoneLabel,
   loadHeightmapFile,
   loadHeightmapImage,
+  getHeightmapExportAnalysisResolution,
   getHeightmapFitResolution,
   MAX_MOUNTAIN_RENDER_RESOLUTION,
   MOUNTAIN_WATER_EVOLUTION_STEPS,
@@ -88,6 +90,7 @@ import type {
   MountainExportWaterSurface,
   MountainExportWorkerResponse,
 } from "../rendering/mountainExportTypes";
+import { readDeviceMemoryGb } from "../rendering/exportMemoryBudget";
 import {
   addMountainProfileStage,
   logMountainProfileReport,
@@ -132,7 +135,9 @@ import type {
   FullTerrainCameraType,
 } from "../rendering/fullTerrainCameraRenderer";
 import { downloadGrayscale16BitPng } from "../utils/heightmapExport";
-import defaultHeightmapUrl from "../assets/nz-linz-dem.tif";
+import defaultHeightmapUrl from "../assets/default-region-dem.tif";
+import { DEFAULT_HEIGHTMAP_SOURCE_NAME } from "../structures/defaultStructures";
+import { STRUCTURES_STORAGE_KEY } from "../structures/structureStore";
 import currentSettingsText from "../../currentSettings?raw";
 const baselineSettings = JSON.parse(currentSettingsText) as Record<string, unknown>;
 /** Default tree, shrub and clustering values of one biome, for the inspector's reset. */
@@ -184,6 +189,20 @@ const MOUNTAIN_PREVIEW_ANALYSIS_LONG_EDGE = FOREST_REFERENCE_LONG_EDGE;
 // analysis, and replaces the frame. Any newer render cancels it.
 const PREVIEW_4K_LONG_EDGE = 4096;
 const PREVIEW_4K_IDLE_MS = 600;
+// After the 4K frame, once nothing has changed for this long (at once while
+// the export dialog is open), a second export worker prepares the terrain,
+// rivers and vegetation of the chosen export size and keeps them for it. That
+// holds a few hundred MB, so only on machines that report enough RAM.
+const EXPORT_PREPARE_IDLE_MS = 4000;
+// Longest an export waits for the preview's water and stands and the roads routed on them.
+const EXPORT_ROADS_TIMEOUT_MS = 180_000;
+const EXPORT_PREPARE_MIN_DEVICE_MEMORY_GB = 16;
+/**
+ * Larger terrains are not prepared ahead. The preview keeps its memory then,
+ * and with the export's vegetation on top a 22 million cell terrain took
+ * Chrome past 21 GB. An export frees the preview's memory first.
+ */
+const EXPORT_PREPARE_MAX_ANALYSIS_CELLS = 8_000_000;
 // Opt-in because console tables and timing snapshots are intentionally absent
 // from the normal preview/export path.
 const MOUNTAIN_PROFILE_QUERY =
@@ -338,7 +357,21 @@ interface MountainDetailSettingsSnapshot {
   vegetationSwirlStrength: number;
   vegetationTerrainFollowing: number;
   vegetationDesertDunes: boolean;
+  vegetationCoastalDunes: boolean;
+  vegetationCoastalDuneSpacingKm: number;
+  vegetationCoastalDuneStrength: number;
+  coastalBeachWidth: number;
   vegetationDesertDuneSpacingKm: number;
+  farmlandEnabled: boolean;
+  farmlandReach: number;
+  farmlandParcelScale: number;
+  farmlandOceanSetback: number;
+  farmlandMaxSlopeDeg: number;
+  farmlandMaxElevation: number;
+  farmlandIntensity: number;
+  farmlandPastureShare: number;
+  farmlandHedgerowDensity: number;
+  farmlandClearForests: boolean;
   vegetationDesertHighlight: number;
   vegetationDesertWashShadow: number;
   vegetationDesertLineBreaks: number;
@@ -444,6 +477,12 @@ interface MountainDetailSettingsSnapshot {
   wetlandPoolContourLength: number;
   wetlandPuddleSeed: number;
   oceanRippleCount: number;
+  coastBathymetryTerraces: number;
+  coastBathymetryContourOpacity: number;
+  oceanWatercolorGrain: number;
+  deepOceanWaveInkOpacity: number;
+  waterRiverBankHalo: number;
+  waterCenterSheen: number;
   deepOceanSwells: boolean;
   deepOceanSwellDensity: number;
   lakeFullDepthM: number;
@@ -492,6 +531,10 @@ interface MountainDetailSettingsSnapshot {
   animateWater: boolean;
   zoom: number;
   pan: { x: number; y: number };
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -635,9 +678,31 @@ export function MountainDetailStudio({
   const particleCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rasterCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  /** One live frame is drawn at a time; only the newest waiting request is kept. */
+  const livePreviewRef = useRef<{ busy: boolean; pending: MountainPreviewRequest | null }>({
+    busy: false,
+    pending: null,
+  });
   const exportWorkerRef = useRef<Worker | null>(null);
   const exportRequestIdRef = useRef(0);
+  // Kept between 4K passes with the analysis and global stages it built, until
+  // the analysis changes or an export needs the memory.
   const refineWorkerRef = useRef<Worker | null>(null);
+  /** The analysis the 4K worker holds, and its pass while one runs. */
+  /**
+   * The worker holding an export's preparation: `requestId` is set while it is
+   * still at it, `settings` names the ones it is complete for once it is not.
+   */
+  const preparationRef = useRef<{
+    worker: Worker;
+    key: string;
+    requestId: number | null;
+    settings: string | null;
+  } | null>(null);
+  /** Counts down, so its ids never meet those of exports. */
+  const preparationIdRef = useRef(0);
+  const refineAnalysisKeyRef = useRef<string | null>(null);
+  const refineActiveIdRef = useRef<number | null>(null);
   const refineRequestIdRef = useRef(0);
   // Set synchronously when an export starts, before its awaits create the
   // export worker: a 4K pass must never start beside it.
@@ -646,6 +711,8 @@ export function MountainDetailStudio({
   // Resolves the pending part of a (split) export when the user cancels it.
   const exportPartAbortRef = useRef<(() => void) | null>(null);
   const previewWorkerRef = useRef<Worker | null>(null);
+  /** Starts the preview worker again after an export stopped it. */
+  const startPreviewWorkerRef = useRef<(() => void) | null>(null);
   const previewRequestIdRef = useRef(0);
   const analysisRevisionRef = useRef(0);
   const renderRequestIdRef = useRef(0);
@@ -695,7 +762,21 @@ export function MountainDetailStudio({
   const [vegetationSwirlStrength, setVegetationSwirlStrength] = useState<number>(0.65);
   const [vegetationTerrainFollowing, setVegetationTerrainFollowing] = useState<number>(0.35);
   const [vegetationDesertDunes, setVegetationDesertDunes] = useState<boolean>(DESERT_DUNE_DEFAULTS.enabled);
+  const [vegetationCoastalDunes, setVegetationCoastalDunes] = useState<boolean>(DESERT_DUNE_DEFAULTS.coastalDunes);
+  const [vegetationCoastalDuneSpacingKm, setVegetationCoastalDuneSpacingKm] = useState<number>(DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm);
+  const [vegetationCoastalDuneStrength, setVegetationCoastalDuneStrength] = useState<number>(DESERT_DUNE_DEFAULTS.coastalDuneStrength);
+  const [coastalBeachWidth, setCoastalBeachWidth] = useState<number>(1);
   const [vegetationDesertDuneSpacingKm, setVegetationDesertDuneSpacingKm] = useState<number>(DESERT_DUNE_DEFAULTS.spacingKm);
+  const [farmlandEnabled, setFarmlandEnabled] = useState<boolean>(FARMLAND_DEFAULTS.enabled);
+  const [farmlandReach, setFarmlandReach] = useState<number>(FARMLAND_DEFAULTS.reach);
+  const [farmlandParcelScale, setFarmlandParcelScale] = useState<number>(FARMLAND_DEFAULTS.parcelScale);
+  const [farmlandOceanSetback, setFarmlandOceanSetback] = useState<number>(FARMLAND_DEFAULTS.oceanSetback);
+  const [farmlandMaxSlopeDeg, setFarmlandMaxSlopeDeg] = useState<number>(FARMLAND_DEFAULTS.maxSlopeDeg);
+  const [farmlandMaxElevation, setFarmlandMaxElevation] = useState<number>(FARMLAND_DEFAULTS.maxElevation);
+  const [farmlandIntensity, setFarmlandIntensity] = useState<number>(FARMLAND_DEFAULTS.intensity);
+  const [farmlandPastureShare, setFarmlandPastureShare] = useState<number>(FARMLAND_DEFAULTS.pastureShare);
+  const [farmlandHedgerowDensity, setFarmlandHedgerowDensity] = useState<number>(FARMLAND_DEFAULTS.hedgerowDensity);
+  const [farmlandClearForests, setFarmlandClearForests] = useState<boolean>(FARMLAND_DEFAULTS.clearForests);
   const [vegetationDesertHighlight, setVegetationDesertHighlight] = useState<number>(DESERT_DUNE_DEFAULTS.highlight);
   const [vegetationDesertWashShadow, setVegetationDesertWashShadow] = useState<number>(DESERT_DUNE_DEFAULTS.washShadow);
   const [vegetationDesertLineBreaks, setVegetationDesertLineBreaks] = useState<number>(DESERT_DUNE_DEFAULTS.lineBreaks);
@@ -857,7 +938,13 @@ export function MountainDetailStudio({
     useState<number>(1.8);
   const [wetlandPuddleSeed, setWetlandPuddleSeed] =
     useState<number>(23817);
-  const [oceanRippleCount, setOceanRippleCount] = useState<number>(5);
+  const [oceanRippleCount, setOceanRippleCount] = useState<number>(4);
+  const [coastBathymetryTerraces, setCoastBathymetryTerraces] = useState<number>(0.72);
+  const [coastBathymetryContourOpacity, setCoastBathymetryContourOpacity] = useState<number>(0.48);
+  const [oceanWatercolorGrain, setOceanWatercolorGrain] = useState<number>(0.78);
+  const [deepOceanWaveInkOpacity, setDeepOceanWaveInkOpacity] = useState<number>(0.84);
+  const [waterRiverBankHalo, setWaterRiverBankHalo] = useState<number>(0.5);
+  const [waterCenterSheen, setWaterCenterSheen] = useState<number>(0.44);
   const [deepOceanSwells, setDeepOceanSwells] = useState<boolean>(true);
   const [deepOceanSwellDensity, setDeepOceanSwellDensity] = useState<number>(0.18);
   const [lakeFullDepthM, setLakeFullDepthM] = useState<number>(15);
@@ -948,7 +1035,7 @@ export function MountainDetailStudio({
     oceanMask?: Uint8Array;
   } | null>(null);
   const [heightmapSourceName, setHeightmapSourceName] = useState<string>(
-    "nz-linz-dem.tif",
+    DEFAULT_HEIGHTMAP_SOURCE_NAME,
   );
   /** Real-world scale of the current heightmap; null for plain images and the bundled map. */
   const [heightmapMetadata, setHeightmapMetadata] = useState<HeightmapGeoMetadata | null>(null);
@@ -961,8 +1048,6 @@ export function MountainDetailStudio({
     useState<MountainPreviewFlowSnapshot | null>(null);
   const [analysisRevision, setAnalysisRevision] = useState(0);
   const [frameVersion, setFrameVersion] = useState(0);
-  // Bumped after an export that released the preview's memory, to render again.
-  const [previewEpoch, setPreviewEpoch] = useState(0);
   // Counts fast preview frames; each one schedules the 4K pass.
   const [fastFrameVersion, setFastFrameVersion] = useState(0);
   const [preview4k, setPreview4k] = useState(true);
@@ -1011,6 +1096,10 @@ export function MountainDetailStudio({
   const [routingWater, setRoutingWater] = useState<RoutingWaterSurface | null>(null);
   // Placed forest and shrub stands, published by the preview when they change.
   const [vegetationCover, setVegetationCover] = useState<VegetationCoverGrid | null>(null);
+  // The analysis whose water the router has, and the last finished preview
+  // render, which brought its stands. An export waits for both.
+  const routingWaterRevisionRef = useRef(-1);
+  const finishedRenderIdRef = useRef(-1);
   const structuresEditor = useStructuresEditor({
     dem: demData,
     analysisRevision,
@@ -1108,6 +1197,7 @@ export function MountainDetailStudio({
     let restartCount = 0;
 
     const startWorker = () => {
+      livePreviewRef.current = { busy: false, pending: null };
       const worker = new Worker(
         new URL("../rendering/mountainPreview.worker.ts", import.meta.url),
         { type: "module" },
@@ -1148,6 +1238,13 @@ export function MountainDetailStudio({
           return;
         }
         if (response.type === "frame") {
+          // Sent once per change, so take it from an outdated frame too.
+          const cover = response.vegetationCover;
+          if (cover && response.analysisRevision === analysisRevisionRef.current) {
+            setVegetationCover((previous) =>
+              previous?.width === cover.width && previous.height === cover.height
+                && sameBytes(previous.data, cover.data) ? previous : cover);
+          }
           if (
             response.analysisRevision !== analysisRevisionRef.current ||
             response.settingsRevision !== settingsRevisionRef.current ||
@@ -1160,6 +1257,7 @@ export function MountainDetailStudio({
             }
             return;
           }
+          finishedRenderIdRef.current = response.requestId;
           const displayStarted = MOUNTAIN_PROFILE_ENABLED ? performance.now() : 0;
           const raster =
             rasterCanvasRef.current ?? document.createElement("canvas");
@@ -1175,7 +1273,6 @@ export function MountainDetailStudio({
               context.putImageData(response.imageData, 0, 0);
             }
             setCameraGrid(response.cameraGrid ?? null);
-            if (response.vegetationCover) setVegetationCover(response.vegetationCover);
             setFrameVersion((version) => version + 1);
             setFastFrameVersion((version) => version + 1);
             const canvas = canvasRef.current;
@@ -1209,6 +1306,29 @@ export function MountainDetailStudio({
             previewRequestSentAtRef.current.delete(response.requestId);
           }
           setPreviewStatus(null);
+          return;
+        }
+        if (response.type === "liveFrame") {
+          const pending = livePreviewRef.current.pending;
+          livePreviewRef.current = { busy: pending !== null, pending: null };
+          if (pending) worker.postMessage(pending);
+          if (!response.bitmap) return;
+          const raster = rasterCanvasRef.current;
+          const context = raster?.getContext("2d");
+          // Frames arrive in order, so one behind the newest setting is still
+          // newer than what is on screen.
+          if (raster && context && response.analysisRevision === analysisRevisionRef.current) {
+            if (raster.width !== response.bitmap.width || raster.height !== response.bitmap.height) {
+              raster.width = response.bitmap.width;
+              raster.height = response.bitmap.height;
+            }
+            context.clearRect(0, 0, raster.width, raster.height);
+            context.drawImage(response.bitmap, 0, 0);
+            if (response.cameraGrid) setCameraGrid(response.cameraGrid);
+            const canvas = canvasRef.current;
+            if (canvas) drawPreviewRaster(canvas, raster, profileARef.current, profileBRef.current);
+          }
+          response.bitmap.close();
           return;
         }
         if (response.type === "inspectResult") {
@@ -1266,6 +1386,7 @@ export function MountainDetailStudio({
         waterSnapshotResolversRef.current.delete(response.requestId);
         heightmapResolversRef.current.get(response.requestId)?.(null);
         heightmapResolversRef.current.delete(response.requestId);
+        if (response.requestId === renderRequestIdRef.current) finishedRenderIdRef.current = response.requestId;
         setPreviewError(response.message);
         setPreviewStatus(null);
       };
@@ -1291,14 +1412,20 @@ export function MountainDetailStudio({
     };
 
     startWorker();
+    startPreviewWorkerRef.current = startWorker;
     return () => {
       disposed = true;
+      startPreviewWorkerRef.current = null;
       previewWorkerRef.current?.terminate();
       previewWorkerRef.current = null;
       exportWorkerRef.current?.terminate();
       exportWorkerRef.current = null;
       refineWorkerRef.current?.terminate();
       refineWorkerRef.current = null;
+      refineAnalysisKeyRef.current = null;
+      refineActiveIdRef.current = null;
+      preparationRef.current?.worker.terminate();
+      preparationRef.current = null;
       for (const resolve of waterSnapshotResolversRef.current.values())
         resolve(undefined);
       waterSnapshotResolversRef.current.clear();
@@ -1351,7 +1478,21 @@ export function MountainDetailStudio({
       setVegetationSwirlStrength(readStoredNumber(stored, "vegetationSwirlStrength", 0.65, 0, 1));
       setVegetationTerrainFollowing(readStoredNumber(stored, "vegetationTerrainFollowing", 0.35, 0, 1));
       setVegetationDesertDunes(readStoredBoolean(stored, "vegetationDesertDunes", DESERT_DUNE_DEFAULTS.enabled));
+      setVegetationCoastalDunes(readStoredBoolean(stored, "vegetationCoastalDunes", DESERT_DUNE_DEFAULTS.coastalDunes));
+      setVegetationCoastalDuneSpacingKm(readStoredNumber(stored, "vegetationCoastalDuneSpacingKm", DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm, 0.08, 12));
+      setVegetationCoastalDuneStrength(readStoredNumber(stored, "vegetationCoastalDuneStrength", DESERT_DUNE_DEFAULTS.coastalDuneStrength, 0, 1));
+      setCoastalBeachWidth(readStoredNumber(stored, "coastalBeachWidth", 1, 0.25, 2.5));
       setVegetationDesertDuneSpacingKm(readStoredNumber(stored, "vegetationDesertDuneSpacingKm", DESERT_DUNE_DEFAULTS.spacingKm, 0.05, 50));
+      setFarmlandEnabled(readStoredBoolean(stored, "farmlandEnabled", FARMLAND_DEFAULTS.enabled));
+      setFarmlandReach(readStoredNumber(stored, "farmlandReach", FARMLAND_DEFAULTS.reach, 0.25, 2.5));
+      setFarmlandParcelScale(readStoredNumber(stored, "farmlandParcelScale", FARMLAND_DEFAULTS.parcelScale, 0.5, 2.2));
+      setFarmlandOceanSetback(readStoredNumber(stored, "farmlandOceanSetback", FARMLAND_DEFAULTS.oceanSetback, 0, 2.5));
+      setFarmlandMaxSlopeDeg(readStoredNumber(stored, "farmlandMaxSlopeDeg", FARMLAND_DEFAULTS.maxSlopeDeg, 2, 15));
+      setFarmlandMaxElevation(readStoredNumber(stored, "farmlandMaxElevation", FARMLAND_DEFAULTS.maxElevation, 0.08, 0.65));
+      setFarmlandIntensity(readStoredNumber(stored, "farmlandIntensity", FARMLAND_DEFAULTS.intensity, 0.1, 1.5));
+      setFarmlandPastureShare(readStoredNumber(stored, "farmlandPastureShare", FARMLAND_DEFAULTS.pastureShare, 0, 1));
+      setFarmlandHedgerowDensity(readStoredNumber(stored, "farmlandHedgerowDensity", FARMLAND_DEFAULTS.hedgerowDensity, 0, 1));
+      setFarmlandClearForests(readStoredBoolean(stored, "farmlandClearForests", FARMLAND_DEFAULTS.clearForests));
       setVegetationDesertHighlight(readStoredNumber(stored, "vegetationDesertHighlight", DESERT_DUNE_DEFAULTS.highlight, 0, 1));
       setVegetationDesertWashShadow(readStoredNumber(stored, "vegetationDesertWashShadow", DESERT_DUNE_DEFAULTS.washShadow, 0, 1));
       setVegetationDesertLineBreaks(readStoredNumber(stored, "vegetationDesertLineBreaks", DESERT_DUNE_DEFAULTS.lineBreaks, 0, 1));
@@ -1713,7 +1854,13 @@ export function MountainDetailStudio({
       setWetlandPuddleSeed(
         readStoredNumber(stored, "wetlandPuddleSeed", 23817, 0, 2147483647, true),
       );
-      setOceanRippleCount(readStoredNumber(stored, "oceanRippleCount", 5, 1, 12, true));
+      setOceanRippleCount(readStoredNumber(stored, "oceanRippleCount", 4, 0, 8, true));
+      setCoastBathymetryTerraces(readStoredNumber(stored, "coastBathymetryTerraces", 0.72, 0, 1));
+      setCoastBathymetryContourOpacity(readStoredNumber(stored, "coastBathymetryContourOpacity", 0.48, 0, 1));
+      setOceanWatercolorGrain(readStoredNumber(stored, "oceanWatercolorGrain", 0.78, 0, 1));
+      setDeepOceanWaveInkOpacity(readStoredNumber(stored, "deepOceanWaveInkOpacity", 0.84, 0, 1));
+      setWaterRiverBankHalo(readStoredNumber(stored, "waterRiverBankHalo", 0.5, 0, 1));
+      setWaterCenterSheen(readStoredNumber(stored, "waterCenterSheen", 0.44, 0, 1));
       setDeepOceanSwells(readStoredBoolean(stored, "deepOceanSwells", true));
       setDeepOceanSwellDensity(readStoredNumber(stored, "deepOceanSwellDensity", 0.18, 0, 1.0));
       setLakeFullDepthM(readStoredNumber(stored, "lakeFullDepthM", 15, 1, 200));
@@ -1893,7 +2040,21 @@ export function MountainDetailStudio({
       vegetationSwirlStrength,
       vegetationTerrainFollowing,
       vegetationDesertDunes,
+      vegetationCoastalDunes,
+      vegetationCoastalDuneSpacingKm,
+      vegetationCoastalDuneStrength,
+      coastalBeachWidth,
       vegetationDesertDuneSpacingKm,
+      farmlandEnabled,
+      farmlandReach,
+      farmlandParcelScale,
+      farmlandOceanSetback,
+      farmlandMaxSlopeDeg,
+      farmlandMaxElevation,
+      farmlandIntensity,
+      farmlandPastureShare,
+      farmlandHedgerowDensity,
+      farmlandClearForests,
       vegetationDesertHighlight,
       vegetationDesertWashShadow,
       vegetationDesertLineBreaks,
@@ -1999,6 +2160,12 @@ export function MountainDetailStudio({
       wetlandPoolContourLength,
       wetlandPuddleSeed,
       oceanRippleCount,
+      coastBathymetryTerraces,
+      coastBathymetryContourOpacity,
+      oceanWatercolorGrain,
+      deepOceanWaveInkOpacity,
+      waterRiverBankHalo,
+      waterCenterSheen,
       deepOceanSwells,
       deepOceanSwellDensity,
       lakeFullDepthM,
@@ -2075,7 +2242,21 @@ export function MountainDetailStudio({
     vegetationSwirlStrength,
     vegetationTerrainFollowing,
     vegetationDesertDunes,
+    vegetationCoastalDunes,
+    vegetationCoastalDuneSpacingKm,
+    vegetationCoastalDuneStrength,
+    coastalBeachWidth,
     vegetationDesertDuneSpacingKm,
+    farmlandEnabled,
+    farmlandReach,
+    farmlandParcelScale,
+    farmlandOceanSetback,
+    farmlandMaxSlopeDeg,
+    farmlandMaxElevation,
+    farmlandIntensity,
+    farmlandPastureShare,
+    farmlandHedgerowDensity,
+    farmlandClearForests,
     vegetationDesertHighlight,
     vegetationDesertWashShadow,
     vegetationDesertLineBreaks,
@@ -2178,6 +2359,12 @@ export function MountainDetailStudio({
     waterShallowColor,
     waterDeepColor,
     oceanRippleCount,
+    coastBathymetryTerraces,
+    coastBathymetryContourOpacity,
+    oceanWatercolorGrain,
+    deepOceanWaveInkOpacity,
+    waterRiverBankHalo,
+    waterCenterSheen,
     deepOceanSwells,
     deepOceanSwellDensity,
     lakeFullDepthM,
@@ -2246,11 +2433,11 @@ export function MountainDetailStudio({
     setLoadError(null);
 
     loadHeightmapImage(defaultHeightmapUrl)
-      .then(({ width, height, rawLuminance: data, oceanMask }) => {
+      .then(({ width, height, rawLuminance: data, oceanMask, metadata }) => {
         if (requestId !== sourceLoadIdRef.current) return;
         setRawLuminance({ width, height, data: calibrateBundledMountainHeightmap(data), oceanMask });
-        setHeightmapSourceName("nz-linz-dem.tif");
-        setHeightmapMetadata(null);
+        setHeightmapSourceName(DEFAULT_HEIGHTMAP_SOURCE_NAME);
+        setHeightmapMetadata(metadata ?? null);
       })
       .catch((err) => {
         if (requestId !== sourceLoadIdRef.current) return;
@@ -2264,7 +2451,11 @@ export function MountainDetailStudio({
   const beginHeightmapLoad = () => {
     exportWorkerRef.current?.terminate();
     exportWorkerRef.current = null;
-    cancelPreviewRefine();
+    // Ends the export this stops, which brings the preview back.
+    exportPartAbortRef.current?.();
+    exportPartAbortRef.current = null;
+    stopPreviewRefineWorker();
+    stopExportPreparation();
     setExportProgress(null);
     setIsLoading(true);
     setLoadError(null);
@@ -2395,10 +2586,11 @@ export function MountainDetailStudio({
     if (!rawLuminance || !previewWorkerRef.current) return;
     exportWorkerRef.current?.terminate();
     exportWorkerRef.current = null;
+    exportPartAbortRef.current?.();
+    exportPartAbortRef.current = null;
     setExportProgress(null);
-    refineWorkerRef.current?.terminate();
-    refineWorkerRef.current = null;
-    setRefineStatus(null);
+    stopPreviewRefineWorker();
+    stopExportPreparation();
     const nextAnalysisRevision = analysisRevisionRef.current + 1;
     analysisRevisionRef.current = nextAnalysisRevision;
     const requestId = ++previewRequestIdRef.current;
@@ -2432,6 +2624,7 @@ export function MountainDetailStudio({
         biomeRegionScaleKm,
         biomeEdgeNoiseScaleM,
         biomeEdgeStrength: vegetationBiomeTransitionStrength,
+        coastalBeachWidth,
         waterStageScale,
         // A river widens as it matures: each evolution step raises the bank-full stage.
         waterStageGrowthPerStep: 0.125,
@@ -2455,6 +2648,9 @@ export function MountainDetailStudio({
   // 3. Render DEM to Canvas 2D
   useEffect(() => {
     if (!demData) return;
+    // The preview worker is stopped while an export runs; the one started
+    // after it picks up any settings changed meanwhile.
+    if (exportActiveRef.current && previewReleasedForExportRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -2545,6 +2741,12 @@ export function MountainDetailStudio({
       showWaterDetails,
       showOceanDetails,
       oceanRippleCount,
+      coastBathymetryTerraces,
+      coastBathymetryContourOpacity,
+      oceanWatercolorGrain,
+      deepOceanWaveInkOpacity,
+      waterRiverBankHalo,
+      waterCenterSheen,
       deepOceanSwells,
       deepOceanSwellDensity,
       lakeFullDepthM,
@@ -2594,6 +2796,18 @@ export function MountainDetailStudio({
       contourOpacity,
       contourColor,
       contourIndexColor,
+      farmland: {
+        enabled: farmlandEnabled,
+        reach: farmlandReach,
+        parcelScale: farmlandParcelScale,
+        oceanSetback: farmlandOceanSetback,
+        maxSlopeDeg: farmlandMaxSlopeDeg,
+        maxElevation: farmlandMaxElevation,
+        intensity: farmlandIntensity,
+        pastureShare: farmlandPastureShare,
+        hedgerowDensity: farmlandHedgerowDensity,
+        clearForests: farmlandClearForests,
+      },
       vegetation: {
         preset: "adaptive",
         seed: vegetationSeed,
@@ -2602,6 +2816,9 @@ export function MountainDetailStudio({
         swirlStrength: vegetationSwirlStrength,
         terrainFollowing: vegetationTerrainFollowing,
         desertDunes: vegetationDesertDunes,
+        coastalDunes: vegetationCoastalDunes,
+        coastalDuneSpacingKm: vegetationCoastalDuneSpacingKm,
+        coastalDuneStrength: vegetationCoastalDuneStrength,
         desertDuneSpacingKm: vegetationDesertDuneSpacingKm,
         // Crests run across the climate wind (Terrain › Climate › Wind direction).
         desertWindFromDeg: windAzimuthDeg,
@@ -2670,14 +2887,10 @@ export function MountainDetailStudio({
     };
 
     if (previewWorker) {
-      // The preview released its memory to a running export; the render after
-      // the export (previewEpoch) picks up any settings changed meanwhile.
-      if (exportActiveRef.current && previewReleasedForExportRef.current) return;
       const finalRequestId = ++previewRequestIdRef.current;
       const settingsRevision = ++settingsRevisionRef.current;
-      refineWorkerRef.current?.terminate();
-      refineWorkerRef.current = null;
-      setRefineStatus(null);
+      cancelPreviewRefine();
+      cancelExportPreparation();
       // The final compositor now uses a bounded 1536px internal raster and
       // publishes a 2048px frame. Sending a separate 768px draft would repeat
       // the complete water, vegetation, mountain-pattern, and illustration
@@ -2708,10 +2921,28 @@ export function MountainDetailStudio({
         profile: MOUNTAIN_PROFILE_ENABLED,
         options: baseOptions,
       });
+      // Shows the change at once when it only recolors or relights what is
+      // already drawn; the worker skips it otherwise.
+      if (rasterCanvasRef.current && activeLayer === "vegetation_patterns") {
+        const liveRequest: MountainPreviewRequest = {
+          type: "live",
+          settingsRevision,
+          analysisRevision,
+          options: baseOptions,
+        };
+        if (livePreviewRef.current.busy) {
+          livePreviewRef.current.pending = liveRequest;
+        } else {
+          livePreviewRef.current.busy = true;
+          previewWorker.postMessage(liveRequest);
+        }
+      }
       const finalTimer = window.setTimeout(() => {
         // A newer settings revision owns the worker. Do not allow an old
         // final timer to publish an obsolete frame.
         if (renderRequestIdRef.current !== finalRequestId) return;
+        // The full frame replaces a live one that is still waiting.
+        livePreviewRef.current.pending = null;
         const finalRequest = makeRequest(finalRequestId, "final");
         if (MOUNTAIN_PROFILE_ENABLED)
           previewRequestSentAtRef.current.set(finalRequestId, performance.now());
@@ -2845,7 +3076,6 @@ export function MountainDetailStudio({
     }
   }, [
     demData,
-    previewEpoch,
     previewMetadata,
     activeLayer,
     activePalette,
@@ -2881,6 +3111,12 @@ export function MountainDetailStudio({
     showWaterDetails,
     showOceanDetails,
     oceanRippleCount,
+    coastBathymetryTerraces,
+    coastBathymetryContourOpacity,
+    oceanWatercolorGrain,
+    deepOceanWaveInkOpacity,
+    waterRiverBankHalo,
+    waterCenterSheen,
     deepOceanSwells,
     deepOceanSwellDensity,
     lakeFullDepthM,
@@ -2948,7 +3184,21 @@ export function MountainDetailStudio({
     vegetationSwirlStrength,
     vegetationTerrainFollowing,
     vegetationDesertDunes,
+    vegetationCoastalDunes,
+    vegetationCoastalDuneSpacingKm,
+    vegetationCoastalDuneStrength,
+    coastalBeachWidth,
     vegetationDesertDuneSpacingKm,
+    farmlandEnabled,
+    farmlandReach,
+    farmlandParcelScale,
+    farmlandOceanSetback,
+    farmlandMaxSlopeDeg,
+    farmlandMaxElevation,
+    farmlandIntensity,
+    farmlandPastureShare,
+    farmlandHedgerowDensity,
+    farmlandClearForests,
     windAzimuthDeg,
     vegetationDesertHighlight,
     vegetationDesertWashShadow,
@@ -3326,6 +3576,7 @@ export function MountainDetailStudio({
         MOUNTAIN_SETTINGS_STORAGE_KEY,
         JSON.stringify(parsed),
       );
+      window.localStorage.removeItem(STRUCTURES_STORAGE_KEY);
       window.location.reload();
     } catch (error) {
       console.error("Failed to reset to currentSettings:", error);
@@ -3344,7 +3595,9 @@ export function MountainDetailStudio({
       const request: MountainPreviewRequest = {
         type: "waterSnapshot",
         requestId,
-        analysisRevision,
+        // The newest one sent, which may still be running: the worker answers
+        // after it, and never answers for one it has replaced.
+        analysisRevision: analysisRevisionRef.current,
         includeAnalysis,
         options: {
           siltReachM,
@@ -3367,8 +3620,16 @@ export function MountainDetailStudio({
   useEffect(() => {
     if (!hasStructureRoads || isLoading) return;
     let cancelled = false;
+    routingWaterRevisionRef.current = -1;
     void requestPreviewWaterSnapshot().then((snapshot) => {
-      if (!cancelled && snapshot?.water) setRoutingWater(snapshot.water);
+      if (cancelled) return;
+      routingWaterRevisionRef.current = analysisRevision;
+      const water = snapshot?.water;
+      if (!water) return;
+      setRoutingWater((previous) =>
+        previous?.width === water.width && previous.height === water.height
+          && sameBytes(previous.visualWaterMask, water.visualWaterMask)
+          && sameBytes(previous.wetlandPoolMask, water.wetlandPoolMask) ? previous : water);
     });
     return () => { cancelled = true; };
   }, [
@@ -3387,11 +3648,23 @@ export function MountainDetailStudio({
     riverThresholdKm2,
   ]);
 
-  /** Stops the running 4K pass, if any. */
+  /** Cancels the running 4K pass, if any; its worker keeps what it built. */
   function cancelPreviewRefine() {
+    if (refineActiveIdRef.current !== null) {
+      refineWorkerRef.current?.postMessage({ type: "cancel", id: refineActiveIdRef.current });
+      refineActiveIdRef.current = null;
+    }
+    // Also drops a pass whose request is still being built.
+    refineRequestIdRef.current++;
+    setRefineStatus(null);
+  }
+
+  /** Cancels the 4K pass and frees its worker with everything it kept. */
+  function stopPreviewRefineWorker() {
+    cancelPreviewRefine();
     refineWorkerRef.current?.terminate();
     refineWorkerRef.current = null;
-    setRefineStatus(null);
+    refineAnalysisKeyRef.current = null;
   }
 
   /**
@@ -3409,9 +3682,11 @@ export function MountainDetailStudio({
       rawLuminance.height,
       PREVIEW_4K_LONG_EDGE,
     );
+    const analysisKey = `${sourceLoadIdRef.current}:${analysisRevisionAtStart}`;
+    const workerHasAnalysis = refineWorkerRef.current !== null && refineAnalysisKeyRef.current === analysisKey;
     let request: MountainExportRequest;
     try {
-      request = await buildExportRequest(size, MOUNTAIN_PREVIEW_ANALYSIS_LONG_EDGE, true);
+      request = await buildExportRequest(size, MOUNTAIN_PREVIEW_ANALYSIS_LONG_EDGE, !workerHasAnalysis);
     } catch (error) {
       console.warn("4K preview skipped:", error);
       return;
@@ -3423,19 +3698,18 @@ export function MountainDetailStudio({
       || exportActiveRef.current
       || exportWorkerRef.current
     ) return;
-    const worker = new Worker(
+    if (!workerHasAnalysis) stopPreviewRefineWorker();
+    const worker = refineWorkerRef.current ?? new Worker(
       new URL("../rendering/mountainExport.worker.ts", import.meta.url),
       { type: "module" },
     );
     refineWorkerRef.current = worker;
+    refineAnalysisKeyRef.current = analysisKey;
+    refineActiveIdRef.current = id;
     setRefineStatus({ phase: "analysis", completed: 0, total: 0 });
-    const finish = () => {
-      worker.terminate();
-      if (refineWorkerRef.current === worker) refineWorkerRef.current = null;
-    };
     worker.onmessage = (event: MessageEvent<MountainExportWorkerResponse>) => {
       const response = event.data;
-      if (refineWorkerRef.current !== worker || response.id !== id) return;
+      if (refineWorkerRef.current !== worker || refineActiveIdRef.current !== id || response.id !== id) return;
       if (response.type === "progress") {
         const rows = response.phase === "projecting" || response.phase === "encoding";
         setRefineStatus({
@@ -3445,8 +3719,10 @@ export function MountainDetailStudio({
         });
         return;
       }
-      finish();
+      refineActiveIdRef.current = null;
       if (response.type === "error") {
+        // A failed pass may have run out of memory: start clean next time.
+        stopPreviewRefineWorker();
         console.warn("4K preview failed:", response.message);
         setRefineStatus(null);
         return;
@@ -3476,7 +3752,7 @@ export function MountainDetailStudio({
     worker.onerror = (event) => {
       if (refineWorkerRef.current !== worker) return;
       console.warn("4K preview worker failed:", event.message);
-      finish();
+      stopPreviewRefineWorker();
       setRefineStatus(null);
     };
     // The analysis copy belongs to this pass: hand its buffers over instead
@@ -3486,16 +3762,14 @@ export function MountainDetailStudio({
       if (ArrayBuffer.isView(field) && field.buffer instanceof ArrayBuffer) transfer.add(field.buffer);
     }
     worker.postMessage(
-      { ...request, id, output: "pixels", reuseCameraBandPlans: true, filename: "preview-4k" } satisfies MountainExportRequest,
+      { ...request, id, analysisKey, output: "pixels", filename: "preview-4k" } satisfies MountainExportRequest,
       [...transfer],
     );
   }
 
   useEffect(() => {
     if (!preview4k) {
-      refineWorkerRef.current?.terminate();
-      refineWorkerRef.current = null;
-      setRefineStatus(null);
+      stopPreviewRefineWorker();
       return;
     }
     if (fastFrameVersion === 0) return;
@@ -3508,6 +3782,104 @@ export function MountainDetailStudio({
     // startPreviewRefine reads the settings of the render that showed the
     // fast frame; the revision check drops it if they have changed since.
   }, [fastFrameVersion, preview4k]);
+
+  /** Names everything an export's terrain analysis is made from. */
+  function exportAnalysisKey(request: MountainExportRequest): string {
+    return JSON.stringify([
+      "export", request.sourceRevision, request.analysis, request.heightmapSmoothingPasses,
+      request.analysisLongEdge,
+    ]);
+  }
+
+  /** Stops preparing an export; its worker keeps the stages it finished. */
+  function cancelExportPreparation() {
+    preparationIdRef.current--;
+    const preparation = preparationRef.current;
+    if (!preparation || preparation.requestId === null) return;
+    preparation.worker.postMessage({ type: "cancel", id: preparation.requestId });
+    preparation.requestId = null;
+    preparation.settings = null;
+  }
+
+  /** Frees the preparation worker with everything it kept. */
+  function stopExportPreparation() {
+    preparationIdRef.current--;
+    preparationRef.current?.worker.terminate();
+    preparationRef.current = null;
+  }
+
+  /** Lets a worker hold an export's preparation until runExportImage takes it over. */
+  function keepExportPreparation(
+    worker: Worker,
+    key: string,
+    requestId: number | null = null,
+    settings: string | null = null,
+  ) {
+    const preparation = { worker, key, requestId, settings };
+    preparationRef.current = preparation;
+    worker.onmessage = (event: MessageEvent<MountainExportWorkerResponse>) => {
+      const response = event.data;
+      if (preparationRef.current !== preparation || response.id !== preparation.requestId) return;
+      if (response.type === "prepared") preparation.requestId = null;
+      if (response.type === "error") {
+        console.warn("Export preparation failed:", response.message);
+        stopExportPreparation();
+      }
+    };
+    worker.onerror = (event) => {
+      if (preparationRef.current !== preparation) return;
+      console.warn("Export preparation worker failed:", event.message);
+      stopExportPreparation();
+    };
+  }
+
+  /**
+   * Builds the stages an export of the current settings starts with, so that
+   * export only has to render. Settings changed later rebuild just the stages
+   * they touch.
+   */
+  async function startExportPreparation() {
+    if (!outputSize || !rawLuminance || isLoading || exportActiveRef.current || exportWorkerRef.current) return;
+    const analysis = getHeightmapExportAnalysisResolution(
+      rawLuminance.width, rawLuminance.height, outputSize.width, outputSize.height,
+    );
+    if (analysis.width * analysis.height > EXPORT_PREPARE_MAX_ANALYSIS_CELLS) return;
+    const settings = `${settingsRevisionRef.current}:${outputLongEdge}`;
+    if (preparationRef.current?.settings === settings) return;
+    const id = --preparationIdRef.current;
+    let request: MountainExportRequest;
+    try {
+      request = await buildExportRequest(outputSize, Math.max(outputSize.width, outputSize.height));
+    } catch (error) {
+      console.warn("Export preparation skipped:", error);
+      return;
+    }
+    if (preparationIdRef.current !== id || exportActiveRef.current || exportWorkerRef.current) return;
+    const key = exportAnalysisKey(request);
+    const worker = preparationRef.current?.key === key
+      ? preparationRef.current.worker
+      : new Worker(new URL("../rendering/mountainExport.worker.ts", import.meta.url), { type: "module" });
+    if (preparationRef.current && preparationRef.current.worker !== worker) {
+      preparationRef.current.worker.terminate();
+    }
+    keepExportPreparation(worker, key, id, settings);
+    worker.postMessage({
+      ...request, id, analysisKey: key, output: "prepared", townStamps: undefined,
+    } satisfies MountainExportRequest);
+  }
+
+  const previewSettled = preview4k ? refineStatus?.phase === "done" : fastFrameVersion > 0;
+  useEffect(() => {
+    if (!previewSettled || activeLayer !== "vegetation_patterns"
+      || (readDeviceMemoryGb() ?? 0) < EXPORT_PREPARE_MIN_DEVICE_MEMORY_GB) return;
+    const timer = window.setTimeout(
+      () => void startExportPreparation(),
+      isExportOpen ? 0 : EXPORT_PREPARE_IDLE_MS,
+    );
+    return () => window.clearTimeout(timer);
+    // Edits reset the 4K status (or bring a new fast frame) and cancel the
+    // preparation themselves; a running one is not started over here.
+  }, [previewSettled, fastFrameVersion, activeLayer, outputLongEdge, isExportOpen]);
 
   /**
    * Builds an export worker request for the current settings at `size`.
@@ -3598,6 +3970,7 @@ export function MountainDetailStudio({
         biomeRegionScaleKm,
         biomeEdgeNoiseScaleM,
         biomeEdgeStrength: vegetationBiomeTransitionStrength,
+        coastalBeachWidth,
         waterStageScale,
         // A river widens as it matures: each evolution step raises the bank-full stage.
         waterStageGrowthPerStep: 0.125,
@@ -3657,6 +4030,12 @@ export function MountainDetailStudio({
         showWaterDetails,
         showOceanDetails,
         oceanRippleCount,
+        coastBathymetryTerraces,
+        coastBathymetryContourOpacity,
+        oceanWatercolorGrain,
+        deepOceanWaveInkOpacity,
+        waterRiverBankHalo,
+        waterCenterSheen,
         deepOceanSwells,
         deepOceanSwellDensity,
         lakeFullDepthM,
@@ -3706,6 +4085,18 @@ export function MountainDetailStudio({
         contourOpacity,
         contourColor,
         contourIndexColor,
+        farmland: {
+          enabled: farmlandEnabled,
+          reach: farmlandReach,
+          parcelScale: farmlandParcelScale,
+          oceanSetback: farmlandOceanSetback,
+          maxSlopeDeg: farmlandMaxSlopeDeg,
+          maxElevation: farmlandMaxElevation,
+          intensity: farmlandIntensity,
+          pastureShare: farmlandPastureShare,
+          hedgerowDensity: farmlandHedgerowDensity,
+          clearForests: farmlandClearForests,
+        },
         vegetation: {
           preset: "adaptive",
           seed: vegetationSeed,
@@ -3714,6 +4105,9 @@ export function MountainDetailStudio({
           swirlStrength: vegetationSwirlStrength,
           terrainFollowing: vegetationTerrainFollowing,
         desertDunes: vegetationDesertDunes,
+        coastalDunes: vegetationCoastalDunes,
+        coastalDuneSpacingKm: vegetationCoastalDuneSpacingKm,
+        coastalDuneStrength: vegetationCoastalDuneStrength,
         desertDuneSpacingKm: vegetationDesertDuneSpacingKm,
         // Crests run across the climate wind (Terrain › Climate › Wind direction).
         desertWindFromDeg: windAzimuthDeg,
@@ -3798,23 +4192,6 @@ export function MountainDetailStudio({
     region?: { x0: number; y0: number; x1: number; y1: number },
   ) {
     if (!rawLuminance || !outputSize || isLoading) return;
-    exportActiveRef.current = true;
-    previewReleasedForExportRef.current = false;
-    cancelPreviewRefine();
-    try {
-      await runExportImage(region);
-    } finally {
-      exportActiveRef.current = false;
-      // The preview gave its memory to the export; render it again.
-      if (previewReleasedForExportRef.current) setPreviewEpoch((epoch) => epoch + 1);
-    }
-  }
-
-  async function runExportImage(
-    region?: { x0: number; y0: number; x1: number; y1: number },
-  ) {
-    if (!rawLuminance || !outputSize || isLoading) return;
-
     // 16K uses the same export path as 8K. Keep the explicit confirmation because a
     // full-camera 16K composition can require substantial pixel memory.
     if (outputLongEdge >= 16384 && !region) {
@@ -3822,6 +4199,94 @@ export function MountainDetailStudio({
         "16K export needs roughly 4× the memory and time of 8K. Continue?",
       );
       if (!confirmed) return;
+    }
+    exportActiveRef.current = true;
+    previewReleasedForExportRef.current = false;
+    stopPreviewRefineWorker();
+    try {
+      // The roads may have changed while waiting: export from the newest render.
+      if (await waitForRoads()) await exportStateRef.current?.run(region);
+    } finally {
+      exportActiveRef.current = false;
+      // The preview gave its memory to the export; analyze and render it again.
+      if (previewReleasedForExportRef.current && startPreviewWorkerRef.current) {
+        startPreviewWorkerRef.current();
+        setPreviewWorkerGeneration((generation) => generation + 1);
+      }
+    }
+  }
+
+  // What a waiting export reads: the state of the newest render.
+  const exportStateRef = useRef<{ run: typeof runExportImage; roadsReady: () => boolean } | null>(null);
+  useEffect(() => {
+    exportStateRef.current = {
+      run: runExportImage,
+      roadsReady: () => !hasStructureRoads || (
+        !isLoading
+        && !structuresEditor.roadsPending
+        && routingWaterRevisionRef.current === analysisRevisionRef.current
+        && (!previewWorkerRef.current || finishedRenderIdRef.current === renderRequestIdRef.current)
+      ),
+    };
+  });
+
+  /**
+   * Waits until every road is routed on the final terrain, water and stands.
+   * Parts exported separately only line up when they all have the same roads.
+   * Resolves false when cancelled or when the roads do not get ready.
+   */
+  async function waitForRoads(): Promise<boolean> {
+    const id = ++exportRequestIdRef.current;
+    const startedAt = Date.now();
+    let shownAt = 0;
+    // Ready twice in a row: a message may have changed state not rendered yet.
+    for (let ready = 0; ;) {
+      ready = exportStateRef.current?.roadsReady() ? ready + 1 : 0;
+      if (ready === 2) return true;
+      if (Date.now() - startedAt > EXPORT_ROADS_TIMEOUT_MS) {
+        setExportProgress(null);
+        setExportError("The roads are not ready yet. Wait for the preview to finish and export again.");
+        return false;
+      }
+      if (ready === 0 && Date.now() - shownAt > 1000) {
+        shownAt = Date.now();
+        setExportProgress({
+          type: "progress",
+          id,
+          completedTiles: 0,
+          totalTiles: 1,
+          phase: "analysis",
+          message: "Waiting for the roads to follow the final terrain…",
+          stage: "Routing roads",
+          stageStartedAt: startedAt,
+          completedStages: [],
+        });
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 100));
+      if (exportRequestIdRef.current !== id) return false;
+    }
+  }
+
+  /** Stops the preview worker with everything it holds, on this side too. */
+  function stopPreviewWorkerForExport() {
+    previewWorkerRef.current?.terminate();
+    previewWorkerRef.current = null;
+    livePreviewRef.current = { busy: false, pending: null };
+    previewRequestSentAtRef.current.clear();
+    setPreviewStatus(null);
+    // Answers that will not come any more.
+    for (const resolve of waterSnapshotResolversRef.current.values()) resolve(undefined);
+    waterSnapshotResolversRef.current.clear();
+    for (const resolve of heightmapResolversRef.current.values()) resolve(null);
+    heightmapResolversRef.current.clear();
+  }
+
+  async function runExportImage(
+    region?: { x0: number; y0: number; x1: number; y1: number },
+  ) {
+    if (!rawLuminance || !outputSize || isLoading) {
+      setExportProgress(null);
+      return;
     }
 
     let baseRequest: MountainExportRequest;
@@ -3836,6 +4301,7 @@ export function MountainDetailStudio({
       if (exportWorkerCount > 0) baseRequest.helperCount = exportWorkerCount;
     } catch (error) {
       setExportError(error instanceof Error ? error.message : String(error));
+      setExportProgress(null);
       return;
     }
 
@@ -3853,14 +4319,14 @@ export function MountainDetailStudio({
         }
       : undefined;
 
-    // A full export gets headroom from the memory the live preview holds
-    // (layer workers, GPU backends, render caches): the preview drops it now,
-    // after the request has its water snapshot, and renders again when the
-    // export ends. The helper budget is NOT raised by it: a 2 GB raise ran an
-    // 8K export out of memory (free RAM 0.44 GB), since the idle worker does
-    // not return dropped caches promptly. Region previews leave it alone.
+    // A full export gets the memory the live preview holds: its worker stops
+    // now, after the request has its water snapshot, and starts again when the
+    // export ends. Dropping its caches instead left ~3.6 GB behind, since an
+    // idle worker does not return memory promptly. The helper budget is NOT
+    // raised by it: a 2 GB raise ran an 8K export out of memory. Region
+    // previews leave the preview alone.
     if (!regionPixels && previewWorkerRef.current) {
-      previewWorkerRef.current.postMessage({ type: "releaseForExport" } satisfies MountainPreviewRequest);
+      stopPreviewWorkerForExport();
       previewReleasedForExportRef.current = true;
     }
     const request: MountainExportRequest = {
@@ -3872,19 +4338,25 @@ export function MountainDetailStudio({
     };
 
     // Each part gets a fresh worker so its memory is released before the next
-    // strip starts. Resolves true once the part's PNG has been downloaded.
+    // strip starts; the first takes the prepared one, if there is one.
+    // Resolves true once the part's PNG has been downloaded.
     const runExportPart = (
       request: MountainExportRequest,
       label: string,
     ): Promise<boolean> => new Promise((resolve) => {
     exportWorkerRef.current?.terminate();
-    const worker = new Worker(
+    const analysisKey = exportAnalysisKey(request);
+    const prepared = preparationRef.current?.key === analysisKey ? preparationRef.current : null;
+    if (!prepared) stopExportPreparation();
+    preparationRef.current = null;
+    const worker = prepared?.worker ?? new Worker(
       new URL("../rendering/mountainExport.worker.ts", import.meta.url),
       { type: "module" },
     );
     exportWorkerRef.current = worker;
     const id = ++exportRequestIdRef.current;
     request.id = id;
+    if (prepared) request.analysisKey = analysisKey;
     exportPartAbortRef.current = () => resolve(false);
     setExportProgress({
       type: "progress",
@@ -3898,12 +4370,18 @@ export function MountainDetailStudio({
       completedStages: [],
     });
     worker.onmessage = (event: MessageEvent<MountainExportWorkerResponse>) => {
-      const response = event.data;
+      let response = event.data;
+      // A preparation that is still running finishes first; show its progress.
+      if (response.type === "progress" && prepared && response.id === prepared.requestId) {
+        response = { ...response, id };
+      }
       // A terminated worker can still have a queued message. Only the worker
       // currently owned by this request may update state or trigger a file
       // download.
       if (response.type === "cancelled") {
-        if (response.id === id && exportWorkerRef.current === worker) {
+        // Not the preparation this worker was still dropping.
+        if (response.id !== id) return;
+        if (exportWorkerRef.current === worker) {
           worker.terminate();
           exportWorkerRef.current = null;
         }
@@ -3960,8 +4438,10 @@ export function MountainDetailStudio({
       }
       setExportProgress(null);
       setExportSummary(response.completedStages ?? null);
-      worker.terminate();
       if (exportWorkerRef.current === worker) exportWorkerRef.current = null;
+      // A region preview is often followed by another, or by the full export.
+      if (prepared && regionPixels) keepExportPreparation(worker, analysisKey);
+      else worker.terminate();
       resolve(true);
     };
     worker.onerror = () => {
@@ -4122,12 +4602,12 @@ export function MountainDetailStudio({
    * Typed values may leave the slider range; `limits` sets hard bounds where a value would be invalid.
    */
   const num = (label: string, value: number, onChange: (value: number) => void, min: number, max: number, step: number,
-    options: { unit?: string; key?: string; commit?: boolean; log?: boolean; power?: number; disabled?: boolean; title?: string;
+    options: { unit?: string; key?: string; defaultValue?: number; commit?: boolean; log?: boolean; power?: number; disabled?: boolean; title?: string;
       limits?: readonly [number, number] } = {}) =>
     <NumericControl key={label} label={label} value={value} onChange={onChange} min={min} max={max} step={step}
       unit={options.unit} power={options.power} disabled={options.disabled} title={options.title} limits={options.limits}
       logarithmic={options.log ?? (options.unit !== "%" && min > 0 && max / min >= 8)}
-      defaultValue={options.key ? baselineSettings[options.key] as number | undefined : undefined}
+      defaultValue={options.defaultValue ?? (options.key ? baselineSettings[options.key] as number | undefined : undefined)}
       onCommit={options.commit ? commitAnalysisControls : undefined} />;
 
 
@@ -4740,6 +5220,31 @@ export function MountainDetailStudio({
             </> : <InspectorNote>Off: sand desert uses the ground pattern flow lines.</InspectorNote>}
           </InspectorSection>
 
+          <InspectorSection title="Coastal dunes" aside={<input type="checkbox" aria-label="Draw coastal dunes" title="Draw sandy coastlines and spits with fine wind-sculpted coastal dunes and sand stipple" checked={vegetationCoastalDunes} onChange={(event) => setVegetationCoastalDunes(event.target.checked)} />}>
+            {vegetationCoastalDunes ? <>
+              <InspectorNote>Low sandy coastlines, barrier spits, and bay beaches reuse the dune pen at coastal scale.</InspectorNote>
+              {num("Beach width", coastalBeachWidth, setCoastalBeachWidth, 0.25, 2.5, 0.05, { unit: "×", key: "coastalBeachWidth", defaultValue: 1, commit: true, log: false, title: "Width of flat sandy beaches and coastal dune belts along open shores" })}
+              {num("Dune spacing", vegetationCoastalDuneSpacingKm, setVegetationCoastalDuneSpacingKm, 0.2, 3, 0.05, { unit: "km", key: "vegetationCoastalDuneSpacingKm", defaultValue: DESERT_DUNE_DEFAULTS.coastalDuneSpacingKm, log: true, title: "Distance between coastal dune crests" })}
+              {num("Dune strength", vegetationCoastalDuneStrength, setVegetationCoastalDuneStrength, 0, 1, 0.05, { unit: "%", key: "vegetationCoastalDuneStrength", defaultValue: DESERT_DUNE_DEFAULTS.coastalDuneStrength, title: "Strength of coastal dune hatching and sunlit sand relief" })}
+              <InspectorColor label="Beach sand" value={vegetationBiomeColors[11]} onChange={(color) => setVegetationBiomeColors((previous) => ({ ...previous, 11: color }))} />
+            </> : <InspectorNote>Off: sandy beaches use standard ground pattern flow lines.</InspectorNote>}
+          </InspectorSection>
+
+          <InspectorSection title="Settlement farmland" aside={<input type="checkbox" aria-label="Draw settlement farmland" title="Draw plowed patchwork fields around placed settlements on flat arable terrain" checked={farmlandEnabled} onChange={(event) => setFarmlandEnabled(event.target.checked)} />}>
+            {farmlandEnabled ? <>
+              <InspectorNote>Plowed patchwork fields, pastures, and hedgerows grow organically around placed towns on flat fertile land.</InspectorNote>
+              {num("Hinterland reach", farmlandReach, setFarmlandReach, 0.3, 2.5, 0.05, { unit: "×", key: "farmlandReach", defaultValue: FARMLAND_DEFAULTS.reach, log: false, title: "How far farmland extends around each settlement (scaled by town size)" })}
+              {num("Parcel scale", farmlandParcelScale, setFarmlandParcelScale, 0.5, 2.2, 0.05, { unit: "×", key: "farmlandParcelScale", defaultValue: FARMLAND_DEFAULTS.parcelScale, log: false, title: "Size of individual plowed field polygons" })}
+              {num("Pasture share", farmlandPastureShare, setFarmlandPastureShare, 0, 1, 0.02, { unit: "%", key: "farmlandPastureShare", defaultValue: FARMLAND_DEFAULTS.pastureShare, title: "Share of fields kept as open green pastures & hay meadows instead of plowed crops" })}
+              {num("Hedgerow trees", farmlandHedgerowDensity, setFarmlandHedgerowDensity, 0, 1, 0.02, { unit: "%", key: "farmlandHedgerowDensity", defaultValue: FARMLAND_DEFAULTS.hedgerowDensity, title: "Density of living bushes and corner trees along field borders" })}
+              {num("Ocean setback", farmlandOceanSetback, setFarmlandOceanSetback, 0, 2.5, 0.05, { unit: "×", key: "farmlandOceanSetback", defaultValue: FARMLAND_DEFAULTS.oceanSetback, log: false, title: "Saltwater coastal buffer keeping fields off beaches and spits (rivers remain arable)" })}
+              {num("Max slope", farmlandMaxSlopeDeg, setFarmlandMaxSlopeDeg, 2, 15, 0.5, { unit: "°", key: "farmlandMaxSlopeDeg", defaultValue: FARMLAND_DEFAULTS.maxSlopeDeg, log: false, title: "Maximum terrain slope for plowed fields" })}
+              {num("Max elevation", farmlandMaxElevation, setFarmlandMaxElevation, 0.08, 0.65, 0.01, { unit: "%", key: "farmlandMaxElevation", defaultValue: FARMLAND_DEFAULTS.maxElevation, title: "Maximum map elevation for arable valleys (raise to farm upland valleys)" })}
+              {num("Field strength", farmlandIntensity, setFarmlandIntensity, 0.2, 1.4, 0.05, { unit: "%", key: "farmlandIntensity", defaultValue: FARMLAND_DEFAULTS.intensity, title: "Opacity of golden parcel washes, curved furrows, and hedgerows" })}
+              <InspectorToggle label="Clear forest stands" checked={farmlandClearForests} onChange={setFarmlandClearForests} title="Carve farmland clearings out of bordering forests around settlements" />
+            </> : <InspectorNote>Off: no procedural fields are drawn around settlements.</InspectorNote>}
+          </InspectorSection>
+
           <InspectorSection title="Trees and shrubs">
             <ForestRenderControls
               settings={forestSettings}
@@ -4862,6 +5367,11 @@ export function MountainDetailStudio({
             {num("Charcoal density", waterFlowDensity, setWaterFlowDensity, 0, 2.5, 0.05, { unit: "×", key: "waterFlowDensity", disabled: !showWaterDetails })}
             {num("Charcoal opacity", waterFlowOpacity, setWaterFlowOpacity, 0, 1, 0.05, { unit: "%", key: "waterFlowOpacity", disabled: !showWaterDetails })}
             <InspectorColor label="Charcoal color" value={waterFlowColor} onChange={setWaterFlowColor} disabled={!showWaterDetails} />
+            {num("Riverbank lip", waterRiverBankHalo, setWaterRiverBankHalo, 0, 1, 0.02, { unit: "%", key: "waterRiverBankHalo", defaultValue: 0.5, disabled: !showWaterDetails, title: "Warm sandy-earth embankment halo outside inland rivers and lakes" })}
+            {num("Center water sheen", waterCenterSheen, setWaterCenterSheen, 0, 1, 0.02, { unit: "%", key: "waterCenterSheen", defaultValue: 0.44, title: "Luminous pale watercolor highlight along river centers and shallow lake rims" })}
+            {num("Bathymetry terraces", coastBathymetryTerraces, setCoastBathymetryTerraces, 0, 1, 0.02, { unit: "%", key: "coastBathymetryTerraces", defaultValue: 0.72, title: "0% smooth coastal gradient; higher values form stepped watercolor depth bands" })}
+            {num("Bathymetry contours", coastBathymetryContourOpacity, setCoastBathymetryContourOpacity, 0, 1, 0.02, { unit: "%", key: "coastBathymetryContourOpacity", defaultValue: 0.48, disabled: !showWaterDetails, title: "Opacity of hand-inked blue bathymetry depth lines offshore" })}
+            {num("Coastal bands", oceanRippleCount, (next) => setOceanRippleCount(Math.round(next)), 0, 6, 1, { key: "oceanRippleCount", defaultValue: 4, limits: [0, 8], disabled: !showWaterDetails, log: false, title: "Number of broken shoreline-hugging ripple rings (0 disables)" })}
             <InspectorFold title="Advanced line settings">
               {num("Wave stroke length", waterOutlineLength, setWaterOutlineLength, 0.2, 10, 0.05, { unit: "×", key: "waterOutlineLength", disabled: !showWaterDetails })}
               <InspectorSelect label="Outline smoothing" value={waterOutlineSmoothing} disabled={!showWaterDetails}
@@ -4870,7 +5380,6 @@ export function MountainDetailStudio({
               {num("Charcoal thickness", waterFlowThickness, setWaterFlowThickness, 0.2, 3, 0.01, { unit: "×", key: "waterFlowThickness", disabled: !showWaterDetails })}
               <InspectorSelect label="Charcoal smoothing" value={waterFlowSmoothing} disabled={!showWaterDetails}
                 options={SMOOTHING_LABELS.map((label, passes) => [passes, label] as const)} onChange={setWaterFlowSmoothing} />
-              {num("Coastal bands", oceanRippleCount, (next) => setOceanRippleCount(Math.round(next)), 1, 12, 1, { key: "oceanRippleCount", limits: [1, 12], disabled: !showWaterDetails, log: false })}
               {num("Lake full depth", lakeFullDepthM, setLakeFullDepthM, 1, 200, 1, { unit: "m", key: "lakeFullDepthM", title: "Lake depth that reaches the deep water colour" })}
             </InspectorFold>
           </InspectorSection>
@@ -4880,6 +5389,8 @@ export function MountainDetailStudio({
               {num("Density", deepOceanSwellDensity, setDeepOceanSwellDensity, 0, 1, 0.02, { unit: "%", key: "deepOceanSwellDensity", disabled: !showWaterDetails })}
               {num("Length", deepOceanWaveLength, setDeepOceanWaveLength, 0.2, 10, 0.05, { unit: "×", key: "deepOceanWaveLength", disabled: !showWaterDetails })}
               {num("Thickness", deepOceanStrokeThickness, setDeepOceanStrokeThickness, 0, 3, 0.01, { unit: "px", key: "deepOceanStrokeThickness", disabled: !showWaterDetails })}
+              {num("Wave ink opacity", deepOceanWaveInkOpacity, setDeepOceanWaveInkOpacity, 0, 1, 0.02, { unit: "%", key: "deepOceanWaveInkOpacity", defaultValue: 0.84, disabled: !showWaterDetails, title: "Dark inked wave trough strokes separated from white crest foam" })}
+              {num("Ocean wash grain", oceanWatercolorGrain, setOceanWatercolorGrain, 0, 1, 0.02, { unit: "%", key: "oceanWatercolorGrain", defaultValue: 0.78, title: "Tactile watercolor paper mottling and pigment texture across open ocean" })}
               <InspectorFold title="Advanced turbulence and shading">
                 {num("Face / trough scale", deepOceanWaveShadingScale, setDeepOceanWaveShadingScale, 0.5, 8, 0.05, { unit: "×", key: "deepOceanWaveShadingScale", disabled: !showWaterDetails })}
                 {num("Shading intensity", deepOceanWaveShadingIntensity, setDeepOceanWaveShadingIntensity, 0, 4, 0.05, { unit: "×", key: "deepOceanWaveShadingIntensity", disabled: !showWaterDetails })}

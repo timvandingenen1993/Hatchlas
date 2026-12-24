@@ -287,7 +287,7 @@ describe('road routing', () => {
     // apart (80 and 45 turns); cut through, a handful of turns remain.
     expect(turns(0)).toBeLessThanOrEqual(20);
     expect(turns(400)).toBeLessThanOrEqual(20);
-  }, 30000);
+  });
 
   it('removes more corners as straightness rises', () => {
     const dem = makeDem((x, y) => 40 * Math.sin(x / 5) * Math.cos(y / 7));

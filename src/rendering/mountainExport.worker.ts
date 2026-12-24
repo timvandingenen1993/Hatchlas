@@ -22,8 +22,6 @@ import {
   renderMountainExportTile,
   renderMountainExportTileAsync,
   getMountainExportTileDimensions,
-  getMountainExportCameraElevation,
-  getMountainExportCameraRidges,
   prepareMountainExportTile,
   prepareMountainExportTileWithSampler,
   buildExportVegetationWashGrid,
@@ -31,14 +29,26 @@ import {
   buildMountainExportPattern,
 } from "./mountainExportRenderer";
 import { compareExportSamples, ExportTileGpuSampler } from "./exportTileGpuSampler";
-import { terrainFlatShade, type MountainDetailImageData } from "./mountainDetailRenderer";
+import { MountainTileGpu } from "./mountainTileGpu";
+import { TileComputeError, type TileChainTimings } from "./tileComputeChain";
+import { TileTerrainGpu } from "./tileTerrainGpu";
+import { WaterTileGpu } from "./waterTileGpu";
+import {
+  getMountainPatternOptions,
+  terrainFlatShade,
+  vegetationFlowGeometryStageKey,
+  vegetationPropsGeometryStageKey,
+  type MountainDetailImageData,
+} from "./mountainDetailRenderer";
 import { blitTownStamps } from "../structures/townStamp";
 import { projectThroughMesh } from "../structures/viewProjection";
 import {
   prepareFullTerrainCameraProjection,
   prepareFullTerrainCameraBand,
   getCameraBandTextureTileKeys,
+  getCameraBandTextureTileKeysFromBlocks,
   processFullTerrainCameraBandWithinTextureBudget,
+  type FullTerrainCameraProjection,
   type FullTerrainCameraTextureSource,
 } from "./fullTerrainCameraRenderer";
 import {
@@ -47,15 +57,18 @@ import {
   mergeVegetationGeometry,
   type VegetationGeometry,
 } from "./vegetationRenderer";
-import type { MountainPatternOverlay } from "./mountainPatternRenderer";
+import { createMountainCrestCache, type MountainPatternOverlay } from "./mountainPatternRenderer";
 import {
   buildMountainRoughnessField,
   buildMountainSnowTransportFields,
   type MountainSnowTransportFields,
 } from "./mountainIllustrationRenderer";
-import { encodeRgbaPngRows } from "../utils/pngEncoding";
+import { encodeRgbaPngRowsInWorker } from "../utils/pngEncodingWorkerClient";
 import type { PreparedMountainExportTile } from "./mountainExportRenderer";
+import type { MountainExportTileMessage, MountainExportTileWarmMessage } from "./mountainExportTile.worker";
 import { CameraTileScheduler } from "./cameraTileScheduler";
+import { FullTerrainCameraGl } from "./fullTerrainCameraGl";
+import { ExportStageCache, sameArrayFields } from "./exportStageCache";
 import { getExportHelperMemoryBudget, readDeviceMemoryGb } from "./exportMemoryBudget";
 import { collectArrayBuffers, transferableBuffers } from "./transferables";
 import type {
@@ -89,6 +102,8 @@ import {
 } from "./mountainGpuRenderer";
 
 const cancelled = new Set<number>();
+/** The analysis and global stages of the last request with an analysisKey, kept for its next one. */
+let keptAnalysis: { key: string; dem: MountainDEMData | undefined; stages: ExportStageCache } | undefined;
 // One export worker owns one lazy GPU session. Camera exports never call this
 // backend because their synchronous texture source must remain CPU-backed.
 let mountainFieldBackend: MountainIllustrationFieldBackend | null = null;
@@ -101,6 +116,8 @@ let mountainGpuFallbackReason: string | undefined;
 let layerWorkerPool: MountainLayerWorkerPool | null = null;
 // One worker per vegetation half. Each job holds a copy of the layer fields
 // (~80 bytes per analysis cell, ~450 MB at 2400²), so both fit side by side.
+/** Longest an export waits for its vegetation workers to load before it prepares the terrain. */
+const LAYER_WORKER_START_LIMIT_MS = 1500;
 const EXPORT_LAYER_POOL_OPTIONS = { maxWorkers: 2, maxCpuBytes: 2 * 1024 * 1024 * 1024 };
 const activeCameraTileWorkerCancels = new Map<number, () => void>();
 
@@ -233,6 +250,8 @@ interface CameraTileWorkerClient {
 async function createCameraTileWorker(
   profiler: MountainProfiler | undefined,
   profileEnabled: boolean,
+  /** The tiles draw vegetation on the GPU: prepare its programs right away. */
+  warm: boolean,
   registerCancel: (cancel: () => void) => void,
   onStartFailure: (message: string) => void,
 ): Promise<CameraTileWorkerClient | undefined> {
@@ -246,10 +265,12 @@ async function createCameraTileWorker(
     onStartFailure(error instanceof Error ? error.message : String(error));
     return undefined;
   }
+  if (warm) worker.postMessage({ type: "warm" } satisfies MountainExportTileWarmMessage);
   const pending = new Map<number, PendingCameraTile>();
   let nextId = 1;
   let initialized = false;
   let failed = false;
+  let sentPropAssets: unknown;
   let resolveReady: ((client: CameraTileWorkerClient | undefined) => void) | undefined;
   const makeError = (message: string): Error => new Error(message || "Camera tile worker failed");
   const failWorker = (error: Error): void => {
@@ -277,7 +298,26 @@ async function createCameraTileWorker(
         try {
           // Transferring the tile-sized buffers avoids copying several hundred
           // MB per tile and holding the copy next to the original.
-          worker.postMessage({ type: "tile", id, prepared, profileEnabled }, transfer);
+          // The prop images are the same for every tile: a helper keeps them.
+          const { renderOptions } = prepared;
+          const propAssets = renderOptions?.vegetation?.rasterPropAssets;
+          worker.postMessage({
+            type: "tile",
+            id,
+            prepared: propAssets
+              ? {
+                  ...prepared,
+                  renderOptions: {
+                    ...renderOptions,
+                    vegetation: { ...renderOptions!.vegetation, rasterPropAssets: undefined },
+                  },
+                }
+              : prepared,
+            propAssets: propAssets === sentPropAssets ? undefined : propAssets,
+            keepsPropAssets: Boolean(propAssets),
+            profileEnabled,
+          } satisfies MountainExportTileMessage, transfer);
+          if (propAssets) sentPropAssets = propAssets;
           profiler?.recordMetric(
             "camera tile worker input dispatch",
             performance.now() - postStartedAt,
@@ -364,9 +404,14 @@ async function createCameraTileWorker(
   });
 }
 
-const CAMERA_TILE_CACHE_BUDGET_BYTES = 256 * 1024 * 1024;
-/** Camera band plans kept from tile planning for drawing (`reuseCameraBandPlans`). */
-const CAMERA_BAND_PLAN_BUDGET_BYTES = 256 * 1024 * 1024;
+// Finished camera tiles wait in a cache for the bands that sample them. It
+// holds the largest band's tiles plus those rendered ahead: a 16K band samples
+// 30 to 40 tiles, more than the least size below. A tilted view whose band
+// reaches past the most size splits that band instead, down to single rows.
+const CAMERA_TILE_CACHE_LEAST_BYTES = 256 * 1024 * 1024;
+const CAMERA_TILE_CACHE_MOST_BYTES = 1024 * 1024 * 1024;
+/** Share of the cache that tiles rendered ahead of their band may fill it to. */
+const CAMERA_TILE_LOOKAHEAD_SHARE = 0.75;
 // A cached camera tile holds RGBA, the foreground-prop RGBA layer and the
 // one-byte stand cover.
 const CAMERA_TILE_CACHE_BYTES_PER_PIXEL = 9;
@@ -388,6 +433,17 @@ const CAMERA_PREPARED_TILE_ESTIMATE_BYTES_PER_PIXEL = 200;
 // A wave frame: ~13 float and ~8 byte water fields plus the water overlay's
 // scratch, rounded up like the estimates above.
 const CAMERA_WAVE_FRAME_ESTIMATE_BYTES_PER_PIXEL = 200;
+// With the water built on the GPU a helper only paints the ocean waves over
+// that frame: the distance and its clip (5 bytes), six stroke buffers, and two
+// band blurs of three float fields (24), plus the strokes' GPU readback.
+const CAMERA_GPU_WATER_WAVES_ESTIMATE_BYTES_PER_PIXEL = 60;
+
+/** Terrains up to this size are what the helper memory budget was measured with. */
+const ORDINARY_ANALYSIS_CELLS = 8_000_000;
+/** The export's global terrain (~110) and the fields built from it, rounded up. */
+const GLOBAL_DATA_BYTES_PER_CELL = 150;
+/** Always left for the helpers: one of the largest tiles. */
+const LARGE_TERRAIN_LEAST_HELPER_BYTES = 2 * 1024 * 1024 * 1024;
 
 // A helper that gets no result within this time is given up on, and its tile
 // is rendered here instead, so a dead or starved helper cannot hang the export.
@@ -402,15 +458,36 @@ function isOutOfMemoryError(error: unknown): boolean {
     && /allocation failed|out of memory|invalid (typed )?array length/i.test(error.message);
 }
 
-function withHelperTimeout<T>(promise: Promise<T>): Promise<T> {
+function withHelperTimeout<T>(promise: Promise<T>, helper = "camera tile helper"): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(
-      () => reject(new Error("camera tile helper gave no result within " + CAMERA_HELPER_TILE_TIMEOUT_MS / 1000 + " s")),
+      () => reject(new Error(helper + " gave no result within " + CAMERA_HELPER_TILE_TIMEOUT_MS / 1000 + " s")),
       CAMERA_HELPER_TILE_TIMEOUT_MS,
     );
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * The most camera tile helpers an export may use, before the memory budget:
+ * a count chosen in the export dialog keeps one thread for the export
+ * worker; Auto uses half the threads less one. Either way at most one fewer
+ * than the tiles.
+ */
+function getCameraHelperLimits(request: MountainExportRequest, totalTiles: number): {
+  hardwareThreads: number;
+  chosenHelperCount: number | undefined;
+  upperBound: number;
+} {
+  const hardwareThreads = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 1 : 1;
+  const chosenHelperCount = request.helperCount !== undefined && Number.isFinite(request.helperCount)
+    ? Math.round(request.helperCount)
+    : undefined;
+  const upperBound = chosenHelperCount !== undefined
+    ? Math.max(0, Math.min(CAMERA_HELPER_MAX_COUNT, hardwareThreads - 1, totalTiles - 1, chosenHelperCount))
+    : Math.max(0, Math.min(CAMERA_HELPER_MAX_COUNT, Math.floor(hardwareThreads / 2) - 1, totalTiles - 1));
+  return { hardwareThreads, chosenHelperCount, upperBound };
 }
 
 /**
@@ -420,6 +497,7 @@ function withHelperTimeout<T>(promise: Promise<T>): Promise<T> {
 function estimateCameraTileHelperBytes(
   context: MountainExportGlobalContext,
   tile: MountainExportTile,
+  waterOnGpu = false,
 ): number {
   const dimensions = getMountainExportTileDimensions(context, tile);
   // A coastal tile's wave frame reaches past its terrain and carries a
@@ -434,8 +512,47 @@ function estimateCameraTileHelperBytes(
     : 0;
   return dimensions.width * dimensions.height
     * (CAMERA_TILE_SCRATCH_ESTIMATE_BYTES_PER_PIXEL + CAMERA_PREPARED_TILE_ESTIMATE_BYTES_PER_PIXEL)
-    + wavePixels * CAMERA_WAVE_FRAME_ESTIMATE_BYTES_PER_PIXEL
+    + wavePixels * (waterOnGpu
+      ? CAMERA_GPU_WATER_WAVES_ESTIMATE_BYTES_PER_PIXEL
+      : CAMERA_WAVE_FRAME_ESTIMATE_BYTES_PER_PIXEL)
     + tile.width * tile.height * 4;
+}
+
+/** Cache size for camera tiles, so that every band (or row, see above) fits. */
+function cameraTileCacheBytes(
+  projection: FullTerrainCameraProjection,
+  outputWidth: number,
+  outputHeight: number,
+  tileSize: number,
+  rowStart: number,
+  rowEnd: number,
+  bandHeight: number,
+  colStart: number,
+  colEnd: number,
+): number {
+  const tileBytes = tileSize * tileSize * CAMERA_TILE_CACHE_BYTES_PER_PIXEL;
+  const columns = Math.ceil(colEnd / tileSize) - Math.floor(colStart / tileSize);
+  const mostTiles = Math.floor(CAMERA_TILE_CACHE_MOST_BYTES / tileBytes);
+  const tilesFor = (start: number, end: number): number => {
+    const keys = getCameraBandTextureTileKeysFromBlocks(
+      projection, start, end, outputWidth, outputHeight, tileSize, colStart, colEnd,
+    );
+    if (!keys) return columns * 3;
+    if (keys.length <= mostTiles || end - start <= 1) return keys.length;
+    const middle = Math.floor((start + end) / 2);
+    return Math.max(tilesFor(start, middle), tilesFor(middle, end));
+  };
+  let largest = 0;
+  for (let y = rowStart; y < rowEnd; y += bandHeight) {
+    largest = Math.max(largest, tilesFor(y, Math.min(rowEnd, y + bandHeight)));
+  }
+  // One more row of tiles keeps the helpers busy while a band waits.
+  const withLookahead = Math.ceil((largest + columns) / CAMERA_TILE_LOOKAHEAD_SHARE) * tileBytes;
+  return Math.max(
+    CAMERA_TILE_CACHE_LEAST_BYTES,
+    largest * tileBytes,
+    Math.min(CAMERA_TILE_CACHE_MOST_BYTES, withLookahead),
+  );
 }
 
 function post(message: MountainExportWorkerResponse, transfer: Transferable[] = []): void {
@@ -629,16 +746,44 @@ async function runExport(request: MountainExportRequest): Promise<void> {
   const outputRegionWidth = colEnd - colStart;
   const columns = Math.ceil(colEnd / sourceTileSize) - Math.floor(colStart / sourceTileSize);
   const rows = Math.ceil(rowEnd / sourceTileSize) - Math.floor(rowStart / sourceTileSize);
-  const totalTiles = columns * rows;
+  // A camera export replaces this with the tiles its view needs.
+  let totalTiles = columns * rows;
+  // Tile work can outlive a cancelled pass. This worker goes on to the next
+  // pass, so whatever is left must still see itself as cancelled.
+  let ended = false;
+  let cameraGl: FullTerrainCameraGl | null = null;
   const execution = createRenderExecution(
     request.id,
-    () => cancelled.has(request.id),
+    () => ended || cancelled.has(request.id),
   );
   let completedTiles = 0;
-  // GPU field sampling for camera tiles, created on the first tile.
+  // GPU field sampling for camera tiles.
   let tileGpuSamplerPromise: Promise<ExportTileGpuSampler | null> | undefined;
+  /** The mountain and water layers of camera tiles, on the sampler's device. */
+  let mountainTileGpuPromise: Promise<MountainTileGpu | null> | undefined;
+  let waterTileGpuPromise: Promise<WaterTileGpu | null> | undefined;
+  let tileTerrainGpuPromise: Promise<TileTerrainGpu | null> | undefined;
   let tileGpuSamplerDisabled = false;
   let tileGpuSamplerFallback: string | undefined;
+  /**
+   * Creates the GPU sampler and compiles the tile chains' shaders. Camera
+   * exports call it up front: compiling takes about a second, which passes
+   * while this worker prepares the global fields.
+   */
+  const startTileGpu = (): Promise<ExportTileGpuSampler | null> => {
+    tileGpuSamplerPromise ??= ExportTileGpuSampler.create().catch((error: unknown) => {
+      tileGpuSamplerFallback = error instanceof Error ? error.message : String(error);
+      return null;
+    });
+    mountainTileGpuPromise ??= tileGpuSamplerPromise.then(sampler => sampler && MountainTileGpu.create(sampler));
+    // A failure surfaces with the first tile; never unhandled.
+    mountainTileGpuPromise.catch(() => undefined);
+    waterTileGpuPromise ??= tileGpuSamplerPromise.then(sampler => sampler && WaterTileGpu.create(sampler));
+    waterTileGpuPromise.catch(() => undefined);
+    tileTerrainGpuPromise ??= tileGpuSamplerPromise.then(sampler => sampler && TileTerrainGpu.create(sampler));
+    tileTerrainGpuPromise.catch(() => undefined);
+    return tileGpuSamplerPromise;
+  };
   let exportGpuFallback = false;
   let cpuFieldBackend: MountainIllustrationFieldBackend | null = null;
   const profileSettings = request.profile === true ? {
@@ -826,6 +971,32 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     return;
   }
 
+  // Camera tile helpers need no export context, so they start now and their
+  // module bootstrap (seconds under the dev server) overlaps the global
+  // preparation. As many start as the thread limits allow; how many are used
+  // needs the context's memory estimate (startCameraTileHelpers), and the
+  // spare ones are stopped then.
+  const prepareOnly = request.output === "prepared";
+  const cameraHelperCancels: Array<() => void> = [];
+  const warnHelperStart = (message: string): void => {
+    if (!execution.cancelled()) console.warn("[mountain export] camera tile helper could not start:", message);
+  };
+  let earlyCameraHelpers: Promise<Array<CameraTileWorkerClient | undefined>> | undefined;
+  const cameraHelperLimits = getCameraHelperLimits(request, totalTiles);
+  const warmHelpers = request.render.layer === "vegetation_patterns" && request.render.vegetation?.gpuFields !== false;
+  if (!prepareOnly && cameraEnabled && !request.debugForceSerialCameraTiles && cameraHelperLimits.upperBound > 0) {
+    activeCameraTileWorkerCancels.set(request.id, () => {
+      for (const cancel of cameraHelperCancels) cancel();
+    });
+    earlyCameraHelpers = Promise.all(Array.from({ length: cameraHelperLimits.upperBound }, () => createCameraTileWorker(
+      profiler,
+      request.profile === true,
+      warmHelpers,
+      cancel => cameraHelperCancels.push(cancel),
+      warnHelperStart,
+    )));
+  }
+
   const analysisSize = getHeightmapExportAnalysisResolution(
     request.source.width,
     request.source.height,
@@ -833,31 +1004,73 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     request.outputHeight,
     request.analysisLongEdge,
   );
-  const suppliedAnalysis = request.analysisDem?.width === analysisSize.width
-    && request.analysisDem.height === analysisSize.height
-    ? request.analysisDem
+  const kept = request.analysisKey !== undefined && keptAnalysis?.key === request.analysisKey
+    ? keptAnalysis
+    : undefined;
+  const stages = kept?.stages ?? new ExportStageCache();
+  const offeredAnalysis = request.analysisDem ?? kept?.dem;
+  const suppliedAnalysis = offeredAnalysis?.width === analysisSize.width
+    && offeredAnalysis.height === analysisSize.height
+    ? offeredAnalysis
     : undefined;
   profiler?.recordCache("export global terrain preparation", Boolean(suppliedAnalysis));
+  // The vegetation workers, and the placement helpers of their own, finish
+  // loading only while this worker is idle, and the preparation below never
+  // is. Load them now, or both halves start seconds late.
+  if (
+    request.render.layer === "vegetation_patterns" && request.render.vegetation
+    && !(stages.hasSetting("vegetation flow", vegetationFlowGeometryStageKey(request.render))
+      && stages.hasSetting("vegetation props", vegetationPropsGeometryStageKey(request.render)))
+  ) {
+    const layerBootStop = profiler?.begin("export vegetation worker start");
+    layerWorkerPool ??= new MountainLayerWorkerPool(EXPORT_LAYER_POOL_OPTIONS);
+    layerWorkerPool.warmPlacement();
+    await Promise.race([
+      layerWorkerPool.warmup().catch(() => undefined),
+      new Promise((resolve) => setTimeout(resolve, LAYER_WORKER_START_LIMIT_MS)),
+    ]);
+    layerBootStop?.();
+  }
   if (!suppliedAnalysis) beginStage("Resampling and smoothing heightmap");
   const preparedDEM = suppliedAnalysis ?? (profiler
     ? profiler.measure("export global terrain preparation", () => prepareGlobalDEM(request, profiler, beginStage))
     : prepareGlobalDEM(request, undefined, beginStage));
+  if (kept) kept.dem = preparedDEM;
   beginStage("Preparing water surfaces");
-  const suppliedWaterSurface = resampleExportWaterSurface(
+  const requestedWaterSurface = resampleExportWaterSurface(
     request.waterSurface,
     preparedDEM.width,
     preparedDEM.height,
   );
+  // Each pass brings a new copy of the viewport's water. With the same
+  // contents, the kept copy stands in for it and so do the stages built on it.
+  const previousWaterSurface = stages.get<typeof requestedWaterSurface>("water surface", []);
+  const suppliedWaterSurface = requestedWaterSurface && sameArrayFields(previousWaterSurface, requestedWaterSurface)
+    ? previousWaterSurface
+    : stages.set("water surface", [], requestedWaterSurface);
   const canReuseViewportWaterSurface = Boolean(suppliedWaterSurface);
   profiler?.recordCache("export global visual water preparation", canReuseViewportWaterSurface);
   const globalWaterStop = profiler?.begin("export global visual water preparation");
-  const reusedSiltDepth = canReuseViewportWaterSurface
+  const waterDemInputs = [preparedDEM, suppliedWaterSurface, JSON.stringify([
+    request.render.wetlandPuddleContours !== false,
+    request.render.wetlandPuddleDensity,
+    request.render.wetlandPuddleSizeMin,
+    request.render.wetlandPuddleSizeMax,
+    request.render.wetlandPuddleCoastDistance,
+    request.render.wetlandPuddleSeed,
+    request.render.riverThresholdKm2,
+    request.render.siltReachM,
+    request.render.siltTopRemoved,
+  ])];
+  const keptWaterDem = stages.get<MountainDEMData>("water terrain", waterDemInputs);
+  const reusedSiltDepth = canReuseViewportWaterSurface && !keptWaterDem
     ? buildRiverSiltDepthForDEM(preparedDEM, request.render.riverThresholdKm2, {
         reachM: request.render.siltReachM,
         topRemoved: request.render.siltTopRemoved,
       })
     : null;
-  const dem = canReuseViewportWaterSurface
+  // Every later stage is keyed on this object, so keeping it keeps them.
+  const dem: MountainDEMData = keptWaterDem ?? stages.set("water terrain", waterDemInputs, canReuseViewportWaterSurface
     ? {
         ...preparedDEM,
         siltDepth: reusedSiltDepth ?? undefined,
@@ -877,7 +1090,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         riverThresholdKm2: request.render.riverThresholdKm2,
         siltReachM: request.render.siltReachM,
         siltTopRemoved: request.render.siltTopRemoved,
-      }, profiler);
+      }, profiler));
   globalWaterStop?.();
   if (cancelled.has(request.id)) {
     finishProfile("cancelled");
@@ -899,6 +1112,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     render.ambientOcclusionStrength,
   );
   const gpuMode: MountainGpuRenderMode = render.gpuRenderMode ?? "auto";
+  if (!prepareOnly && usesMountainGpu(gpuMode) && render.fullTerrainCameraElevationDeg !== undefined) void startTileGpu();
   // The experimental compositor currently transfers a completed CPU tile;
   // keep it opt-in until regular water/vegetation fields are composed on the
   // device. Automatic export stays on the exact CPU path.
@@ -943,7 +1157,11 @@ async function runExport(request: MountainExportRequest): Promise<void> {
   let parallelVegetationPromise: Promise<
     [MountainLayerPreparationResult | null, MountainLayerPreparationResult | null]
   > | undefined;
-  if (render.layer === "vegetation_patterns" && render.vegetation) {
+  const flowInputs = [dem, vegetationFlowGeometryStageKey(render)];
+  const propsInputs = [dem, vegetationPropsGeometryStageKey(render)];
+  const keptFlow = stages.get<VegetationGeometry>("vegetation flow", flowInputs);
+  const keptProps = stages.get<VegetationGeometry>("vegetation props", propsInputs);
+  if (render.layer === "vegetation_patterns" && render.vegetation && !(keptFlow && keptProps)) {
     if (!layerWorkerPool) layerWorkerPool = new MountainLayerWorkerPool(EXPORT_LAYER_POOL_OPTIONS);
     if (layerWorkerPool.available) {
       const control = {
@@ -951,22 +1169,27 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         checkpoint: () => execution.checkpoint(true),
         profile: Boolean(profiler),
       };
-      parallelVegetationPromise = Promise.all([
-        layerWorkerPool.prepare(dem, render, control, "vegetationGeometryFlow"),
-        layerWorkerPool.prepare(dem, render, control, "vegetationGeometryProps"),
-      ]);
+      const pool = layerWorkerPool;
+      const buildFlow = () => keptFlow ? null : pool.prepare(dem, render, control, "vegetationGeometryFlow");
+      const buildProps = () => keptProps ? null : pool.prepare(dem, render, control, "vegetationGeometryProps");
+      // Preparing ahead is in no hurry: one half at a time needs less memory at once.
+      parallelVegetationPromise = prepareOnly
+        ? (async () => [await buildFlow(), await buildProps()])()
+        : Promise.all([buildFlow(), buildProps()]);
       void parallelVegetationPromise.catch(() => undefined);
     }
   }
   beginStage("Tracing river geometry");
-  const riverSplines = buildRiverSplinesForExport(dem, {
+  const riverSplines = stages.use("river splines", [
+    dem, render.riverThresholdKm2, render.waterFlowThickness, render.waterFillSmoothing,
+  ], () => buildRiverSplinesForExport(dem, {
     riverThresholdKm2: render.riverThresholdKm2,
     // River banks and coastlines use the charcoal thickness. Outline
     // thickness is reserved for ocean wave strokes.
     outlineThickness: render.waterFlowThickness,
     fillSmoothing: render.waterFillSmoothing,
     useEcologicalBiomeWater: true,
-  });
+  }));
   // The DEM ocean mask is categorical at the selected global analysis
   // resolution.
   // A short separable blur gives the export sampler a continuous shoreline
@@ -974,43 +1197,55 @@ async function runExport(request: MountainExportRequest): Promise<void> {
   // original DEM mask untouched for analysis; only export geometry uses this
   // coverage field.
   beginStage("Smoothing coastlines");
-  const rawOceanCoverage = new Float32Array(dem.isOcean.length);
-  for (let index = 0; index < rawOceanCoverage.length; index++) {
-    rawOceanCoverage[index] = dem.isOcean[index];
-  }
-  const oceanMaskCoverage = smoothFieldSeparable(
-    rawOceanCoverage,
-    dem.width,
-    dem.height,
-    1.25,
-    2,
-  );
-  const softenedOceanMask = new Uint8Array(dem.isOcean.length);
-  for (let index = 0; index < softenedOceanMask.length; index++) {
-    softenedOceanMask[index] = oceanMaskCoverage[index] >= 0.5 ? 1 : 0;
-  }
-  const oceanDistanceToCoast = buildDistanceToCoast(
-    softenedOceanMask,
-    dem.width,
-    dem.height,
-  );
-  // Same open-sea test the preview water renderer uses, scaled to this DEM.
-  const openOceanMask = extractDeepOpenOceanMask(
-    softenedOceanMask,
-    dem.isRiverChannel,
-    dem.width,
-    dem.height,
-    30 * Math.max(dem.width, dem.height) / 2048,
-  );
-  let oceanDistanceToCoastMax = 0;
-  for (const distance of oceanDistanceToCoast) {
-    if (distance < 1e5 && distance > oceanDistanceToCoastMax) {
-      oceanDistanceToCoastMax = distance;
+  const {
+    oceanMaskCoverage,
+    oceanDistanceToCoast,
+    openOceanMask,
+    oceanDistanceToCoastMax,
+  } = stages.use("ocean fields", [dem], () => {
+    const rawOceanCoverage = new Float32Array(dem.isOcean.length);
+    for (let index = 0; index < rawOceanCoverage.length; index++) {
+      rawOceanCoverage[index] = dem.isOcean[index];
     }
-  }
+    const oceanMaskCoverage = smoothFieldSeparable(
+      rawOceanCoverage,
+      dem.width,
+      dem.height,
+      1.25,
+      2,
+    );
+    const softenedOceanMask = new Uint8Array(dem.isOcean.length);
+    for (let index = 0; index < softenedOceanMask.length; index++) {
+      softenedOceanMask[index] = oceanMaskCoverage[index] >= 0.5 ? 1 : 0;
+    }
+    const oceanDistanceToCoast = buildDistanceToCoast(
+      softenedOceanMask,
+      dem.width,
+      dem.height,
+    );
+    // Same open-sea test the preview water renderer uses, scaled to this DEM.
+    const openOceanMask = extractDeepOpenOceanMask(
+      softenedOceanMask,
+      dem.isRiverChannel,
+      dem.width,
+      dem.height,
+      30 * Math.max(dem.width, dem.height) / 2048,
+    );
+    let oceanDistanceToCoastMax = 0;
+    for (const distance of oceanDistanceToCoast) {
+      if (distance < 1e5 && distance > oceanDistanceToCoastMax) {
+        oceanDistanceToCoastMax = distance;
+      }
+    }
+    return { oceanMaskCoverage, oceanDistanceToCoast, openOceanMask, oceanDistanceToCoastMax };
+  });
   vectorPreparationStop?.();
-  let globalSnowTransport: MountainSnowTransportFields | undefined;
-  if (render.layer === "vegetation_patterns" || render.fullTerrainCameraElevationDeg !== undefined) {
+  const snowInputs = [
+    dem, render.windAzimuthDeg ?? 225, render.layer === "vegetation_patterns", usesMountainGpu(gpuMode),
+  ];
+  let globalSnowTransport = stages.get<MountainSnowTransportFields>("snow transport", snowInputs);
+  if (!globalSnowTransport
+    && (render.layer === "vegetation_patterns" || render.fullTerrainCameraElevationDeg !== undefined)) {
     beginStage("Preparing wind and snow fields");
     const windAzimuthDeg = render.windAzimuthDeg ?? 225;
     if (render.layer === "vegetation_patterns") {
@@ -1070,35 +1305,80 @@ async function runExport(request: MountainExportRequest): Promise<void> {
           )
         : buildMountainSnowTransportFields(dem, windAzimuthDeg);
     }
+    stages.set("snow transport", snowInputs, globalSnowTransport);
   }
   // The mountain drawing needs only the DEM, so it is built here while the
   // vegetation halves are still running on the layer workers.
   let mountainPattern: MountainPatternOverlay | undefined;
   if (render.layer === "vegetation_patterns" || cameraEnabled) {
     beginStage("Drawing mountain ridges");
-    mountainPattern = profiler
-      ? profiler.measure("export mountain pattern", () => buildMountainExportPattern(dem, render, profiler))
-      : buildMountainExportPattern(dem, render);
+    // Kept passes detect the crests once: ridge and hatching edits only
+    // select and draw from them. A single export has nothing to reuse.
+    const crestCache = kept ? stages.use("mountain crests", [dem], createMountainCrestCache) : undefined;
+    mountainPattern = stages.use(
+      "mountain pattern",
+      [dem, JSON.stringify(getMountainPatternOptions(dem, render))],
+      () => profiler
+        ? profiler.measure("export mountain pattern", () => buildMountainExportPattern(dem, render, profiler, crestCache))
+        : buildMountainExportPattern(dem, render, undefined, crestCache),
+    );
   }
   // Like the pattern, the biome wash grid needs only the DEM: build it while
   // the vegetation halves are still running.
   const vegetationWashGrid = render.layer === "vegetation_patterns"
-    ? profiler
+    ? stages.use("biome wash grid", [
+        dem, request.outputWidth, request.outputHeight,
+        JSON.stringify([render.vegetationBiomeColors, render.vegetationBiomeTransitionStrength]),
+      ], () => profiler
       ? profiler.measure("export global biome wash grid", () => buildExportVegetationWashGrid(
           dem, oceanMaskCoverage, render, request.outputWidth, request.outputHeight))
-      : buildExportVegetationWashGrid(dem, oceanMaskCoverage, render, request.outputWidth, request.outputHeight)
+      : buildExportVegetationWashGrid(dem, oceanMaskCoverage, render, request.outputWidth, request.outputHeight))
     : undefined;
+  const vegetationWaterDistance = render.layer === "vegetation_patterns"
+    ? stages.use("vegetation water distance", [dem], () => profiler
+      ? profiler.measure("vegetation wetland image distance", () =>
+          buildWetlandImageWaterDistance(dem, profiler),
+        )
+      : buildWetlandImageWaterDistance(dem, profiler))
+    : undefined;
+  // The camera's projection needs the terrain and ridges, not the vegetation.
+  const camera = cameraEnabled ? (() => {
+    const settings = {
+      ridgePaths: mountainPattern!.cameraRidgePaths ?? mountainPattern!.paths,
+      ridgeColor: render.mountainRidgeColor ?? render.vegetation?.inkColor,
+      ridgeThicknessScale: 0.75, // user thickness is already in global path widths
+      charcoalRidges: true,
+      cameraType: render.fullTerrainCameraType ?? "orthographic",
+      elevationDeg: render.fullTerrainCameraElevationDeg,
+      fieldOfViewDeg: 35,
+      heightExaggeration:
+        (render.fullTerrainCameraHeightExaggeration ?? 1) *
+        Math.max(0.25, render.verticalExaggeration ?? 1),
+      elevationField: mountainPattern!.surfaceElevation ?? dem.elevation,
+      outputWidth: request.outputWidth,
+      outputHeight: request.outputHeight,
+      colStart,
+      colEnd,
+    };
+    // Fit and project the native DEM once. Every 128-row band reuses these
+    // packed coordinates, so band streaming only repeats raster work.
+    const projectionStop = profiler?.begin("export camera projection preparation");
+    const projection = prepareFullTerrainCameraProjection(dem, settings);
+    projectionStop?.();
+    return { settings, projection };
+  })() : undefined;
   const vegetationPreparationStop = profiler?.begin("export global vegetation preparation");
   if (render.layer === "vegetation_patterns") beginStage("Preparing vegetation geometry");
   let vegetationGeometry: VegetationGeometry | undefined;
   if (render.layer === "vegetation_patterns") {
-    let flow: VegetationGeometry | undefined;
-    let props: VegetationGeometry | undefined;
+    let flow = keptFlow;
+    let props = keptProps;
     if (parallelVegetationPromise) {
       try {
-        const results = await parallelVegetationPromise;
-        flow = results[0]?.vegetationGeometry ?? undefined;
-        props = results[1]?.vegetationGeometry ?? undefined;
+        // A worker that dies without a word must not hang the export.
+        const results = await withHelperTimeout(parallelVegetationPromise, "vegetation worker");
+        flow ??= results[0]?.vegetationGeometry ?? undefined;
+        props ??= results[1]?.vegetationGeometry ?? undefined;
         for (const prepared of results) {
           if (!prepared) continue;
           recordParallelLayerProfile(profiler, prepared.profile);
@@ -1123,6 +1403,10 @@ async function runExport(request: MountainExportRequest): Promise<void> {
           finishProfile("cancelled");
           return;
         }
+        console.warn("[mountain export] vegetation is built without its workers:", error);
+        // Free what the workers still hold before building it all here.
+        layerWorkerPool?.dispose();
+        layerWorkerPool = null;
         profiler?.setMetadata({
           parallelLayerBackend: "cpu-fallback",
           parallelLayerFallback: error instanceof Error ? error.message : String(error),
@@ -1139,22 +1423,24 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       },
       part,
     );
-    vegetationGeometry = !flow && !props
-      ? buildHere("all")
-      : mergeVegetationGeometry(flow ?? buildHere("flow"), props ?? buildHere("props"));
+    // Built in one go, the geometry serves as both halves.
+    if (!flow && !props) flow = props = buildHere("all");
+    vegetationGeometry = mergeVegetationGeometry(
+      stages.set("vegetation flow", flowInputs, flow ?? buildHere("flow")),
+      stages.set("vegetation props", propsInputs, props ?? buildHere("props")),
+    );
   }
   // The layer workers are done; their module caches would otherwise hold
   // memory the tile helpers need.
   layerWorkerPool?.dispose();
   layerWorkerPool = null;
-  const vegetationWaterDistance = render.layer === "vegetation_patterns"
-    ? profiler
-      ? profiler.measure("vegetation wetland image distance", () =>
-          buildWetlandImageWaterDistance(dem, profiler),
-        )
-      : buildWetlandImageWaterDistance(dem, profiler)
-    : undefined;
   vegetationPreparationStop?.();
+  if (prepareOnly) {
+    finishStage();
+    finishProfile(execution.cancelled() ? "cancelled" : "completed");
+    if (!execution.cancelled()) post({ type: "prepared", id: request.id });
+    return;
+  }
   let currentCameraBandNumber = 0;
   let currentCameraBandStartRow = 0;
   let currentCameraBandCount = 0;
@@ -1195,6 +1481,15 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     readDeviceMemoryGb(),
     request.helperMemoryGb,
   );
+  if (helperMemoryBudget.source !== "override") {
+    // The budget leaves room for the global data of an ordinary terrain. What
+    // a larger one takes beyond that comes out of the helpers' share.
+    const extraCells = Math.max(0, dem.width * dem.height - ORDINARY_ANALYSIS_CELLS);
+    helperMemoryBudget.bytes = Math.max(
+      Math.min(helperMemoryBudget.bytes, LARGE_TERRAIN_LEAST_HELPER_BYTES),
+      helperMemoryBudget.bytes - extraCells * GLOBAL_DATA_BYTES_PER_CELL,
+    );
+  }
   // What tiles are admitted against: the budget, or more when the export
   // dialog asks for more helpers than it fits (request.helperCount).
   let helperBudgetBytes = helperMemoryBudget.bytes;
@@ -1208,7 +1503,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       profiler?.setMetadata({ cameraTileMode: "serial", cameraTileModeReason: "diagnostic override" });
       return;
     }
-    const hardwareThreads = typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 1 : 1;
+    const { hardwareThreads, chosenHelperCount } = cameraHelperLimits;
     // This worker prepares every tile, so helpers only do the rendering. The
     // scheduler admits tiles by memory, but an idle helper still holds the
     // caches and pooled buffers of its last tile, which the budget does not
@@ -1223,18 +1518,12 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       height: Math.min(sourceTileSize, request.outputHeight - interiorY),
       halo,
     });
-    const chosenHelperCount = request.helperCount !== undefined && Number.isFinite(request.helperCount)
-      ? Math.round(request.helperCount)
-      : undefined;
     const helperCount = chosenHelperCount !== undefined
-      // A count chosen in the export dialog; one thread stays for this worker.
-      ? Math.max(0, Math.min(CAMERA_HELPER_MAX_COUNT, hardwareThreads - 1, totalTiles - 1, chosenHelperCount))
-      : Math.max(0, Math.min(
-          CAMERA_HELPER_MAX_COUNT,
-          Math.floor(hardwareThreads / 2) - 1,
-          totalTiles - 1,
+      ? cameraHelperLimits.upperBound
+      : Math.min(
+          cameraHelperLimits.upperBound,
           Math.max(1, Math.floor(helperMemoryBudget.bytes / Math.max(1, typicalTileBytes))),
-        ));
+        );
     // Room for the chosen helpers to run at once even on the largest tiles
     // (coastal ones carry a wave frame); sized by typical tiles, helpers sat
     // held for memory twice as long. The count is the user's call.
@@ -1269,27 +1558,30 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         + ")");
     }
     if (helperCount < 1) {
+      void earlyCameraHelpers?.then(helpers => helpers.forEach(helper => helper?.dispose()));
       const reason = "thread count or tile count leaves no helper";
       profiler?.setMetadata({ cameraTileMode: "serial", cameraTileModeReason: reason });
       console.warn("[mountain export] camera tiles render serially:", reason);
       return;
     }
     profiler?.setMetadata({ cameraTileMode: "parallel", cameraTileModeReason: helperCount + " helper workers" });
-    const cancels: Array<() => void> = [];
     activeCameraTileWorkerCancels.set(request.id, () => {
-      for (const cancel of cancels) cancel();
+      for (const cancel of cameraHelperCancels) cancel();
     });
     startCameraTileHelper = () => createCameraTileWorker(
       profiler,
       request.profile === true,
-      cancel => cancels.push(cancel),
-      message => console.warn("[mountain export] camera tile helper could not start:", message),
+      warmHelpers,
+      cancel => cameraHelperCancels.push(cancel),
+      warnHelperStart,
     );
     const startHelper = startCameraTileHelper;
-    cameraHelperPromise = Promise.all(
+    cameraHelperPromise = (earlyCameraHelpers ?? Promise.all(
       Array.from({ length: helperCount }, () => startHelper()),
-    ).then(helpers => {
+    )).then(helpers => {
       const started = helpers.filter((helper): helper is CameraTileWorkerClient => helper !== undefined);
+      // Helpers started early beyond the count the memory budget allows.
+      for (const spare of started.splice(helperCount)) spare.dispose();
       if (started.length < helperCount) {
         profiler?.setMetadata({
           cameraTileMode: "degraded",
@@ -1315,10 +1607,11 @@ async function runExport(request: MountainExportRequest): Promise<void> {
    * Serve camera texture samples from a bounded 1024px source-tile LRU. The
    * tile renderer still receives global coordinates and halos, so the camera
    * sees the same compositor pixels as a fully assembled source while color
-   * memory remains capped at roughly 256 MiB.
+   * memory stays within `cacheBudget`.
    */
   function createCameraTextureSource(
     helpers: CameraTileWorkerClient[],
+    cacheBudget: number,
   ): FullTerrainCameraTextureSource & {
     ensureTiles(keys: readonly string[]): Promise<void>;
     /** Renders tiles ahead of need, in order, within the cache budget. */
@@ -1327,6 +1620,8 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     retire(keys: readonly string[]): void;
     pin(keys: readonly string[]): void;
     unpin(keys: readonly string[]): void;
+    /** A tile that ensureTiles rendered, for upload to the GPU camera. */
+    tile(key: string): { tile: MountainExportTile; image: MountainDetailImageData };
     sampleField(
       x: number,
       y: number,
@@ -1355,7 +1650,6 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     let mostRecentTileX = -1;
     let mostRecentTileY = -1;
     let mostRecentImage: MountainDetailImageData | undefined;
-    const cacheBudget = CAMERA_TILE_CACHE_BUDGET_BYTES;
     if (profiler) {
       readCameraTextureCacheMetrics = () => ({
         hits: cacheHits,
@@ -1397,6 +1691,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       if (!renderedSourceTiles.has(key)) {
         renderedSourceTiles.add(key);
         completedTiles++;
+        totalTiles = Math.max(totalTiles, completedTiles);
         reportProgress("rendering");
       } else {
         repeatRenders++;
@@ -1413,7 +1708,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         if (oldestKey === undefined) {
           cache.delete(key);
           cachedBytes -= cameraTileImageBytes(image);
-          throw new Error("Pinned camera texture tiles exceeded the 256 MiB cache budget");
+          throw new Error("Pinned camera texture tiles exceeded the cache budget");
         }
         dropTile(oldestKey);
         cacheEvictions++;
@@ -1486,13 +1781,56 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     let gpuSamplingVerified = false;
     let gpuUploadRecorded = false;
     let lastSamplerTimings = { prepareMs: 0, encodeMs: 0, waitMs: 0, copyMs: 0, readbackBytes: 0, batches: 0 };
+    /**
+     * Builds one layer of each tile with a GPU chain. An error leaves that
+     * layer of this and later tiles to the helpers' CPU stage.
+     */
+    const createLayerChain = <Chain extends { timings: TileChainTimings; dispose(): void }, Input, Surface>(
+      layer: "mountain" | "water" | "terrain",
+      started: () => Promise<Chain | null> | undefined,
+      build: (chain: Chain, input: Input) => Promise<Surface>,
+    ) => {
+      let disabled = false;
+      let last: TileChainTimings = { encodeMs: 0, waitMs: 0, copyMs: 0, readbackBytes: 0 };
+      const run = async (input: Input): Promise<Surface | undefined> => {
+        try {
+          const setupStarted = performance.now();
+          const chain = await started();
+          if (!chain) return undefined;
+          profiler?.recordMetric(`gpu ${layer} layer setup wait`, performance.now() - setupStarted, "ms");
+          const surface = await build(chain, input);
+          if (profiler) {
+            const timings = { ...chain.timings };
+            profiler.recordMetric(`gpu ${layer} layer encode`, timings.encodeMs - last.encodeMs, "ms");
+            profiler.recordMetric(`gpu ${layer} layer wait`, timings.waitMs - last.waitMs, "ms");
+            profiler.recordMetric(`gpu ${layer} layer copy`, timings.copyMs - last.copyMs, "ms");
+            profiler.recordMetric(`gpu ${layer} layer readback`, timings.readbackBytes - last.readbackBytes, "bytes");
+            last = timings;
+          }
+          profiler?.setMetadata({ [`${layer}LayerBackend`]: "webgpu" });
+          return surface;
+        } catch (error) {
+          // This worker running out of memory is not a GPU fault (see below).
+          if (!(error instanceof TileComputeError) && isOutOfMemoryError(error)) throw error;
+          disabled = true;
+          void started()?.then(chain => chain?.dispose(), () => undefined);
+          const reason = error instanceof Error ? error.message : String(error);
+          console.warn(`[mountain export] GPU ${layer} layer disabled:`, reason);
+          profiler?.setMetadata({ [`${layer}LayerBackend`]: "cpu", [`${layer}LayerFallback`]: reason });
+          return undefined;
+        }
+      };
+      return () => (disabled ? undefined : run);
+    };
+    const mountainLayerChain = createLayerChain("mountain", () => mountainTileGpuPromise,
+      (chain, input: Parameters<MountainTileGpu["shade"]>[0]) => chain.shade(input));
+    const waterLayerChain = createLayerChain("water", () => waterTileGpuPromise,
+      (chain, input: Parameters<WaterTileGpu["render"]>[0]) => chain.render(input));
+    const terrainLayerChain = createLayerChain("terrain", () => tileTerrainGpuPromise,
+      (chain, input: Parameters<TileTerrainGpu["render"]>[0]) => chain.render(input));
     const prepareTileOnGpu = async (tile: MountainExportTile): Promise<PreparedMountainExportTile | undefined> => {
       if (!usesMountainGpu(gpuMode) || tileGpuSamplerDisabled) return undefined;
-      tileGpuSamplerPromise ??= ExportTileGpuSampler.create().catch((error: unknown) => {
-        tileGpuSamplerFallback = error instanceof Error ? error.message : String(error);
-        return null;
-      });
-      const sampler = await tileGpuSamplerPromise;
+      const sampler = await startTileGpu();
       if (!sampler) {
         tileGpuSamplerDisabled = true;
         profiler?.setMetadata({ tileSamplingBackend: "cpu", tileSamplingFallback: tileGpuSamplerFallback ?? "WebGPU is unavailable" });
@@ -1519,6 +1857,11 @@ async function runExport(request: MountainExportRequest): Promise<void> {
             gpuSamplingVerified = true;
           }
           return samples;
+        }, {
+          mountain: mountainLayerChain(),
+          water: waterLayerChain(),
+          // The first tile samples its fields one by one, for the check above.
+          terrain: gpuSamplingVerified ? terrainLayerChain() : undefined,
         });
         profiler?.setMetadata({ tileSamplingBackend: "webgpu" });
         // The global rasters upload once, with the first tile.
@@ -1553,6 +1896,8 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       const tile = tileFromKey(key);
       return tile.width * tile.height * CAMERA_TILE_CACHE_BYTES_PER_PIXEL;
     };
+    /** Tiles prepared with their water, so no wave frame has to be rendered on a helper. */
+    const gpuWaterTiles = new Set<string>();
     readCameraHelperIdle = () => scheduler.idleTimes();
     readCameraHelperPeakBytes = () => scheduler.peakHelperBytes();
     const scheduler = new CameraTileScheduler<PreparedMountainExportTile, CameraTileWorkerResult>({
@@ -1576,6 +1921,8 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         const prepareStarted = performance.now();
         const tile = tileFromKey(key);
         const prepared = (await prepareTileOnGpu(tile)) ?? prepareMountainExportTile(context, tile);
+        if (prepared.illustration?.water) gpuWaterTiles.add(key);
+        else gpuWaterTiles.delete(key);
         profiler?.recordMetric("camera tile prepare on coordinator", performance.now() - prepareStarted, "ms");
         const transfer = transferableBuffers(prepared, retainedBuffers);
         let transferBytes = 0;
@@ -1600,7 +1947,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         storeTile(tileFromKey(key), result.image);
       },
       isAvailable: (key) => cache.has(key),
-      helperBytes: (key) => estimateCameraTileHelperBytes(context, tileFromKey(key)),
+      helperBytes: (key) => estimateCameraTileHelperBytes(context, tileFromKey(key), gpuWaterTiles.has(key)),
       outputBytes: tileOutputBytes,
       cachedBytes: () => cachedBytes,
       helperBudgetBytes,
@@ -1610,7 +1957,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       stagingDepth: 2,
       // Headroom for the tiles a band requires, so storing them never evicts
       // a tile rendered ahead for the next bands.
-      lookaheadBudgetBytes: cacheBudget * 0.75,
+      lookaheadBudgetBytes: cacheBudget * CAMERA_TILE_LOOKAHEAD_SHARE,
       cancelled: () => execution.cancelled(),
       yieldToEvents: () => execution.checkpoint(true),
       onDispatch: (key, running, queued) => {
@@ -1697,6 +2044,10 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       },
       unpin(keys): void {
         for (const key of keys) pinnedKeys.delete(key);
+      },
+      tile(key) {
+        const tile = tileFromKey(key);
+        return { tile, image: tileAt(tile.x, tile.y) };
       },
       sampleField(x: number, y: number, output: Uint8ClampedArray, offset: number, foreground: boolean): void {
         const clampedX = Math.max(0, Math.min(request.outputWidth - 1, x));
@@ -1947,35 +2298,13 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     },
   };
   let rows: AsyncIterable<Uint8Array>;
-  if (cameraEnabled) {
+  if (camera) {
+    const { settings: cameraSettingsBase, projection: cameraProjection } = camera;
     if (cancelled.has(request.id)) {
       finishProfile("cancelled");
       return;
     }
     startCameraTileHelpers();
-    const cameraSettingsBase = {
-      ridgePaths: getMountainExportCameraRidges(context),
-      ridgeColor: render.mountainRidgeColor ?? render.vegetation?.inkColor,
-      ridgeThicknessScale: 0.75, // user thickness is already in global path widths
-      charcoalRidges: true,
-      cameraType: render.fullTerrainCameraType ?? "orthographic",
-      elevationDeg: render.fullTerrainCameraElevationDeg,
-      fieldOfViewDeg: 35,
-      heightExaggeration:
-        (render.fullTerrainCameraHeightExaggeration ?? 1) *
-        Math.max(0.25, render.verticalExaggeration ?? 1),
-      elevationField: getMountainExportCameraElevation(context),
-      outputWidth: request.outputWidth,
-      outputHeight: request.outputHeight,
-      colStart,
-      colEnd,
-    };
-    // Fit and project the native DEM once. Every 128-row band reuses these
-    // packed coordinates, so band streaming only repeats raster work.
-    beginStage("Preparing camera projection", "projecting", 0, request.outputHeight);
-    const projectionStop = profiler?.begin("export camera projection preparation");
-    const cameraProjection = prepareFullTerrainCameraProjection(dem, cameraSettingsBase);
-    projectionStop?.();
     // Towns stand upright on the draped terrain: project each anchor once.
     townPositions = townStamps.map((stamp) => projectThroughMesh(cameraProjection, stamp));
     await execution.checkpoint(true);
@@ -1991,7 +2320,17 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       finishProfile("cancelled");
       return;
     }
-    const cameraSource = createCameraTextureSource(cameraTileHelpers);
+    // Keep projection and depth memory bounded to one band. The camera band
+    // retains full-output coordinates for framing, while its color/depth
+    // buffers are local to the requested rows and can be released after PNG
+    // encoding consumes them.
+    const cameraBandHeight = Math.min(128, request.outputHeight);
+    const tileCacheBytes = cameraTileCacheBytes(
+      cameraProjection, request.outputWidth, request.outputHeight, sourceTileSize, rowStart, rowEnd, cameraBandHeight,
+      colStart, colEnd,
+    );
+    profiler?.recordMetric("camera texture tile cache", tileCacheBytes, "bytes");
+    const cameraSource = createCameraTextureSource(cameraTileHelpers, tileCacheBytes);
     const cameraForegroundSource: FullTerrainCameraTextureSource = {
       width: cameraSource.width,
       height: cameraSource.height,
@@ -2003,12 +2342,92 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       foregroundSource: cameraForegroundSource,
       ridgeCover: cameraSource.sampleStandCover.bind(cameraSource),
     };
-    // Keep projection and depth memory bounded to one band. The camera band
-    // retains full-output coordinates for framing, while its color/depth
-    // buffers are local to the requested rows and can be released after PNG
-    // encoding consumes them.
-    const cameraBandHeight = Math.min(128, request.outputHeight);
     currentCameraBandCount = Math.ceil((rowEnd - rowStart) / cameraBandHeight);
+    const cameraTileCount = Math.ceil(request.outputWidth / sourceTileSize)
+      * Math.ceil(request.outputHeight / sourceTileSize);
+    if (usesMountainGpu(gpuMode)) {
+      const setupStop = profiler?.begin("export camera GPU setup");
+      cameraGl = FullTerrainCameraGl.create({
+        dem,
+        projection: cameraProjection,
+        settings: cameraSettings,
+        tileWidth: sourceTileSize,
+        tileHeight: sourceTileSize,
+        // The tiles the source cache may pin for one band, at full size.
+        // The camera's tile map stores the layer in a byte.
+        tileCapacity: Math.min(255, cameraTileCount, Math.floor(
+          tileCacheBytes / (sourceTileSize * sourceTileSize * CAMERA_TILE_CACHE_BYTES_PER_PIXEL),
+        )),
+        maxRows: cameraBandHeight,
+        standCover: "nearest",
+      });
+      setupStop?.();
+    }
+    profiler?.setMetadata({ cameraBackend: cameraGl ? "webgl2" : "cpu" });
+    /** False when the band has to be rendered by the CPU camera. */
+    async function renderCameraRowsOnGpu(
+      rowStart: number,
+      rowEnd: number,
+      destination: Uint8ClampedArray,
+      destinationRowStart: number,
+    ): Promise<boolean> {
+      if (!cameraGl) return false;
+      const keys = getCameraBandTextureTileKeysFromBlocks(
+        cameraProjection, rowStart, rowEnd, request.outputWidth, request.outputHeight, sourceTileSize,
+        colStart, colEnd,
+      );
+      if (!keys) return false;
+      if (keys.length > cameraGl.tileCapacity) {
+        if (rowEnd - rowStart <= 1) return false;
+        const middle = Math.floor((rowStart + rowEnd) / 2);
+        return await renderCameraRowsOnGpu(rowStart, middle, destination, destinationRowStart)
+          && await renderCameraRowsOnGpu(middle, rowEnd, destination, destinationRowStart);
+      }
+      cameraSource.pin(keys);
+      try {
+        beginStage(
+          `Preparing ${keys.length} visible camera texture tiles`,
+          "rendering",
+          rowStart,
+          request.outputHeight,
+          "Visible camera texture tile preparation",
+        );
+        await cameraSource.ensureTiles(keys);
+        if (execution.cancelled()) throw new Error("Export cancelled");
+        const bandStop = profiler?.begin("export camera band on GPU");
+        const rowPixels = request.outputWidth * 4;
+        const rendered = cameraGl.renderBand(
+          rowStart,
+          rowEnd,
+          keys,
+          (key) => {
+            const { tile, image } = cameraSource.tile(key);
+            return {
+              x: tile.x,
+              y: tile.y,
+              width: image.width,
+              height: image.height,
+              data: image.data,
+              foreground: image.foregroundPropsRGBA,
+              standCover: image.standCover,
+            };
+          },
+          destination.subarray(
+            (rowStart - destinationRowStart) * rowPixels,
+            (rowEnd - destinationRowStart) * rowPixels,
+          ),
+        );
+        bandStop?.();
+        if (!rendered) {
+          cameraGl.dispose();
+          cameraGl = null;
+          profiler?.setMetadata({ cameraBackend: "cpu" });
+        }
+        return rendered;
+      } finally {
+        cameraSource.unpin(keys);
+      }
+    }
     async function renderVisibleCameraRows(
       rowStart: number,
       rowEnd: number,
@@ -2016,13 +2435,14 @@ async function runExport(request: MountainExportRequest): Promise<void> {
       destinationRowStart: number,
   ): Promise<void> {
       if (execution.cancelled()) throw new Error("Export cancelled");
+      if (await renderCameraRowsOnGpu(rowStart, rowEnd, destination, destinationRowStart)) return;
       const regionCount = await processFullTerrainCameraBandWithinTextureBudget(
         dem,
         rowStart,
         rowEnd,
         cameraSettings,
         sourceTileSize,
-        CAMERA_TILE_CACHE_BUDGET_BYTES,
+        tileCacheBytes,
         async (plan, neededTileKeys, workingSetBytes) => {
           profiler?.recordMetric("camera visible texture tiles per region", neededTileKeys.length, "tiles");
           profiler?.recordMetric("camera visible texture working set", workingSetBytes, "bytes");
@@ -2049,12 +2469,6 @@ async function runExport(request: MountainExportRequest): Promise<void> {
           }
         },
         (start, end, settings) => {
-          const planned = plannedBands.get(start);
-          if (planned && planned.depthBuffer.length === planned.width * (end - start)) {
-            plannedBands.delete(start);
-            profiler?.recordMetric("camera band plans reused", 1, "bands");
-            return planned;
-          }
           return profiler
             ? profiler.measure("export camera band rasterization", () =>
                 prepareFullTerrainCameraBand(dem, start, end, settings),
@@ -2067,47 +2481,45 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         profiler?.recordMetric("camera band subdivisions", regionCount - 1, "regions");
       }
     }
-    // Plan every band first to learn which source tiles each band samples.
-    // Tiles go to the helpers in the order the bands first need them while
-    // planning continues, instead of two or three new tiles per band once
-    // projection reaches them. Each tile is dropped after the last band that
-    // samples it, so the cache holds only the tiles around the current band
-    // plus what is rendered ahead.
+    // Learn which source tiles each band samples before drawing any band.
+    // Tiles go to the helpers in the order the bands first need them,
+    // instead of two or three new tiles per band once projection reaches
+    // them. Each tile is dropped after the last band that samples it, so the
+    // cache holds only the tiles around the current band plus what is
+    // rendered ahead. The projection's mesh block bounds give each band's
+    // tiles at once (a superset: hidden blocks count too); rasterizing every
+    // band here instead took seconds on this worker while the helpers
+    // waited for their first tiles.
     const tilesLastNeededByBand = new Map<number, string[]>();
-    /** Plans made while planning, by first row, drawn from instead of rasterizing again. */
-    const plannedBands = new Map<number, ReturnType<typeof prepareFullTerrainCameraBand>>();
-    let plannedBandBytes = 0;
     if (cameraTileHelpers.length > 0) {
       const lastBandForTile = new Map<string, number>();
       beginStage("Planning camera texture tiles", "projecting", 0, request.outputHeight);
+      const planningStop = profiler?.begin("export camera texture tile planning");
       let bandNumber = 0;
       for (let y = rowStart; y < rowEnd; y += cameraBandHeight) {
         if (execution.cancelled()) throw new Error("Export cancelled");
         bandNumber++;
-        const plan = prepareFullTerrainCameraBand(
-          dem,
+        const bandEnd = Math.min(rowEnd, y + cameraBandHeight);
+        const keys = getCameraBandTextureTileKeysFromBlocks(
+          cameraProjection,
           y,
-          Math.min(rowEnd, y + cameraBandHeight),
-          cameraSettings,
-        );
-        const keys = getCameraBandTextureTileKeys(
-          plan,
+          bandEnd,
+          request.outputWidth,
+          request.outputHeight,
+          sourceTileSize,
+          colStart,
+          colEnd,
+        ) ?? getCameraBandTextureTileKeys(
+          prepareFullTerrainCameraBand(dem, y, bandEnd, cameraSettings),
           request.outputWidth,
           request.outputHeight,
           sourceTileSize,
         );
         for (const key of keys) lastBandForTile.set(key, bandNumber);
         cameraSource.prefetch(keys);
-        if (request.reuseCameraBandPlans) {
-          const bytes = plan.depthBuffer.byteLength + plan.sampleMask.byteLength
-            + plan.sourceX.byteLength + plan.sourceY.byteLength;
-          if (plannedBandBytes + bytes <= CAMERA_BAND_PLAN_BUDGET_BYTES) {
-            plannedBands.set(y, plan);
-            plannedBandBytes += bytes;
-          }
-        }
-        await execution.checkpoint();
       }
+      planningStop?.();
+      totalTiles = lastBandForTile.size;
       profiler?.recordMetric("camera prefetch texture tiles", lastBandForTile.size, "tiles");
       for (const [key, band] of lastBandForTile) {
         const keys = tilesLastNeededByBand.get(band);
@@ -2181,7 +2593,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
   if (request.output === "pixels") {
     pixels = await collectRgbaRows(outputRegionWidth, rowEnd - rowStart, rows);
   } else {
-    blob = await encodeRgbaPngRows(
+    blob = await encodeRgbaPngRowsInWorker(
       outputRegionWidth,
       rowEnd - rowStart,
       rows,
@@ -2211,13 +2623,24 @@ async function runExport(request: MountainExportRequest): Promise<void> {
     finishProfile(cancelled.has(request.id) ? "cancelled" : "failed");
     throw error;
   } finally {
+    ended = true;
+    cameraGl?.dispose();
+    cameraGl = null;
     // Stops the helper workers on every exit path, including a failure
     // before they were awaited.
     activeCameraTileWorkerCancels.get(request.id)?.();
     activeCameraTileWorkerCancels.delete(request.id);
+    // A cancelled pass can leave its vegetation workers running.
+    layerWorkerPool?.dispose();
+    layerWorkerPool = null;
+    void mountainTileGpuPromise?.then(chain => chain?.dispose(), () => undefined);
+    void waterTileGpuPromise?.then(chain => chain?.dispose(), () => undefined);
+    void tileTerrainGpuPromise?.then(chain => chain?.dispose(), () => undefined);
     void tileGpuSamplerPromise?.then(sampler => sampler?.dispose());
   }
 }
+
+let exportQueue: Promise<void> = Promise.resolve();
 
 self.onmessage = (event: MessageEvent<MountainExportRequest | { type: "cancel"; id: number }>) => {
   const request = event.data;
@@ -2226,7 +2649,13 @@ self.onmessage = (event: MessageEvent<MountainExportRequest | { type: "cancel"; 
     activeCameraTileWorkerCancels.get(request.id)?.();
     return;
   }
-  void runExport(request)
+  if (request.analysisKey !== undefined && keptAnalysis?.key !== request.analysisKey) {
+    // Kept on arrival: later passes rely on it even if this one is cancelled.
+    keptAnalysis = { key: request.analysisKey, dem: request.analysisDem, stages: new ExportStageCache() };
+  }
+  // One at a time: a cancelled pass first runs to its next checkpoint.
+  exportQueue = exportQueue
+    .then(() => runExport(request))
     .catch((error: unknown) => {
       if (cancelled.has(request.id)) return;
       post({

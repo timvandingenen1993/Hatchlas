@@ -1,3 +1,13 @@
+/** A plain object without nested objects, so without buffers. */
+function isLeafRecord(value: object): boolean {
+  if (Object.getPrototypeOf(value) !== Object.prototype) return false;
+  for (const key in value) {
+    const entry = (value as Record<string, unknown>)[key];
+    if (entry !== null && typeof entry === "object") return false;
+  }
+  return true;
+}
+
 /**
  * Finds the ArrayBuffers reachable from a structured-clonable value, so large
  * worker payloads can be transferred instead of copied.
@@ -14,6 +24,8 @@ export function collectArrayBuffers(
     const value = stack.pop();
     if (value === null || typeof value !== "object") continue;
     if (visited.has(value)) continue;
+    // Path points: objects of plain values, too many to be worth remembering.
+    if (isLeafRecord(value)) continue;
     visited.add(value);
     if (ArrayBuffer.isView(value)) {
       if (value.buffer instanceof ArrayBuffer) into.add(value.buffer);

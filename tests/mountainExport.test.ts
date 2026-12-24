@@ -282,7 +282,7 @@ describe("true-detail mountain export primitives", () => {
     }
     expect(mismatches).toBe(0);
     expect(Array.from(full.data).some((value, index) => index % 4 !== 3 && value < 120)).toBe(true);
-  }, 20_000);
+  });
 
   it("renders camera texture tiles without a seam from the lift-free halo", () => {
     const size = 256;
@@ -361,7 +361,7 @@ describe("true-detail mountain export primitives", () => {
       if (full.data.slice(offset, offset + 4).join() !== plain) illustratedSeamPixels++;
     }
     expect(illustratedSeamPixels).toBeGreaterThan(50);
-  }, 60_000);
+  });
 
   it("keeps procedural wetland pools visible in a scaled tile", () => {
     const dem = makeDem(64, 64);

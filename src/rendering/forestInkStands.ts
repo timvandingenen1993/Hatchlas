@@ -4,9 +4,11 @@ import {
   clamp01,
   clusterLight,
   FOREST_STAND_REFERENCE_TREE_SIZE,
+  forestMaskCells,
   mulberry,
   sample,
   smoothStep,
+  type ForestMaskWindow,
   type Point,
 } from "./forestStandGeometry";
 
@@ -115,6 +117,8 @@ export interface ForestInkGeometry {
   mask: Float32Array;
   maskWidth: number;
   maskHeight: number;
+  /** The cells `mask` and `shade` hold; the whole mask when unset. */
+  maskWindow?: ForestMaskWindow;
   /** Sorted back to front: later marks paint over earlier ones. */
   marks: ForestInkMark[];
   /** Output pixel = map pixel * scale - offset (see mapForestInkGeometry). */
@@ -128,6 +132,7 @@ export interface ForestInkGeometry {
  * Re-express ink stands in another pixel space (a preview scale or an
  * export tile): output = input * scale - offset, composed with any earlier
  * mapping. Marks stay in map pixels; only those near the view are kept.
+ * With `washSoftness`, so are only the mask cells near it (see forestMaskView).
  */
 export function mapForestInkGeometry(
   geometry: ForestInkGeometry,
@@ -137,8 +142,9 @@ export function mapForestInkGeometry(
   offsetY: number,
   viewWidth: number,
   viewHeight: number,
+  washSoftness?: number,
 ): ForestInkGeometry {
-  const mapped = {
+  const mapped: ForestInkGeometry = {
     ...geometry,
     scaleX: geometry.scaleX * scaleX,
     scaleY: geometry.scaleY * scaleY,
@@ -152,7 +158,36 @@ export function mapForestInkGeometry(
   const right = (mapped.offsetX + viewWidth) / mapped.scaleX + margin;
   const bottom = (mapped.offsetY + viewHeight) / mapped.scaleY + margin;
   mapped.marks = geometry.marks.filter((mark) => mark.x >= left && mark.x <= right && mark.y >= top && mark.y <= bottom);
+  if (washSoftness === undefined) return mapped;
+  const { maskWidth, maskHeight } = geometry;
+  const window = forestMaskView(mapped, viewWidth, viewHeight, washSoftness);
+  if (window.width === maskWidth && window.height === maskHeight) return mapped;
+  const crop = (field: Float32Array) =>
+    forestMaskCells(field, geometry, window.x, window.y, window.x + window.width, window.y + window.height);
+  mapped.mask = crop(geometry.mask);
+  mapped.shade = geometry.shade && crop(geometry.shade);
+  mapped.maskWindow = window;
   return mapped;
+}
+
+/** The mask cells that can reach a `width` × `height` view, through the wash's blur as well. */
+export function forestMaskView(
+  { markSize, maskWidth, maskHeight, scaleX, scaleY, offsetX, offsetY }: ForestInkGeometry,
+  width: number,
+  height: number,
+  washSoftness: number,
+): ForestMaskWindow {
+  // The softness blurs the mask outward by less than this many cells.
+  const reach = 4 + Math.ceil(Math.max(0, washSoftness - 0.25) * 12
+    * Math.max(1, markSize * INK_WASH_TREE_SIZE_PER_MARK / FOREST_STAND_REFERENCE_TREE_SIZE)) * 4;
+  const x = Math.min(maskWidth, Math.max(0, Math.floor(offsetX / scaleX) - reach));
+  const y = Math.min(maskHeight, Math.max(0, Math.floor(offsetY / scaleY) - reach));
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(maskWidth, Math.ceil((offsetX + width) / scaleX) + reach) - x),
+    height: Math.max(0, Math.min(maskHeight, Math.ceil((offsetY + height) / scaleY) + reach) - y),
+  };
 }
 
 export interface ForestInkSettings {
@@ -334,6 +369,13 @@ function treeSide(tree: TopTree, cut: number, s: number, side: number): Point {
   };
 }
 
+const rungTables: Float64Array[] = [];
+
+/** (0..count / count) ^ 1.3: the spacing of outline points from a tip down. */
+function ladderRungs(count: number): Float64Array {
+  return rungTables[count] ??= Float64Array.from({ length: count + 1 }, (_, index) => (index / count) ** 1.3);
+}
+
 /**
  * The stroke of a mark as a polyline in map pixels. `corners` are the
  * indices the renderer keeps sharp (tips and valleys); between them it
@@ -349,18 +391,26 @@ export function inkMarkOutline(mark: ForestInkMark, steps = mark.forest === "dec
   const cut = mark.cut;
   const cos = Math.cos(mark.tilt);
   const sin = Math.sin(mark.tilt);
-  const place = (point: Point): Point => ({ x: mark.x + point.x * cos - point.y * sin, y: mark.y + point.x * sin + point.y * cos });
+  const points: Point[] = [];
+  const corners: number[] = [];
+  // Adds one side of a tree between its tip and `to` down it, downward from
+  // the step after the tip or upward from step `count - skip` to the tip.
   // Points crowd toward the tip, where the outline turns fastest.
-  const ladder = (to: number) => {
-    const count = Math.max(3, Math.round(steps * to / cut));
-    return Array.from({ length: count + 1 }, (_, index) => to * (index / count) ** 1.3);
+  const add = (tree: TopTree, to: number, side: number, downward: boolean, skip: number) => {
+    const rungs = ladderRungs(Math.max(3, Math.round(steps * to / cut)));
+    for (let rung = skip; rung < rungs.length; rung++) {
+      const point = treeSide(tree, cut, to * rungs[downward ? rung : rungs.length - 1 - rung], side);
+      const { x, y } = point;
+      point.x = mark.x + x * cos - y * sin;
+      point.y = mark.y + x * sin + y * cos;
+      points.push(point);
+    }
   };
 
   if (cut >= 1) {
     const tree = topTree(rng, 0, mark.width / 2, mark.height, mark.tip, mark.forest);
-    const points: Point[] = [];
-    for (const s of ladder(1)) points.push(place(treeSide(tree, 1, s, 1)));
-    for (const s of ladder(1).reverse().slice(1)) points.push(place(treeSide(tree, 1, s, -1)));
+    add(tree, 1, 1, true, 0);
+    add(tree, 1, -1, false, 1);
     // Some trees keep the small gap where the pen lifted before the tip.
     const gap = rng() < 0.3 ? 2 + Math.floor(rng() * 2) : 0;
     return { points: gap ? points.slice(0, points.length - gap) : points, corners: [0], closed: gap === 0 };
@@ -396,17 +446,15 @@ export function inkMarkOutline(mark: ForestInkMark, steps = mark.forest === "dec
     }
     return { sTree: cut, sNext: cut };
   });
-  const points: Point[] = [];
-  const corners: number[] = [];
-  for (const s of ladder(cut).reverse()) points.push(place(treeSide(trees[0], cut, s, -1)));
+  add(trees[0], cut, -1, false, 0);
   trees.forEach((tree, index) => {
     corners.push(points.length - 1);
     const down = index < valleys.length ? valleys[index].sTree : cut;
-    for (const s of ladder(down).slice(1)) points.push(place(treeSide(tree, cut, s, 1)));
+    add(tree, down, 1, true, 1);
     if (index < valleys.length) {
       corners.push(points.length - 1);
       const next = trees[index + 1];
-      for (const s of ladder(valleys[index].sNext).reverse().slice(1)) points.push(place(treeSide(next, cut, s, -1)));
+      add(next, valleys[index].sNext, -1, false, 1);
     }
   });
   return { points, corners, closed: false };
@@ -424,36 +472,69 @@ function roundedMask(forest: Float32Array, width: number, height: number, size: 
   return boxBlur(boxBlur(forest, width, height, Math.max(1, Math.round(3 * unit))), width, height, Math.max(1, Math.round(2 * unit)));
 }
 
-/** Chamfer distance (in cells) from every cell to the nearest cell where `inside` holds. */
-function distanceTo(mask: Float32Array, width: number, height: number, inside: (value: number) => boolean): Float32Array {
+/**
+ * Chamfer distance (in cells) from every cell to the nearest cell inside the
+ * stand (`mask` at least 0.5), or to the nearest one outside it.
+ */
+function distanceTo(mask: Float32Array, width: number, height: number, target: "inside" | "outside"): Float32Array {
   const far = width + height;
   const distance = new Float32Array(width * height);
-  for (let index = 0; index < distance.length; index++) distance[index] = inside(mask[index]) ? 0 : far;
+  const toInside = target === "inside";
+  for (let index = 0; index < distance.length; index++) distance[index] = mask[index] >= 0.5 === toInside ? 0 : far;
   const diagonal = Math.SQRT2;
   for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const above = row - width;
+    // The cell just done, as stored (single precision).
+    let done = Infinity;
     for (let x = 0; x < width; x++) {
-      const index = y * width + x;
+      const index = row + x;
       let best = distance[index];
-      if (x > 0) best = Math.min(best, distance[index - 1] + 1);
-      if (y > 0) {
-        best = Math.min(best, distance[index - width] + 1);
-        if (x > 0) best = Math.min(best, distance[index - width - 1] + diagonal);
-        if (x < width - 1) best = Math.min(best, distance[index - width + 1] + diagonal);
+      if (best > 0) {
+        if (done + 1 < best) best = done + 1;
+        if (y > 0) {
+          const straight = distance[above + x] + 1;
+          if (straight < best) best = straight;
+          if (x > 0) {
+            const slanted = distance[above + x - 1] + diagonal;
+            if (slanted < best) best = slanted;
+          }
+          if (x < width - 1) {
+            const slanted = distance[above + x + 1] + diagonal;
+            if (slanted < best) best = slanted;
+          }
+        }
+        distance[index] = best;
+        best = Math.fround(best);
       }
-      distance[index] = best;
+      done = best;
     }
   }
   for (let y = height - 1; y >= 0; y--) {
+    const row = y * width;
+    const below = row + width;
+    let done = Infinity;
     for (let x = width - 1; x >= 0; x--) {
-      const index = y * width + x;
+      const index = row + x;
       let best = distance[index];
-      if (x < width - 1) best = Math.min(best, distance[index + 1] + 1);
-      if (y < height - 1) {
-        best = Math.min(best, distance[index + width] + 1);
-        if (x < width - 1) best = Math.min(best, distance[index + width + 1] + diagonal);
-        if (x > 0) best = Math.min(best, distance[index + width - 1] + diagonal);
+      if (best > 0) {
+        if (done + 1 < best) best = done + 1;
+        if (y < height - 1) {
+          const straight = distance[below + x] + 1;
+          if (straight < best) best = straight;
+          if (x < width - 1) {
+            const slanted = distance[below + x + 1] + diagonal;
+            if (slanted < best) best = slanted;
+          }
+          if (x > 0) {
+            const slanted = distance[below + x - 1] + diagonal;
+            if (slanted < best) best = slanted;
+          }
+        }
+        distance[index] = best;
+        best = Math.fround(best);
       }
-      distance[index] = best;
+      done = best;
     }
   }
   return distance;
@@ -479,11 +560,15 @@ function traceOutlines(mask: Float32Array, width: number, height: number): Point
     else links.set(b, [a]);
   };
   for (let y = 0; y < height - 1; y++) {
+    const row = y * width;
+    // Each cell's right corners are the next cell's left ones.
+    let b = mask[row] >= level;
+    let c = mask[row + width] >= level;
     for (let x = 0; x < width - 1; x++) {
-      const a = mask[y * width + x] >= level;
-      const b = mask[y * width + x + 1] >= level;
-      const c = mask[(y + 1) * width + x + 1] >= level;
-      const d = mask[(y + 1) * width + x] >= level;
+      const a = b;
+      const d = c;
+      b = mask[row + x + 1] >= level;
+      c = mask[row + width + x + 1] >= level;
       // Most cells lie wholly inside or outside a stand: no crossing.
       if (a === b && b === c && c === d) continue;
       const top = a !== b ? horizontal(x, y) : -1;
@@ -542,16 +627,26 @@ function traceOutlines(mask: Float32Array, width: number, height: number): Point
 
 // --- placement --------------------------------------------------------------
 
+/** Cells of the mark grid kept in a flat list; tiny marks on a huge map put the rest in a map. */
+const MAX_MARK_CELLS = 4_194_304;
+
 /** Placed marks, kept in a grid so new marks can avoid them. */
 class MarkField {
   readonly marks: ForestInkMark[] = [];
-  private readonly grid = new Map<number, ForestInkMark[]>();
+  /** Marks per cell; the cells off the map sit in `outer`. */
+  private readonly grid: (ForestInkMark[] | undefined)[];
+  private readonly outer = new Map<number, ForestInkMark[]>();
   private readonly cell: number;
   private readonly cols: number;
 
-  constructor(cell: number, width: number) {
+  constructor(cell: number, width: number, height: number) {
     this.cell = cell;
     this.cols = Math.ceil(width / cell) + 4;
+    this.grid = new Array<ForestInkMark[] | undefined>(Math.min(MAX_MARK_CELLS, this.cols * (Math.ceil(height / cell) + 4))).fill(undefined);
+  }
+
+  private at(key: number): ForestInkMark[] | undefined {
+    return key >= 0 && key < this.grid.length ? this.grid[key] : this.outer.get(key);
   }
 
   private key(gx: number, gy: number): number {
@@ -564,12 +659,16 @@ class MarkField {
     const gx = Math.floor(x / this.cell);
     const gy = Math.floor(cy / this.cell);
     const reach = 2;
+    const room = (1 - overlap) ** 2;
     for (let oy = -reach; oy <= reach; oy++) {
       for (let ox = -reach; ox <= reach; ox++) {
-        for (const other of this.grid.get(this.key(gx + ox, gy + oy)) ?? []) {
+        const bucket = this.at(this.key(gx + ox, gy + oy));
+        if (!bucket) continue;
+        for (let index = 0; index < bucket.length; index++) {
+          const other = bucket[index];
           const dx = (other.x - x) / ((other.width + width) / 2);
           const dy = (other.y - other.height / 2 - cy) / ((other.height + height) / 2);
-          if (dx * dx + dy * dy < (1 - overlap) ** 2) return false;
+          if (dx * dx + dy * dy < room) return false;
         }
       }
     }
@@ -579,9 +678,10 @@ class MarkField {
   add(mark: ForestInkMark): void {
     this.marks.push(mark);
     const key = this.key(Math.floor(mark.x / this.cell), Math.floor((mark.y - mark.height / 2) / this.cell));
-    const bucket = this.grid.get(key);
+    const bucket = this.at(key);
     if (bucket) bucket.push(mark);
-    else this.grid.set(key, [mark]);
+    else if (key >= 0 && key < this.grid.length) this.grid[key] = [mark];
+    else this.outer.set(key, [mark]);
   }
 
   tryAdd(mark: ForestInkMark, overlap: number): boolean {
@@ -662,13 +762,20 @@ export function buildForestInkGeometry(input: ForestInkInput): ForestInkGeometry
   const ground = input.ground?.length === width * height ? input.ground : undefined;
   const clearing = input.clearing?.length === width * height ? input.clearing : undefined;
   /** Where the stand itself may spread: on ground, off any clearing. */
-  const standRoom = ground || clearing
-    ? input.forest.map((_, index) => (ground ? ground[index] : 1) * (clearing ? 1 - clamp01(clearing[index]) : 1))
-    : undefined;
-  const mask = roundedMask(standRoom ? input.forest.map((value, index) => value * standRoom[index]) : input.forest, width, height, size);
+  let standRoom: Float32Array | undefined;
+  let stand = input.forest;
+  if (ground || clearing) {
+    standRoom = new Float32Array(input.forest.length);
+    stand = new Float32Array(input.forest.length);
+    for (let index = 0; index < stand.length; index++) {
+      standRoom[index] = (ground ? ground[index] : 1) * (clearing ? 1 - clamp01(clearing[index]) : 1);
+      stand[index] = input.forest[index] * standRoom[index];
+    }
+  }
+  const mask = roundedMask(stand, width, height, size);
   // Rounding bleeds the stand back over a narrow river, a lake shore or a
   // silt channel; cut it off again where its room ends.
-  if (standRoom) for (let index = 0; index < mask.length; index++) mask[index] = Math.min(mask[index], standRoom[index]);
+  if (standRoom) for (let index = 0; index < mask.length; index++) if (standRoom[index] < mask[index]) mask[index] = standRoom[index];
   /**
    * True when a mark's foot (or its cut) stands on ground across its width.
    * Only the foot counts, as for placed plants: a crown on the near shore
@@ -689,7 +796,7 @@ export function buildForestInkGeometry(input: ForestInkInput): ForestInkGeometry
     groundAt(tree.x, tree.y - tree.height * 0.25) && groundAt(tree.x, tree.y - tree.height * 0.5);
   const sparse = input.sparse?.length === width * height ? input.sparse : undefined;
   const sparseAt = (x: number, y: number) => sparse ? clamp01(sample(sparse, width, height, x, y)) : 0;
-  const field = new MarkField(size, width);
+  const field = new MarkField(size, width, height);
   const lightAt = (x: number, y: number) => input.light ? sample(input.light, width, height, x, y) : 0.5;
   const lightStrength = input.lightStrength ?? 0.7;
   const inward = (point: Point): Point => {
@@ -773,7 +880,7 @@ export function buildForestInkGeometry(input: ForestInkInput): ForestInkGeometry
   const fillDensity = Math.max(0.2, settings.density);
   // Near any edge the trees show more than their tops, in the middle pen,
   // easing to short fine tops three or four trees in.
-  const inside = distanceTo(mask, width, height, (value) => value < 0.5);
+  const inside = distanceTo(mask, width, height, "outside");
   const rowStep = size * 0.72 / Math.sqrt(fillDensity);
   const rowWarp = new SimplexNoise(input.seed + 1301);
   const thinning = new SimplexNoise(input.seed + 1302);
@@ -810,7 +917,7 @@ export function buildForestInkGeometry(input: ForestInkInput): ForestInkGeometry
   }
 
   // 4. Lone trees: ovals in ones, twos and threes, more of them near the stands.
-  const outside = distanceTo(mask, width, height, (value) => value >= 0.5);
+  const outside = distanceTo(mask, width, height, "inside");
   const clumps = new SimplexNoise(input.seed + 1303);
   const suitability = input.suitability?.length === width * height ? input.suitability : undefined;
   const farSuitability = (index: number) => suitability ? clamp01(suitability[index]) : 0;

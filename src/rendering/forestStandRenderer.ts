@@ -1,11 +1,12 @@
 import { SimplexNoise } from "../core/noise";
 import type { MountainProfiler } from "./mountainProfiler";
-import { renderStandWashGl } from "./vegetationFieldGl";
+import { renderStandWashImages } from "./vegetationFieldGl";
 import {
   FOREST_STAND_REFERENCE_TREE_SIZE,
   boxBlur,
   clamp01,
   fbm,
+  forestMaskCells,
   smoothStep,
   type ForestStandGeometry,
   type Point,
@@ -51,8 +52,8 @@ export interface ForestStandWashShift {
 
 /**
  * The opaque tree fill and the stand wash of forestStandWashCells(…, true,
- * washCells, washCellStrength) on the GPU, both shifted toward `shift` when
- * given. Null when the GPU is unavailable.
+ * washCells, washCellStrength) as GPU images, both shifted toward `shift`
+ * when given. Null when the GPU is unavailable.
  */
 export function forestStandWashCellsGl(
   stands: ForestStandGeometry,
@@ -63,26 +64,18 @@ export function forestStandWashCellsGl(
   y1: number,
   washCellStrength: number,
   shift?: ForestStandWashShift,
-): { fill: Uint8ClampedArray<ArrayBuffer>; wash: Uint8ClampedArray<ArrayBuffer> } | null {
+): { fill: ImageBitmap; wash: ImageBitmap } | null {
   const width = Math.max(0, x1 - x0);
   const height = Math.max(0, y1 - y0);
   if (width === 0 || height === 0 || x0 < 0 || y0 < 0 || x1 > stands.maskWidth || y1 > stands.maskHeight) return null;
-  let shade: Float32Array | undefined;
-  if (stands.shade) {
-    shade = new Float32Array(width * height);
-    for (let y = 0; y < height; y++) {
-      const row = (y0 + y) * stands.maskWidth;
-      shade.set(stands.shade.subarray(row + x0, row + x1), y * width);
-    }
-  }
-  return renderStandWashGl({
+  return renderStandWashImages({
     ...forestStandWashSetup(stands, paint, x0, y0, x1, y1),
     x0,
     y0,
     width,
     height,
     seed: stands.seed,
-    shade,
+    shade: stands.shade && forestMaskCells(stands.shade, stands, x0, y0, x1, y1),
     lightStrength: paint.lightStrength,
     washStrength: paint.washStrength,
     washCellStrength,
@@ -135,10 +128,7 @@ export function forestStandWashSetup(
   const my1 = Math.min(maskHeight, y1 + extraBlur);
   const mw = mx1 - mx0;
   const mh = my1 - my0;
-  let local: Float32Array = new Float32Array(Math.max(0, mw * mh));
-  for (let y = 0; y < mh; y++) {
-    local.set(stands.mask.subarray((my0 + y) * maskWidth + mx0, (my0 + y) * maskWidth + mx1), y * mw);
-  }
+  let local = forestMaskCells(stands.mask, stands, mx0, my0, mx1, my1);
   if (extraBlur > 0 && mw > 0 && mh > 0) local = boxBlur(local, mw, mh, extraBlur);
   const edgeSpan = 0.1 + paint.washSoftness * 1.6;
   const wash = hexToRgb(paint.washColor);
@@ -188,6 +178,7 @@ export function forestStandWashCells(
   } = forestStandWashSetup(stands, paint, x0, y0, x1, y1);
   const mottle = new SimplexNoise(stands.seed + 505);
   const blooms = new SimplexNoise(stands.seed + 515);
+  const shades = stands.shade && forestMaskCells(stands.shade, stands, x0, y0, x1, y1);
   for (let y = y0; y < y1; y++) {
     if (y < 0 || y >= maskHeight) continue;
     for (let x = x0; x < x1; x++) {
@@ -203,7 +194,7 @@ export function forestStandWashCells(
       const dark = smoothStep(0.1, 0.1 + bloomEdge, bloom) * 0.22 * variation;
       const pale = smoothStep(-0.2, -0.2 - bloomEdge, bloom) * 0.2 * variation;
       const warmMix = Math.min(1, smoothStep(0.2, 0.2 + bloomEdge * 2, blooms.noise2D(nx / 60 + 90, ny / 60)) * 0.5 * variation);
-      const shade = stands.shade?.[y * maskWidth + x] ?? 0.5;
+      const shade = shades?.[(y - y0) * width + (x - x0)] ?? 0.5;
       // Cluster tone scales the whole wash value, exactly as it scales the trees.
       const light = lightTone(shade, paint.lightStrength) * (0.93 + n * 0.2 * variation - dark + pale);
       const offset = ((y - y0) * width + (x - x0)) * 4;

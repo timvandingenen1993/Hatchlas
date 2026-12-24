@@ -239,15 +239,17 @@ export const TOWN_SYMBOLS: readonly TownSymbol[] = ["icon", "dot"];
 
 /** Map-wide town label appearance. */
 export interface TownStyle {
-  /** Draw each town's own icon, or a plain black dot with a white outline. */
+  /** Draw each town's own icon, or a plain white dot with a black outline. */
   symbol: TownSymbol;
   /** Halo traced around the icon's silhouette; width and blur in 2048px frame pixels. 0 width and blur remove it. */
   iconHaloColor: string;
   iconHaloWidth: number;
   iconHaloBlur: number;
   iconHaloOpacity: number;
-  /** White ring around the dot symbol, in 2048px frame pixels. */
+  /** Black ring around the dot symbol, in 2048px frame pixels. */
   dotOutlineWidth: number;
+  /** Dot diameter as a multiple of the default, which follows the settlement size. */
+  dotScale: number;
   font: TownFont;
   bold: boolean;
   textColor: string;
@@ -272,6 +274,7 @@ export const DEFAULT_TOWN_STYLE: TownStyle = {
   iconHaloBlur: 0,
   iconHaloOpacity: 1,
   dotOutlineWidth: 2,
+  dotScale: 1,
   font: "serif",
   bold: true,
   textColor: "#2b2a26",
@@ -318,9 +321,17 @@ export interface RoadRenderPath {
   bridges: RouteCrossing[];
 }
 
+/** Settlement footprint handed to the renderer for surrounding farmland. */
+export interface FarmlandSettlement {
+  u: number;
+  v: number;
+  size: number;
+}
+
 export interface StructureRenderOptions {
   roads: RoadRenderPath[];
   style: RoadStyle;
+  towns?: readonly FarmlandSettlement[];
 }
 
 export function createStructureId(prefix: string): string {

@@ -2,7 +2,19 @@
  * Renders the mountain DEM into layered output (terrain, water, vegetation) with a staged cache.
  */
 import { MIN_POSITIVE_SCALE } from "../config/inspectorBounds";
-import { DESERT_DUNE_BIOME_ID, desertDuneSignature, isDesertDunePixel, resolveDesertDuneOptions, shadeDuneSand } from "./desertDunes";
+import {
+  DESERT_DUNE_BIOME_ID,
+  SANDY_BEACH_BIOME_ID,
+  desertDuneSignature,
+  isAnyDunePixel,
+  resolveDesertDuneOptions,
+  shadeDuneSand,
+} from "./desertDunes";
+import {
+  resolveFarmlandOptions,
+  type FarmlandOptions,
+  type ResolvedFarmlandOptions,
+} from "./farmland";
 import { biomeEdgeNoise, DEFAULT_BIOME_EDGE_NOISE_SCALE_M } from "../terrain/biomeEdgeNoise";
 import type { MountainDEMData } from '../terrain/mountainBaseDEM';
 import {
@@ -57,14 +69,24 @@ import {
   type FullTerrainCameraTextureSource,
   type FullTerrainCameraType,
 } from './fullTerrainCameraRenderer';
+import { drawLiveCameraGl, renderFullTerrainCameraGl } from './fullTerrainCameraGl';
 import { sampleScalarField } from './cartographicStrokeRenderer';
 import type { MountainProfiler } from './mountainProfiler';
-import { rasterizeRoadLayer, roadPropClearanceAt, type RoadLayer } from './roadRenderer';
+import { blendRoadPixel, rasterizeRoadLayer, roadPropClearanceAt, roadPropClearanceMask, type RoadLayer } from './roadRenderer';
 import type { StructureRenderOptions } from '../structures/types';
 import type { MountainGpuRenderMode } from './mountainGpuRenderer';
 import { forestRenderSettingsSignature } from './forestCanvasRenderer';
 import { mixPaintChannel } from './forestInkRenderer';
-import { composeVegetationLayerGl } from './mountainCompositeGl';
+import {
+  beginCompositeFrameGl,
+  composeVegetationLayerGl,
+  CompositeFrameError,
+  drawFrameTerrainGl,
+  drawLiveCompositeGl,
+  type VegetationCompositeGlInput,
+  type VegetationCompositeGlResult,
+} from './mountainCompositeGl';
+import { deriveLocalTerrain, localTerrainLight } from './localTerrain';
 import {
   getMountainIllustrationFieldDependencySignature,
   isMountainIllustrationPreparedFieldsCompatible,
@@ -225,6 +247,18 @@ export interface MountainRenderOptions {
   /** Bilinear ocean coverage sampled from the global export mask. */
   oceanMaskCoverageOverride?: Float32Array;
   oceanRippleCount?: number;
+  /** 0 to 1: strength of stepped coastal bathymetry terraces vs smooth wash. */
+  coastBathymetryTerraces?: number;
+  /** 0 to 1: opacity of hand-inked coastal bathymetry depth contour lines. */
+  coastBathymetryContourOpacity?: number;
+  /** 0 to 1: watercolor paper mottling & pigment grain across open ocean water. */
+  oceanWatercolorGrain?: number;
+  /** 0 to 1: dark ink opacity on deep-ocean wave troughs. */
+  deepOceanWaveInkOpacity?: number;
+  /** 0 to 1: warm sandy outer riverbank halo along inland rivers & lakes. */
+  waterRiverBankHalo?: number;
+  /** 0 to 1: luminous pale center watercolor highlight on inland rivers & lakes. */
+  waterCenterSheen?: number;
   /** Legacy ocean-wave density control retained for saved/export compatibility. */
   oceanRippleDensity?: number;
   /** @deprecated Ocean wave width follows waterOutlineThickness. */
@@ -315,8 +349,10 @@ export interface MountainRenderOptions {
   textureCoordinateDomainHeight?: number;
   /** Precomputed mountain illustration pixels for tiled export compositing. */
   mountainIllustrationRGBA?: Uint8ClampedArray;
-  /** User roads, already routed, drawn on top of the composited map. */
+  /** User roads and settlements handed to the compositor. */
   structures?: StructureRenderOptions;
+  /** Tunable procedural farmland parameters around settlements. */
+  farmland?: FarmlandOptions;
   /** Ink coverage (0..255) of `mountainIllustrationRGBA`; washes stay off it. */
   mountainIllustrationInkAlpha?: Uint8Array;
   /**
@@ -397,7 +433,30 @@ export interface MountainRenderStageCache {
   vegetationWashFieldKey?: string;
   vegetationWashFieldDem?: MountainDEMData;
   vegetationWashField?: VegetationWashField;
+  /** The illustration's key without the ink colors, which only its flat `rgba` holds. */
+  mountainIllustrationShapeKey?: string;
+  /** Composition inputs of the last frame kept for live frames, by name. */
+  liveInputs?: Map<string, { dependencies: readonly unknown[]; value: unknown }>;
   stats: MountainRenderStageStats;
+}
+
+/** `build()`, or the value kept from a frame with the same dependencies. */
+function keepLiveInput<T>(
+  cache: MountainRenderStageCache | undefined,
+  name: string,
+  reuse: boolean,
+  dependencies: readonly unknown[],
+  build: () => T,
+): T {
+  if (!cache) return build();
+  const kept = cache.liveInputs?.get(name);
+  if (reuse && kept && kept.dependencies.length === dependencies.length
+    && kept.dependencies.every((value, index) => Object.is(value, dependencies[index]))) {
+    return kept.value as T;
+  }
+  const value = build();
+  (cache.liveInputs ??= new Map()).set(name, { dependencies, value });
+  return value;
 }
 
 export function createMountainRenderStageCache(): MountainRenderStageCache {
@@ -462,7 +521,30 @@ export type MountainDetailImageData = ImageData & {
 export interface MountainDetailRenderControl {
   /** Leave the prepared mountain illustration for a following GPU layer pass. */
   omitMountainIllustration?: boolean;
+  /**
+   * Keep the vegetation layers and the terrain shading on the GPU up to the
+   * finished pixels. A DEM without hillshade is shaded there from its
+   * elevation, or on the CPU when the GPU can't compose the frame. Uncached
+   * renders only.
+   */
+  gpuFrame?: boolean;
+  /** Return only the composition window when the GPU composes the frame. */
+  cropToWindow?: boolean;
+  /** Keep what renderMountainDetailLive needs to redraw this frame. Cached renders only. */
+  keepForLive?: boolean;
 }
+
+/** A live preview frame at the render DEM's size, still on the GPU unless roads were painted on it. */
+export interface LiveDetailFrame {
+  width: number;
+  height: number;
+  image?: WebGLTexture;
+  pixels?: Uint8ClampedArray<ArrayBuffer>;
+  cameraProjection?: FullTerrainCameraProjection;
+}
+
+/** The settings of a live frame need a stage that is not cached. */
+class LiveFrameUnavailable extends Error {}
 
 export function waterPaintStageKey(
   options: MountainRenderOptions,
@@ -483,6 +565,9 @@ export function waterPaintStageKey(
     options.waterFlowSmoothing,
     options.waterFlowOpacity,
     options.oceanRippleCount,
+    options.coastBathymetryTerraces,
+    options.coastBathymetryContourOpacity,
+    options.oceanWatercolorGrain,
     options.deepOceanSwells,
     options.deepOceanSwellDensity,
     options.lakeFullDepthM,
@@ -719,21 +804,9 @@ export interface MountainWaterStageInputs {
   paintKey: string;
 }
 
-export function buildMountainWaterStageInputs(
-  dem: MountainDEMData,
-  options: MountainRenderOptions,
-): MountainWaterStageInputs {
-  const isPureHeightmapLayer = options.layer === 'raw_heightmap'
-    || options.layer === 'eroded_heightmap';
-  const hasOcean = Boolean(dem.isOcean && dem.isOcean.some((v) => v === 1));
-  const hasWetland = Boolean(
-    dem.wetlandPoolMask?.some((value) => value === 1)
-      || dem.biomeType?.some((value) => value === 7),
-  );
-  const shouldBuildWater = (
-    options.showRivers || hasOcean || hasWetland
-  ) && (!isPureHeightmapLayer || options.showHeightmapWater === true);
-  const waterOptions: WaterRendererOptions = {
+/** The water renderer's options out of a layer's render options. */
+export function mountainWaterOptions(options: MountainRenderOptions): WaterRendererOptions {
+  return {
     gpuWaves: options.gpuRenderMode !== 'cpuExact',
     riverThresholdKm2: options.riverThresholdKm2,
     useEcologicalBiomeWater: true,
@@ -764,6 +837,9 @@ export function buildMountainWaterStageInputs(
     oceanDistanceNormalizationMax: options.oceanDistanceNormalizationMax,
     oceanMaskCoverageOverride: options.oceanMaskCoverageOverride,
     oceanRippleCount: options.oceanRippleCount,
+    coastBathymetryTerraces: options.coastBathymetryTerraces,
+    coastBathymetryContourOpacity: options.coastBathymetryContourOpacity,
+    oceanWatercolorGrain: options.oceanWatercolorGrain,
     deepOceanSwells: options.deepOceanSwells,
     deepOceanSwellDensity: options.deepOceanSwellDensity,
     lakeFullDepthM: options.lakeFullDepthM,
@@ -786,10 +862,26 @@ export function buildMountainWaterStageInputs(
     wetlandPuddleCoordinateDomainWidth: options.wetlandPuddleCoordinateDomainWidth,
     wetlandPuddleCoordinateDomainHeight: options.wetlandPuddleCoordinateDomainHeight,
   };
+}
+
+export function buildMountainWaterStageInputs(
+  dem: MountainDEMData,
+  options: MountainRenderOptions,
+): MountainWaterStageInputs {
+  const isPureHeightmapLayer = options.layer === 'raw_heightmap'
+    || options.layer === 'eroded_heightmap';
+  const hasOcean = Boolean(dem.isOcean && dem.isOcean.some((v) => v === 1));
+  const hasWetland = Boolean(
+    dem.wetlandPoolMask?.some((value) => value === 1)
+      || dem.biomeType?.some((value) => value === 7),
+  );
+  const shouldBuildWater = (
+    options.showRivers || hasOcean || hasWetland
+  ) && (!isPureHeightmapLayer || options.showHeightmapWater === true);
   const geometryKey = shouldBuildWater ? waterGeometryStageKey(options) : 'none';
   return {
     shouldBuildWater,
-    options: waterOptions,
+    options: mountainWaterOptions(options),
     geometryKey,
     paintKey: shouldBuildWater ? waterPaintStageKey(options, geometryKey) : 'none',
   };
@@ -834,6 +926,42 @@ function mixRGB(a: RGB, b: RGB, amount: number): RGB {
   ];
 }
 
+/** Adds the user's roads to the camera's foreground layer, clearing props off their corridor. */
+function paintRoadForeground(foreground: Uint8ClampedArray, roadLayer: RoadLayer, roadShade?: Float32Array): void {
+  // Clear props off the road corridor, then paint the road itself here.
+  // The camera composites this layer after its ridge ink, so roads stay
+  // above the mountain lines while still hiding behind nearer terrain.
+  let shade = 1;
+  const over = (offset: number, color: readonly number[], sourceAlpha: number) => {
+    const destinationAlpha = foreground[offset + 3] / 255;
+    const outputAlpha = sourceAlpha + destinationAlpha * (1 - sourceAlpha);
+    if (outputAlpha <= 0) return;
+    for (let channel = 0; channel < 3; channel++) {
+      foreground[offset + channel] = Math.round(
+        (color[channel] * shade * sourceAlpha + foreground[offset + channel] * destinationAlpha * (1 - sourceAlpha)) / outputAlpha,
+      );
+    }
+    foreground[offset + 3] = Math.round(outputAlpha * 255);
+  };
+  for (let index = 0; index * 4 < foreground.length; index++) {
+    const coverage = roadPropClearanceAt(roadLayer, index);
+    const shadow = (roadLayer.shadow?.alpha[index] ?? 0) / 255 * roadLayer.opacity;
+    if (coverage <= 0 && shadow <= 0) continue;
+    const offset = index * 4;
+    shade = roadShade?.[index] ?? 1;
+    foreground[offset + 3] = Math.round(foreground[offset + 3] * (1 - coverage));
+    if (shadow > 0 && roadLayer.shadow) over(offset, roadLayer.shadow.colors[roadLayer.shadow.colorIndex[index]], shadow);
+    const outline = (roadLayer.outline?.[index] ?? 0) / 255 * roadLayer.opacity;
+    if (outline > 0) over(offset, roadLayer.outlineColors[roadLayer.outlineColorIndex![index]], outline);
+    const ink = roadLayer.ink[index] / 255 * roadLayer.opacity;
+    if (ink > 0) over(offset, roadLayer.inkColors[roadLayer.inkColorIndex[index]] ?? roadLayer.inkColors[0], ink);
+    const fill = roadLayer.fill[index] / 255 * roadLayer.opacity;
+    if (fill > 0) over(offset, roadLayer.bridgeColor, fill);
+    const bridgeOutline = (roadLayer.bridgeOutline?.[index] ?? 0) / 255 * roadLayer.opacity;
+    if (bridgeOutline > 0) over(offset, roadLayer.bridgeOutlineColor, bridgeOutline);
+  }
+}
+
 function createForegroundPropRGBA(
   overlay: VegetationOverlay | null,
   width: number,
@@ -842,6 +970,7 @@ function createForegroundPropRGBA(
   terrainShade?: Float32Array,
   roadLayer?: RoadLayer | null,
   roadShade?: Float32Array,
+  farmClearMask?: Float32Array,
 ): Uint8ClampedArray | undefined {
   const rasterPixels = overlay?.rasterPropRGBA;
   const charcoalAlpha = overlay?.rasterPropCharcoalAlpha;
@@ -849,6 +978,12 @@ function createForegroundPropRGBA(
   const total = width * height;
   const foreground = new Uint8ClampedArray(total * 4);
   if (rasterPixels) foreground.set(rasterPixels);
+  if (rasterPixels && farmClearMask) {
+    for (let index = 0; index < total; index++) {
+      const clear = farmClearMask[index];
+      if (clear < 1) foreground[index * 4 + 3] = Math.round(foreground[index * 4 + 3] * clear);
+    }
+  }
   const standShare = overlay?.rasterPropStandShare;
   if (rasterPixels && terrainShade) {
     for (let index = 0; index < total; index++) {
@@ -862,7 +997,7 @@ function createForegroundPropRGBA(
   }
   if (charcoalAlpha) {
     for (let index = 0; index < total; index++) {
-      const sourceAlpha = charcoalAlpha[index] / 255;
+      const sourceAlpha = (charcoalAlpha[index] / 255) * (farmClearMask ? farmClearMask[index] : 1);
       if (sourceAlpha <= 0) continue;
       const offset = index * 4;
       const destinationAlpha = foreground[offset + 3] / 255;
@@ -883,40 +1018,7 @@ function createForegroundPropRGBA(
       foreground[offset + 3] = Math.round(outputAlpha * 255);
     }
   }
-  if (roadLayer) {
-    // Clear props off the road corridor, then paint the road itself here.
-    // The camera composites this layer after its ridge ink, so roads stay
-    // above the mountain lines while still hiding behind nearer terrain.
-    let shade = 1;
-    const over = (offset: number, color: readonly number[], sourceAlpha: number) => {
-      const destinationAlpha = foreground[offset + 3] / 255;
-      const outputAlpha = sourceAlpha + destinationAlpha * (1 - sourceAlpha);
-      if (outputAlpha <= 0) return;
-      for (let channel = 0; channel < 3; channel++) {
-        foreground[offset + channel] = Math.round(
-          (color[channel] * shade * sourceAlpha + foreground[offset + channel] * destinationAlpha * (1 - sourceAlpha)) / outputAlpha,
-        );
-      }
-      foreground[offset + 3] = Math.round(outputAlpha * 255);
-    };
-    for (let index = 0; index < total; index++) {
-      const coverage = roadPropClearanceAt(roadLayer, index);
-      const shadow = (roadLayer.shadow?.alpha[index] ?? 0) / 255 * roadLayer.opacity;
-      if (coverage <= 0 && shadow <= 0) continue;
-      const offset = index * 4;
-      shade = roadShade?.[index] ?? 1;
-      foreground[offset + 3] = Math.round(foreground[offset + 3] * (1 - coverage));
-      if (shadow > 0 && roadLayer.shadow) over(offset, roadLayer.shadow.colors[roadLayer.shadow.colorIndex[index]], shadow);
-      const outline = (roadLayer.outline?.[index] ?? 0) / 255 * roadLayer.opacity;
-      if (outline > 0) over(offset, roadLayer.outlineColors[roadLayer.outlineColorIndex![index]], outline);
-      const ink = roadLayer.ink[index] / 255 * roadLayer.opacity;
-      if (ink > 0) over(offset, roadLayer.inkColors[roadLayer.inkColorIndex[index]] ?? roadLayer.inkColors[0], ink);
-      const fill = roadLayer.fill[index] / 255 * roadLayer.opacity;
-      if (fill > 0) over(offset, roadLayer.bridgeColor, fill);
-      const bridgeOutline = (roadLayer.bridgeOutline?.[index] ?? 0) / 255 * roadLayer.opacity;
-      if (bridgeOutline > 0) over(offset, roadLayer.bridgeOutlineColor, bridgeOutline);
-    }
-  }
+  if (roadLayer) paintRoadForeground(foreground, roadLayer, roadShade);
   return foreground;
 }
 
@@ -987,12 +1089,12 @@ export function resolveMountainBiomeWashColors(
   return colors;
 }
 
-/** Sand Desert & Dunes (15) and Rocky Desert & Hamada (16). */
-function isAridBiome(biomeId: number): boolean {
-  return biomeId === 15 || biomeId === 16;
+/** Sand Desert & Dunes (15), Rocky Desert & Hamada (16), and coastal dune beaches (11). */
+function isAridInkBiome(biomeId: number, coastalDunes: boolean): boolean {
+  return biomeId === 15 || biomeId === 16 || (coastalDunes && biomeId === SANDY_BEACH_BIOME_ID);
 }
 
-function getVegetationWashRGB(
+export function getVegetationWashRGB(
   biomeId: number,
   colors: Readonly<Record<number, RGB>> = MOUNTAIN_BIOME_WASH_COLORS,
 ): RGB {
@@ -1577,6 +1679,416 @@ function getAspectRGB(aspectDeg: number): [number, number, number] {
   return [r, g, b];
 }
 
+function farmHash(x: number, y: number): number {
+  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
+  return s - Math.floor(s);
+}
+
+function farmValueNoise(x: number, y: number): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = farmHash(ix, iy);
+  const b = farmHash(ix + 1, iy);
+  const c = farmHash(ix, iy + 1);
+  const d = farmHash(ix + 1, iy + 1);
+  return (a * (1 - ux) + b * ux) * (1 - uy) + (c * (1 - ux) + d * ux) * uy;
+}
+
+function smoothStepJs(e0: number, e1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
+  return t * t * (3 - 2 * t);
+}
+
+function computeOceanClearCPU(
+  isOcean: Uint8Array,
+  width: number,
+  height: number,
+  px: number,
+  py: number,
+  domainScale: number,
+  oceanSetback: number,
+): number {
+  if (oceanSetback <= 0.001) return 1;
+  const oceanAt = (x: number, y: number): boolean => {
+    const cx = x < 0 ? 0 : x >= width ? width - 1 : x;
+    const cy = y < 0 ? 0 : y >= height ? height - 1 : y;
+    return isOcean[cy * width + cx] > 0;
+  };
+  const r0 = Math.max(1, Math.floor(4.5 * oceanSetback * domainScale + 0.5));
+  if (
+    oceanAt(px + r0, py) || oceanAt(px - r0, py) ||
+    oceanAt(px, py + r0) || oceanAt(px, py - r0)
+  ) {
+    return 0;
+  }
+  const r1 = Math.max(2, Math.floor(9.5 * oceanSetback * domainScale + 0.5));
+  const r1d = Math.max(1, Math.floor(6.7 * oceanSetback * domainScale + 0.5));
+  if (
+    oceanAt(px + r1, py) || oceanAt(px - r1, py) ||
+    oceanAt(px, py + r1) || oceanAt(px, py - r1) ||
+    oceanAt(px + r1d, py + r1d) || oceanAt(px - r1d, py + r1d) ||
+    oceanAt(px + r1d, py - r1d) || oceanAt(px - r1d, py - r1d)
+  ) {
+    return 0;
+  }
+  const r2 = Math.max(3, Math.floor(16.5 * oceanSetback * domainScale + 0.5));
+  const r2d = Math.max(2, Math.floor(11.7 * oceanSetback * domainScale + 0.5));
+  let outerHits = 0;
+  if (oceanAt(px + r2, py)) outerHits++;
+  if (oceanAt(px - r2, py)) outerHits++;
+  if (oceanAt(px, py + r2)) outerHits++;
+  if (oceanAt(px, py - r2)) outerHits++;
+  if (oceanAt(px + r2d, py + r2d)) outerHits++;
+  if (oceanAt(px - r2d, py + r2d)) outerHits++;
+  if (oceanAt(px + r2d, py - r2d)) outerHits++;
+  if (oceanAt(px - r2d, py - r2d)) outerHits++;
+  return Math.max(0, Math.min(1, 1 - outerHits * 0.42));
+}
+
+function nearBisectorCPU(
+  qx: number,
+  qy: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  tol: number,
+): boolean {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const len2 = abx * abx + aby * aby;
+  if (len2 < 1e-4) return false;
+  const mx = 0.5 * (ax + bx);
+  const my = 0.5 * (ay + by);
+  const dist = Math.abs((qx - mx) * abx + (qy - my) * aby) / Math.sqrt(len2);
+  return dist <= tol;
+}
+
+/** Procedural Mike Schley-style small fields, pastures, and bocage hedgerows around settlements. */
+function applyFarmlandRGB(
+  r: number,
+  g: number,
+  b: number,
+  pxLocal: number,
+  pyLocal: number,
+  worldX: number,
+  worldY: number,
+  domainScale: number,
+  biome: number,
+  slopeDeg: number,
+  normElev: number,
+  siltDepth: number,
+  washShade: number,
+  farmTowns: readonly (readonly [number, number, number])[],
+  isOcean: Uint8Array,
+  width: number,
+  height: number,
+  farmland: ResolvedFarmlandOptions,
+  roadKeep: number,
+): [number, number, number, number] {
+  if (farmTowns.length === 0) return [r, g, b, 0];
+  if (biome !== 3 && biome !== 4 && biome !== 5 && biome !== 7 && biome !== 9 && biome !== 18 && biome !== 20) {
+    return [r, g, b, 0];
+  }
+  const slopeMask = 1 - smoothStepJs(farmland.maxSlopeDeg * 0.55, farmland.maxSlopeDeg, slopeDeg);
+  const elevMask = 1 - smoothStepJs(farmland.maxElevation * 0.52, farmland.maxElevation, normElev);
+  const topoMask = slopeMask * elevMask;
+  if (topoMask <= 0.01) return [r, g, b, 0];
+
+  const parcelPx = 17.5 * farmland.parcelScale * domainScale;
+  let nearAnyTown = false;
+  for (let t = 0; t < farmTowns.length; t++) {
+    const [tx, ty, tr] = farmTowns[t];
+    const maxReach = tr * 1.62 + parcelPx * 1.5;
+    const dx = worldX - tx;
+    const dy = worldY - ty;
+    if (dx * dx + dy * dy <= maxReach * maxReach) {
+      nearAnyTown = true;
+      break;
+    }
+  }
+  if (!nearAnyTown) return [r, g, b, 0];
+
+  const px = worldX / parcelPx;
+  const py = worldY / parcelPx;
+  const ix = Math.floor(px);
+  const iy = Math.floor(py);
+  let d1 = 999;
+  let d2 = 999;
+  let d3 = 999;
+  let bestCx = ix;
+  let bestCy = iy;
+  let bestCenterX = ix;
+  let bestCenterY = iy;
+  let secondCenterX = ix + 1;
+  let secondCenterY = iy;
+  let thirdCenterX = ix;
+  let thirdCenterY = iy + 1;
+  let bestDx = 0;
+  let bestDy = 0;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const cx = ix + ox;
+      const cy = iy + oy;
+      const jx = 0.18 + 0.64 * farmHash(cx + 13.7, cy + 29.3);
+      const jy = 0.18 + 0.64 * farmHash(cx + 47.1, cy + 11.9);
+      const centerX = cx + jx;
+      const centerY = cy + jy;
+      const dx = px - centerX;
+      const dy = py - centerY;
+      const d = Math.hypot(dx, dy);
+      if (d < d1) {
+        d3 = d2;
+        thirdCenterX = secondCenterX;
+        thirdCenterY = secondCenterY;
+        d2 = d1;
+        secondCenterX = bestCenterX;
+        secondCenterY = bestCenterY;
+        d1 = d;
+        bestCx = cx;
+        bestCy = cy;
+        bestCenterX = centerX;
+        bestCenterY = centerY;
+        bestDx = dx;
+        bestDy = dy;
+      } else if (d < d2) {
+        d3 = d2;
+        thirdCenterX = secondCenterX;
+        thirdCenterY = secondCenterY;
+        d2 = d;
+        secondCenterX = centerX;
+        secondCenterY = centerY;
+      } else if (d < d3) {
+        d3 = d;
+        thirdCenterX = centerX;
+        thirdCenterY = centerY;
+      }
+    }
+  }
+
+  const parcelWorldX = bestCenterX * parcelPx;
+  const parcelWorldY = bestCenterY * parcelPx;
+  const hParcel = farmHash(bestCx + 91.3, bestCy + 23.7);
+  const warp =
+    (farmValueNoise(parcelWorldX / (85 * domainScale) + 4.7, parcelWorldY / (85 * domainScale) + 9.1) - 0.5) * 0.58 +
+    (farmValueNoise(parcelWorldX / (36 * domainScale) + 17.3, parcelWorldY / (36 * domainScale) + 2.5) - 0.5) * 0.22;
+  let minNormDist = 999;
+  for (let t = 0; t < farmTowns.length; t++) {
+    const [tx, ty, tr] = farmTowns[t];
+    const nd = Math.hypot(parcelWorldX - tx, parcelWorldY - ty) / Math.max(1, tr) + warp;
+    if (nd < minNormDist) minNormDist = nd;
+  }
+  const siltBonus = Math.min(0.14, siltDepth * 0.25);
+  const townInfluence = 1 - smoothStepJs(0.68, 1.04, minNormDist + (hParcel - 0.5) * 0.24 - siltBonus);
+  if (townInfluence <= 0.01) return [r, g, b, 0];
+
+  const oceanClear = computeOceanClearCPU(
+    isOcean,
+    width,
+    height,
+    pxLocal,
+    pyLocal,
+    domainScale,
+    farmland.oceanSetback,
+  );
+  if (oceanClear <= 0.01) return [r, g, b, 0];
+
+  const farmMask = townInfluence * oceanClear * topoMask;
+  if (farmMask <= 0.01) return [r, g, b, 0];
+
+  const edgeDist = (d2 - d1) * parcelPx;
+  const h1 = farmHash(bestCx + 3.1, bestCy + 17.3);
+  const h2 = farmHash(bestCx + 31.7, bestCy + 5.9);
+  const h3 = farmHash(bestCx + 71.3, bestCy + 43.1);
+  const cropCut = Math.max(0, Math.min(1, 1 - farmland.pastureShare));
+  const isPasture = h1 >= cropCut;
+
+  let wr: number, wg: number, wb: number;
+  if (isPasture) {
+    const pt = (h1 - cropCut) / Math.max(0.01, 1 - cropCut);
+    if (pt < 0.37) {
+      wr = 184; wg = 204; wb = 132;
+    } else if (pt < 0.71) {
+      wr = 170; wg = 196; wb = 124;
+    } else {
+      wr = 198; wg = 208; wb = 140;
+    }
+    const mottle = (farmValueNoise(worldX / (7.5 * domainScale) + 2.3, worldY / (7.5 * domainScale) + 8.1) - 0.5) * 18;
+    wr = Math.max(0, Math.min(255, wr + mottle * 0.8));
+    wg = Math.max(0, Math.min(255, wg + mottle));
+    wb = Math.max(0, Math.min(255, wb + mottle * 0.5));
+  } else {
+    const ctNorm = h1 / Math.max(0.01, cropCut);
+    if (ctNorm < 0.32) {
+      wr = 238; wg = 224; wb = 178;
+    } else if (ctNorm < 0.61) {
+      wr = 226; wg = 206; wb = 148;
+    } else if (ctNorm < 0.82) {
+      wr = 219; wg = 201; wb = 154;
+    } else {
+      wr = 210; wg = 184; wb = 140;
+    }
+  }
+  const washAlpha = Math.min(0.92, farmMask * (isPasture ? 0.68 : 0.78) * farmland.intensity);
+  let outR = Math.round(r * (1 - washAlpha) + Math.min(255, wr * washShade) * washAlpha);
+  let outG = Math.round(g * (1 - washAlpha) + Math.min(255, wg * washShade) * washAlpha);
+  let outB = Math.round(b * (1 - washAlpha) + Math.min(255, wb * washShade) * washAlpha);
+
+  if (!isPasture) {
+    const theta = h2 * Math.PI;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const u = bestDx * ct + bestDy * st;
+    const v = -bestDx * st + bestDy * ct;
+    const vCurved = v + Math.sin(u * 3.4 + h3 * 6.2831853) * 0.08;
+    const furrowPx = 1.65 * (0.65 + 0.35 * farmland.parcelScale) * domainScale;
+    const rawPhase = (vCurved * parcelPx) / furrowPx;
+    const phase = rawPhase - Math.floor(rawPhase);
+    const dFurrow = Math.min(phase, 1 - phase) * furrowPx;
+    const strokeHalf = 0.28 * domainScale;
+    const headland = smoothStepJs(1.25 * domainScale, 2.4 * domainScale, edgeDist);
+    const furrowInk = Math.min(
+      0.85,
+      (1 - smoothStepJs(strokeHalf * 0.55, strokeHalf + 0.4, dFurrow)) *
+        headland *
+        farmMask *
+        0.42 *
+        farmland.intensity,
+    );
+    if (furrowInk > 0.01) {
+      outR = Math.round(outR * (1 - furrowInk) + 88 * furrowInk);
+      outG = Math.round(outG * (1 - furrowInk) + 66 * furrowInk);
+      outB = Math.round(outB * (1 - furrowInk) + 44 * furrowInk);
+    }
+  } else {
+    const tStep = 2.0 * domainScale;
+    const txCell = Math.floor(worldX / tStep);
+    const tyCell = Math.floor(worldY / tStep);
+    const tuftH = farmHash(txCell + 53.1, tyCell + 19.7);
+    if (tuftH > 0.945 && edgeDist > 1.5 * domainScale) {
+      const fx = worldX / tStep - txCell - 0.5;
+      const fy = (worldY / tStep - tyCell - 0.5) * 1.8;
+      const td = Math.hypot(fx, fy);
+      const tuftInk = (1 - smoothStepJs(0.18, 0.46, td)) * farmMask * 0.28 * farmland.intensity;
+      if (tuftInk > 0.01) {
+        outR = Math.round(outR * (1 - tuftInk) + 74 * tuftInk);
+        outG = Math.round(outG * (1 - tuftInk) + 98 * tuftInk);
+        outB = Math.round(outB * (1 - tuftInk) + 54 * tuftInk);
+      }
+    }
+  }
+
+  const borderInk = Math.min(
+    0.85,
+    (1 - smoothStepJs(0.32 * domainScale, 0.82 * domainScale, edgeDist)) *
+      farmMask *
+      0.38 *
+      farmland.intensity,
+  );
+  if (borderInk > 0.01) {
+    outR = Math.round(outR * (1 - borderInk) + 70 * borderInk);
+    outG = Math.round(outG * (1 - borderInk) + 64 * borderInk);
+    outB = Math.round(outB * (1 - borderInk) + 42 * borderInk);
+  }
+
+  // Living bocage hedgerow bushes & scattered trees along field borders & corners.
+  const hedgeScale = (0.72 + 0.28 * farmland.parcelScale) * domainScale;
+  if (farmland.hedgerowDensity > 0.01 && edgeDist < 3.5 * hedgeScale && roadKeep > 0.1) {
+    const c1x = bestCenterX * parcelPx;
+    const c1y = bestCenterY * parcelPx;
+    const c2x = secondCenterX * parcelPx;
+    const c2y = secondCenterY * parcelPx;
+    const c3x = thirdCenterX * parcelPx;
+    const c3y = thirdCenterY * parcelPx;
+    const gridPx = 3.8 * hedgeScale;
+    const gpx = Math.floor(worldX / gridPx);
+    const gpy = Math.floor(worldY / gridPx);
+    const tol = 1.15 * hedgeScale;
+    let bestShadow = 0;
+    let bestCrownAlpha = 0;
+    let bestOutlineAlpha = 0;
+    let cr = 86, cg = 122, cb = 64;
+    for (let hy = -1; hy <= 1; hy++) {
+      for (let hx = -1; hx <= 1; hx++) {
+        const hcx = gpx + hx;
+        const hcy = gpy + hy;
+        const hExist = farmHash(hcx + 19.3, hcy + 61.7);
+        if (hExist > farmland.hedgerowDensity) continue;
+        const hjx = 0.16 + 0.68 * farmHash(hcx + 37.1, hcy + 83.9);
+        const hjy = 0.16 + 0.68 * farmHash(hcx + 71.7, hcy + 13.3);
+        const treeX = (hcx + hjx) * gridPx;
+        const treeY = (hcy + hjy) * gridPx;
+        const hits =
+          (nearBisectorCPU(treeX, treeY, c1x, c1y, c2x, c2y, tol) ? 1 : 0) +
+          (nearBisectorCPU(treeX, treeY, c1x, c1y, c3x, c3y, tol) ? 1 : 0) +
+          (nearBisectorCPU(treeX, treeY, c2x, c2y, c3x, c3y, tol) ? 1 : 0);
+        if (hits === 0) continue;
+
+        const hKind = farmHash(hcx + 5.7, hcy + 97.1);
+        const hR = farmHash(hcx + 43.3, hcy + 29.1);
+        const hA = farmHash(hcx + 11.9, hcy + 53.7);
+        const hTone = farmHash(hcx + 89.1, hcy + 7.3);
+        const isTree = (hits >= 2 && hKind < 0.78) || hKind < 0.30;
+        const radius = (isTree ? (1.28 + 0.72 * hR) : (0.68 + 0.46 * hR)) * hedgeScale;
+
+        const relX = worldX - treeX;
+        const relY = worldY - treeY;
+        const dShad = Math.hypot(relX - 0.36 * radius, relY - 0.38 * radius);
+        const shad = (1 - smoothStepJs(radius * 0.55, radius * 1.15, dShad)) * (isTree ? 0.36 : 0.24);
+        if (shad > bestShadow) bestShadow = shad;
+
+        const dist = Math.hypot(relX, relY);
+        if (dist > radius * 1.45) continue;
+        const ang = Math.atan2(relY, relX);
+        const lobe = 1 + 0.13 * Math.sin(ang * 3 + hA * 6.2831853) + 0.07 * Math.cos(ang * 5 - hTone * 6.2831853);
+        const rEff = radius * lobe;
+        const soft = Math.max(0.35, 0.24 * hedgeScale);
+        const inside = 1 - smoothStepJs(rEff - soft, rEff + soft * 0.6, dist);
+        const outline = (1 - smoothStepJs(0.18 * hedgeScale, 0.46 * hedgeScale, Math.abs(dist - rEff))) * (isTree ? 0.86 : 0.74);
+        if (inside > bestCrownAlpha) {
+          bestCrownAlpha = inside;
+          const sunLit = Math.max(0, Math.min(1, 0.54 - (relX + relY) / (1.85 * Math.max(0.5, rEff))));
+          const hiR = isTree ? 114 + 18 * hTone : 106 + 20 * hTone;
+          const hiG = isTree ? 152 + 10 * hTone : 146 + 10 * hTone;
+          const hiB = isTree ? 80 + 6 * hTone : 76 + 8 * hTone;
+          const loR = isTree ? 52 : 62;
+          const loG = isTree ? 88 : 96;
+          const loB = isTree ? 46 : 50;
+          const shadeMul = 0.74 + 0.26 * washShade;
+          cr = Math.round((loR + (hiR - loR) * sunLit) * shadeMul);
+          cg = Math.round((loG + (hiG - loG) * sunLit) * shadeMul);
+          cb = Math.round((loB + (hiB - loB) * sunLit) * shadeMul);
+        }
+        if (outline > bestOutlineAlpha) bestOutlineAlpha = outline;
+      }
+    }
+    const hedgeGate = smoothStepJs(0.16, 0.44, farmMask) * roadKeep * Math.min(1, farmland.intensity);
+    if (bestShadow > 0.01) {
+      const a = bestShadow * hedgeGate;
+      outR = Math.round(outR * (1 - a) + 48 * a);
+      outG = Math.round(outG * (1 - a) + 58 * a);
+      outB = Math.round(outB * (1 - a) + 38 * a);
+    }
+    if (bestCrownAlpha > 0.01) {
+      const a = bestCrownAlpha * 0.94 * hedgeGate;
+      outR = Math.round(outR * (1 - a) + cr * a);
+      outG = Math.round(outG * (1 - a) + cg * a);
+      outB = Math.round(outB * (1 - a) + cb * a);
+    }
+    if (bestOutlineAlpha > 0.01) {
+      const a = bestOutlineAlpha * hedgeGate;
+      outR = Math.round(outR * (1 - a) + 36 * a);
+      outG = Math.round(outG * (1 - a) + 50 * a);
+      outB = Math.round(outB * (1 - a) + 34 * a);
+    }
+  }
+  return [outR, outG, outB, farmMask];
+}
+
 /**
  * Shared antique watercolor wash for rivers and ocean:
  * shallowness = 1.0 (shallow / headwaters / coastal shore) -> [96, 160, 208] (clear map blue)
@@ -1586,13 +2098,58 @@ function getWaterWashRGB(
   shallowness: number,
   shallowColor: RGB = DEFAULT_WATER_SHALLOW_RGB,
   deepColor: RGB = DEFAULT_WATER_DEEP_RGB,
+  centerSheen: number = 0.44,
 ): RGB {
   const t = Math.max(0, Math.min(1, shallowness));
+  const br = deepColor[0] * (1 - t) + shallowColor[0] * t;
+  const bg = deepColor[1] * (1 - t) + shallowColor[1] * t;
+  const bb = deepColor[2] * (1 - t) + shallowColor[2] * t;
+  const sheen = smoothStepJs(0.86, 1.0, t) * centerSheen;
   return [
-    Math.round(deepColor[0] * (1 - t) + shallowColor[0] * t),
-    Math.round(deepColor[1] * (1 - t) + shallowColor[1] * t),
-    Math.round(deepColor[2] * (1 - t) + shallowColor[2] * t),
+    Math.round(br * (1 - sheen) + 242 * sheen),
+    Math.round(bg * (1 - sheen) + 250 * sheen),
+    Math.round(bb * (1 - sheen) + 252 * sheen),
   ];
+}
+
+function computeRiverBankHaloCPU(
+  waterAlpha: Uint8Array,
+  isOcean: Uint8Array,
+  width: number,
+  height: number,
+  px: number,
+  py: number,
+  domainScale: number,
+): number {
+  const hit = (x: number, y: number): boolean => {
+    const cx = x < 0 ? 0 : x >= width ? width - 1 : x;
+    const cy = y < 0 ? 0 : y >= height ? height - 1 : y;
+    const idx = cy * width + cx;
+    return isOcean[idx] === 0 && waterAlpha[idx] > 110;
+  };
+  const r1 = Math.max(1, Math.floor(1.55 * domainScale + 0.5));
+  const r1d = Math.max(1, Math.floor(1.1 * domainScale + 0.5));
+  const r2 = Math.max(2, Math.floor(3.0 * domainScale + 0.5));
+  const r2d = Math.max(1, Math.floor(2.15 * domainScale + 0.5));
+  let nearHits = 0;
+  if (hit(px + r1, py)) nearHits++;
+  if (hit(px - r1, py)) nearHits++;
+  if (hit(px, py + r1)) nearHits++;
+  if (hit(px, py - r1)) nearHits++;
+  if (hit(px + r1d, py + r1d)) nearHits++;
+  if (hit(px - r1d, py + r1d)) nearHits++;
+  if (hit(px + r1d, py - r1d)) nearHits++;
+  if (hit(px - r1d, py - r1d)) nearHits++;
+  let farHits = 0;
+  if (hit(px + r2, py)) farHits++;
+  if (hit(px - r2, py)) farHits++;
+  if (hit(px, py + r2)) farHits++;
+  if (hit(px, py - r2)) farHits++;
+  if (hit(px + r2d, py + r2d)) farHits++;
+  if (hit(px - r2d, py + r2d)) farHits++;
+  if (hit(px + r2d, py - r2d)) farHits++;
+  if (hit(px - r2d, py - r2d)) farHits++;
+  return Math.max(0, Math.min(1, nearHits * 0.42 + farHits * 0.18));
 }
 
 /**
@@ -1612,8 +2169,8 @@ function getBiomeRGB(
   return [100, 100, 100];
 }
 
-/** Dark ink lines on deep-ocean waves. Disabled for now; set to 1 to restore. */
-const OCEAN_WAVE_INK_OPACITY = 0;
+/** Default dark ink opacity on deep-ocean waves. */
+const OCEAN_WAVE_INK_OPACITY = 0.82;
 
 /** Long edge (px) of the live preview DEM that water controls are authored at. */
 export const WATER_REFERENCE_LONG_EDGE = 2048;
@@ -1655,7 +2212,7 @@ export function scaleWaterPresentationOptions(
 
 /** Shared preview/export controls for the global mountain drawing. */
 export function getMountainPatternOptions(
-  dem: MountainDEMData,
+  dem: Pick<MountainDEMData, 'width' | 'dxMeters' | 'dyMeters'>,
   options: MountainRenderOptions,
 ) {
   // The study resolves its pens and terrain filters at 1024 samples over 8 km.
@@ -1725,12 +2282,16 @@ export function getMountainPatternOptions(
     drySkipProbability: options.vegetation?.drySkipProbability ?? 0.05,
     sideRidgeDensity: linework.ridgeDensity,
     mainRidgeThickness: linework.ridgeThickness,
-    // Sand desert under procedural dunes carries the dune linework only;
+    // Sand desert and coastal beaches under procedural dunes carry dune linework only;
     // ridge, crease and hatch strokes there read as a second kind of line.
-    lineworkExcludedBiomeIds:
-      options.layer === 'vegetation_patterns' && resolveDesertDuneOptions(options.vegetation).enabled
-        ? [DESERT_DUNE_BIOME_ID]
-        : undefined,
+    lineworkExcludedBiomeIds: (() => {
+      if (options.layer !== 'vegetation_patterns') return undefined;
+      const resolvedDunes = resolveDesertDuneOptions(options.vegetation);
+      const excluded: number[] = [];
+      if (resolvedDunes.enabled) excluded.push(DESERT_DUNE_BIOME_ID);
+      if (resolvedDunes.coastalDunes) excluded.push(SANDY_BEACH_BIOME_ID);
+      return excluded.length > 0 ? excluded : undefined;
+    })(),
   };
 }
 
@@ -1776,6 +2337,7 @@ export function validateMountainRenderStageCache(
   cache.mountainShadowKey = undefined;
   cache.mountainShadow = undefined;
   cache.mountainIllustrationKey = undefined;
+  cache.mountainIllustrationShapeKey = undefined;
   cache.mountainIllustration = undefined;
   cache.mountainIllustrationPreparedFieldSet = undefined;
   cache.dem = dem;
@@ -1796,6 +2358,7 @@ export function validateMountainRenderStageCache(
   cache.vegetationStages = {};
   cache.contourKey = undefined;
   cache.contourElevation = undefined;
+  cache.liveInputs = undefined;
 }
 
 /**
@@ -1842,10 +2405,102 @@ export interface MountainIllustrationStageInputs {
   illustrationOptions: MountainIllustrationOptions;
   fieldInputs: ReturnType<typeof createMountainIllustrationFieldInputs>;
   mountainIllustrationKey: string;
+  mountainIllustrationShapeKey: string;
   illustrationCacheHit: boolean;
   cache?: MountainRenderStageCache;
   fieldCache?: MountainFieldCache;
   fieldSession?: MountainFieldCacheSession;
+}
+
+/**
+ * The illustration's own options from the render options: ink and wash
+ * colors, light, snow and projection. Shared by the stage and by the export's
+ * GPU tile chain.
+ */
+export function resolveMountainIllustrationOptions(
+  patternOptions: ReturnType<typeof getMountainPatternOptions>,
+  options: MountainRenderOptions,
+) {
+  // Mountain ridge and hatch marks default to the shared charcoal/vegetation
+  // ink for backwards compatibility, but can now use independent palette
+  // colours. Water outlines keep their own blue color in the compositor below.
+  const mountainInkColor = parseHexColor(options.vegetation?.inkColor, [43, 56, 66]);
+  const mountainHatchColor = parseHexColor(options.mountainHatchColor, mountainInkColor);
+  const mountainRidgeColor = parseHexColor(options.mountainRidgeColor, mountainInkColor);
+  const washOptions = {
+    washStrength: options.vegetation?.flowWashStrength ?? 0.24,
+    washDarkStrength: options.vegetation?.flowWashDarkStrength ?? 0.22,
+    washLightStrength: options.vegetation?.flowWashLightStrength ?? 0.12,
+    washNoiseStrength: options.vegetation?.flowWashNoiseStrength ?? 0.45,
+    washNoiseScale: options.vegetation?.flowWashNoiseScale ?? 1,
+    // Flat, low rock faces pick up the palette's meadow green.
+    landGreenColor: getVegetationWashRGB(20, resolveMountainBiomeWashColors(options.vegetationBiomeColors)),
+  };
+  const projection = normalizeMountainProjectionSettings(
+    options.mountainViewAngleDeg,
+    options.mountainHeightExaggeration,
+  );
+  const snowfall = normalizeMountainSnowfallSettings(
+    options.snowfallAmount,
+    options.snowfallDrift,
+    options.snowfallPersistence,
+    options.snowRedistributionSteps,
+  );
+  const windAzimuthDeg = ((options.windAzimuthDeg ?? 225) % 360 + 360) % 360;
+  const illustrationOptions = {
+    ...patternOptions,
+    ...washOptions,
+    sunAzimuthDeg: options.sunAzimuthDeg,
+    sunAltitudeDeg: options.sunAltitudeDeg,
+    hillshadeStrength: options.hillshadeStrength,
+    inkColor: mountainInkColor,
+    hatchColor: mountainHatchColor,
+    ridgeColor: mountainRidgeColor,
+    mountainViewAngleDeg: projection.viewAngleDeg,
+    mountainHeightExaggeration: projection.heightExaggeration,
+    lightingMode: options.mountainLightingMode ?? DEFAULT_MOUNTAIN_LIGHTING_MODE,
+    snowfallAmount: snowfall.amount,
+    snowfallDrift: snowfall.drift,
+    snowfallPersistence: snowfall.persistence,
+    snowRedistributionSteps: snowfall.redistributionSteps,
+    windAzimuthDeg,
+    windFieldsOverride: options.windFieldsOverride,
+    snowTransportOverride: options.snowTransportOverride,
+  };
+  return { illustrationOptions, washOptions, projection, snowfall };
+}
+
+/** The mountain stages' options and cache keys for one set of render options. */
+function mountainIllustrationStageKeys(dem: MountainDEMData, options: MountainRenderOptions) {
+  const patternOptions = getMountainPatternOptions(dem, options);
+  const patternKey = JSON.stringify(patternOptions);
+  const shadowKey = `${patternKey}:${options.sunAzimuthDeg}`;
+  const { illustrationOptions, washOptions, projection, snowfall } =
+    resolveMountainIllustrationOptions(patternOptions, options);
+  const keyWith = (colors: readonly unknown[]): string => JSON.stringify([
+    shadowKey,
+    options.sunAltitudeDeg,
+    options.hillshadeStrength ?? 1,
+    ...colors,
+    washOptions,
+    projection,
+    snowfall,
+    illustrationOptions.windAzimuthDeg,
+    options.mountainLightingMode ?? DEFAULT_MOUNTAIN_LIGHTING_MODE,
+  ]);
+  return {
+    patternOptions,
+    patternKey,
+    shadowKey,
+    illustrationOptions,
+    illustrationKey: keyWith([
+      illustrationOptions.inkColor,
+      illustrationOptions.hatchColor,
+      illustrationOptions.ridgeColor,
+    ]),
+    /** What every layer but the flat `rgba` depends on. */
+    shapeKey: keyWith([]),
+  };
 }
 
 /** Build pattern, shadow, painter options, and shared field dependencies once. */
@@ -1863,8 +2518,14 @@ export function buildMountainIllustrationStageInputs(
   const fieldCache = fieldCacheOverride ?? stageCache?.mountainFieldCache;
   const fieldSession = createMountainFieldCacheSession(fieldCache);
   const { width, height } = dem;
-  const mountainPatternOptions = getMountainPatternOptions(dem, options);
-  const mountainPatternKey = JSON.stringify(mountainPatternOptions);
+  const {
+    patternOptions: mountainPatternOptions,
+    patternKey: mountainPatternKey,
+    shadowKey: mountainShadowKey,
+    illustrationKey: mountainIllustrationKey,
+    shapeKey: mountainIllustrationShapeKey,
+    illustrationOptions,
+  } = mountainIllustrationStageKeys(dem, options);
   const patternCacheHit = Boolean(
     patternOverride ||
       (stageCache?.mountainPatternKey === mountainPatternKey && stageCache.mountainPattern),
@@ -1884,7 +2545,6 @@ export function buildMountainIllustrationStageInputs(
     stageCache.mountainPatternKey = mountainPatternKey;
     stageCache.mountainPattern = mountainPattern;
   }
-  const mountainShadowKey = `${mountainPatternKey}:${options.sunAzimuthDeg}`;
   const shadowCacheHit = Boolean(
     stageCache?.mountainShadowKey === mountainShadowKey && stageCache.mountainShadow,
   );
@@ -1905,45 +2565,6 @@ export function buildMountainIllustrationStageInputs(
     stageCache.mountainShadowKey = mountainShadowKey;
     stageCache.mountainShadow = mountainShadow;
   }
-  // Mountain ridge and hatch marks default to the shared charcoal/vegetation
-  // ink for backwards compatibility, but can now use independent palette
-  // colours. Water outlines keep their own blue color in the compositor below.
-  const mountainInkColor = parseHexColor(options.vegetation?.inkColor, [43, 56, 66]);
-  const mountainHatchColor = parseHexColor(options.mountainHatchColor, mountainInkColor);
-  const mountainRidgeColor = parseHexColor(options.mountainRidgeColor, mountainInkColor);
-  const mountainWashOptions = {
-    washStrength: options.vegetation?.flowWashStrength ?? 0.24,
-    washDarkStrength: options.vegetation?.flowWashDarkStrength ?? 0.22,
-    washLightStrength: options.vegetation?.flowWashLightStrength ?? 0.12,
-    washNoiseStrength: options.vegetation?.flowWashNoiseStrength ?? 0.45,
-    washNoiseScale: options.vegetation?.flowWashNoiseScale ?? 1,
-    // Flat, low rock faces pick up the palette's meadow green.
-    landGreenColor: getVegetationWashRGB(20, resolveMountainBiomeWashColors(options.vegetationBiomeColors)),
-  };
-  const mountainProjection = normalizeMountainProjectionSettings(
-    options.mountainViewAngleDeg,
-    options.mountainHeightExaggeration,
-  );
-  const snowfall = normalizeMountainSnowfallSettings(
-    options.snowfallAmount,
-    options.snowfallDrift,
-    options.snowfallPersistence,
-    options.snowRedistributionSteps,
-  );
-  const windAzimuthDeg = ((options.windAzimuthDeg ?? 225) % 360 + 360) % 360;
-  const mountainIllustrationKey = JSON.stringify([
-    mountainShadowKey,
-    options.sunAltitudeDeg,
-    options.hillshadeStrength ?? 1,
-    mountainInkColor,
-    mountainHatchColor,
-    mountainRidgeColor,
-    mountainWashOptions,
-    mountainProjection,
-    snowfall,
-    windAzimuthDeg,
-    options.mountainLightingMode ?? DEFAULT_MOUNTAIN_LIGHTING_MODE,
-  ]);
   const illustrationCacheHit = Boolean(
     !options.snowTransportOverride &&
       stageCache?.mountainIllustrationKey === mountainIllustrationKey &&
@@ -1965,26 +2586,7 @@ export function buildMountainIllustrationStageInputs(
     pattern: mountainPattern,
     shadow: mountainShadow,
     patternOptions: mountainPatternOptions,
-    illustrationOptions: {
-      ...mountainPatternOptions,
-      ...mountainWashOptions,
-      sunAzimuthDeg: options.sunAzimuthDeg,
-      sunAltitudeDeg: options.sunAltitudeDeg,
-      hillshadeStrength: options.hillshadeStrength,
-      inkColor: mountainInkColor,
-      hatchColor: mountainHatchColor,
-      ridgeColor: mountainRidgeColor,
-      mountainViewAngleDeg: mountainProjection.viewAngleDeg,
-      mountainHeightExaggeration: mountainProjection.heightExaggeration,
-      lightingMode: options.mountainLightingMode ?? DEFAULT_MOUNTAIN_LIGHTING_MODE,
-      snowfallAmount: snowfall.amount,
-      snowfallDrift: snowfall.drift,
-      snowfallPersistence: snowfall.persistence,
-      snowRedistributionSteps: snowfall.redistributionSteps,
-      windAzimuthDeg,
-      windFieldsOverride: options.windFieldsOverride,
-      snowTransportOverride: options.snowTransportOverride,
-    },
+    illustrationOptions,
     fieldInputs: createMountainIllustrationFieldInputs(
       dem,
       mountainPattern,
@@ -1994,6 +2596,7 @@ export function buildMountainIllustrationStageInputs(
       mountainPatternOptions.offsetY,
     ),
     mountainIllustrationKey,
+    mountainIllustrationShapeKey,
     illustrationCacheHit,
     cache: stageCache,
     fieldCache,
@@ -2101,6 +2704,7 @@ function renderMountainIllustrationStageFromInputsInternal(
   illustrationStageStop?.();
   if (inputs.cache && !inputs.options.snowTransportOverride) {
     inputs.cache.mountainIllustrationKey = inputs.mountainIllustrationKey;
+    inputs.cache.mountainIllustrationShapeKey = inputs.mountainIllustrationShapeKey;
     inputs.cache.mountainIllustration = mountainIllustration;
     if (preparedFieldSetMatches(inputs, prepared)) {
       inputs.cache.mountainIllustrationPreparedFieldSet = prepared;
@@ -2156,6 +2760,41 @@ export function renderMountainDetailDEMWithCache(
   preparedFieldSet?: MountainIllustrationPreparedFieldSet,
   control?: MountainDetailRenderControl,
 ): MountainDetailImageData {
+  return renderDetail(dem, options, cache, profiler, preparedFieldSet, control, false) as MountainDetailImageData;
+}
+
+/**
+ * Redraws the vegetation view on the GPU from the stages `cache` holds, after
+ * a render with `keepForLive`. The picture is the one a full render would
+ * make. Null when the settings need a stage that is not cached: only a full
+ * render can show them.
+ */
+export function renderMountainDetailLive(
+  dem: MountainDEMData,
+  options: MountainRenderOptions,
+  cache: MountainRenderStageCache,
+): LiveDetailFrame | null {
+  if (cache.dem !== dem || options.layer !== 'vegetation_patterns'
+    || options.gpuRenderMode === 'cpuExact' || options.gpuRenderMode === 'gpuApprox') return null;
+  try {
+    return renderDetail(dem, options, cache, undefined, undefined, undefined, true) as LiveDetailFrame;
+  } catch (error) {
+    if (error instanceof LiveFrameUnavailable) return null;
+    throw error;
+  }
+}
+
+function renderDetail(
+  dem: MountainDEMData,
+  options: MountainRenderOptions,
+  cache: MountainRenderStageCache | undefined,
+  profiler: MountainProfiler | undefined,
+  preparedFieldSet: MountainIllustrationPreparedFieldSet | undefined,
+  control: MountainDetailRenderControl | undefined,
+  /** Draw from cached stages only; throws LiveFrameUnavailable when one is missing. */
+  live: boolean,
+): MountainDetailImageData | LiveDetailFrame {
+  const keepForLive = live || Boolean(control?.keepForLive && cache);
   const detailStop = profiler?.begin('mountain detail renderer total');
   // A global camera owns the final relief projection. Keep all local
   // illustration passes in map space so the relief is applied exactly once,
@@ -2169,10 +2808,20 @@ export function renderMountainDetailDEMWithCache(
     };
   }
   // Validate the DEM before any stage work or asynchronous GPU preparation.
-  validateMountainRenderStageCache(dem, cache);
+  if (!live) validateMountainRenderStageCache(dem, cache);
+  let liveIllustration: MountainIllustration | undefined;
+  if (live) {
+    // The camera draws its own ink from the illustration's coverage, so ink
+    // colors change without painting it again. Only `rgba` has them baked in.
+    const keys = mountainIllustrationStageKeys(dem, options);
+    const cached = options.fullTerrainCameraElevationDeg !== undefined
+      ? cache!.mountainIllustrationShapeKey === keys.shapeKey
+      : cache!.mountainIllustrationKey === keys.illustrationKey;
+    if (!cached || !cache!.mountainIllustration) throw new LiveFrameUnavailable();
+    liveIllustration = cache!.mountainIllustration;
+  }
   const { width, height } = dem;
   const totalCells = width * height;
-  const pixels = new Uint8ClampedArray(totalCells * 4);
 
   const ramp = getRampForPalette(options.palette);
   const layer = options.layer;
@@ -2182,7 +2831,8 @@ export function renderMountainDetailDEMWithCache(
   // Include carved submerged beds in the grayscale range. Without this, the
   // fixed sea-level floor clamps every ocean incision to the same black value.
   let heightmapLowerLimitM = options.heightmapLowerLimitMOverride ?? -10.0;
-  if (options.heightmapLowerLimitMOverride === undefined) {
+  // Live frames never reach the CPU loop, the only reader.
+  if (options.heightmapLowerLimitMOverride === undefined && !live) {
     for (const elevation of dem.elevation) {
       heightmapLowerLimitM = Math.min(heightmapLowerLimitM, elevation);
     }
@@ -2245,7 +2895,6 @@ export function renderMountainDetailDEMWithCache(
   );
   const waterOutlineColor = parseHexColor(options.waterOutlineColor, [23, 58, 88]);
   const waterFlowColor = parseHexColor(options.waterFlowColor, [31, 64, 90]);
-  const oceanWaveInkColor = mixRGB(waterFlowColor, [24, 32, 38], 0.5);
   const vegetationBiomeColors = resolveMountainBiomeWashColors(
     options.vegetationBiomeColors,
   );
@@ -2287,8 +2936,27 @@ export function renderMountainDetailDEMWithCache(
     options.waterDeepColor,
     DEFAULT_WATER_DEEP_RGB,
   );
+  // Clean Mike Schley cerulean-teal wave ink rather than muddy dark grey.
+  const oceanWaveInkColor: RGB = [
+    Math.round(waterOutlineColor[0] * 0.72),
+    Math.round(waterOutlineColor[1] * 0.74),
+    Math.round(waterOutlineColor[2] * 0.78),
+  ];
+  const oceanWaveInkOpacity = Math.max(
+    0,
+    Math.min(1, options.deepOceanWaveInkOpacity ?? OCEAN_WAVE_INK_OPACITY),
+  );
+  const waterRiverBankHalo = Math.max(
+    0,
+    Math.min(1, options.waterRiverBankHalo ?? 0.50),
+  );
+  const waterCenterSheen = Math.max(
+    0,
+    Math.min(1, options.waterCenterSheen ?? 0.44),
+  );
   let maxErosionDepthM = options.maxErosionDepthMOverride ?? 0;
-  if (options.maxErosionDepthMOverride === undefined) {
+  // Without an erosion overlay the vegetation layer has no use for it.
+  if (options.maxErosionDepthMOverride === undefined && !(live && erosionOverlayOpacity <= 0)) {
     for (const depth of dem.erosionDepthM) maxErosionDepthM = Math.max(maxErosionDepthM, depth);
   }
 
@@ -2310,6 +2978,7 @@ export function renderMountainDetailDEMWithCache(
       cache.waterGeometryOceanDistanceOverride === options.oceanDistanceToCoastOverride &&
       cache.waterGeometryOceanMaskCoverageOverride === options.oceanMaskCoverageOverride,
   );
+  if (live && shouldBuildWater && !canReuseWaterGeometry) throw new LiveFrameUnavailable();
   const hasWaterGeometryOverride = options.waterGeometryOverride !== undefined;
   profiler?.recordCache(
     'water geometry',
@@ -2348,6 +3017,7 @@ export function renderMountainDetailDEMWithCache(
       cache.waterPaintKey === nextWaterPaintKey &&
       cache.waterOverlay,
   );
+  if (live && shouldBuildWater && !canReuseWaterPaint) throw new LiveFrameUnavailable();
   const hasWaterOverlayOverride = options.waterOverlayOverride !== undefined;
   profiler?.recordCache(
     'water overlay',
@@ -2410,6 +3080,7 @@ export function renderMountainDetailDEMWithCache(
       cache.dem === dem &&
       cache.vegetationGeometryKey === nextVegetationGeometryKey,
   );
+  if (live && !canReuseVegetationGeometry) throw new LiveFrameUnavailable();
   const hasVegetationGeometryOverride = options.vegetationGeometryOverride !== undefined;
   profiler?.recordCache('vegetation geometry', canReuseVegetationGeometry || layer !== 'vegetation_patterns');
   const vegetationGeometryStop = profiler?.begin('vegetation geometry');
@@ -2436,24 +3107,81 @@ export function renderMountainDetailDEMWithCache(
       cache.dem === dem &&
       cache.vegetationOverlayKey === nextVegetationOverlayKey,
   );
+  if (live && !canReuseVegetationOverlay) throw new LiveFrameUnavailable();
   const hasVegetationOverlayOverride = options.vegetationOverlayOverride !== undefined;
+  // The vegetation layer composes on the GPU unless a diagnostic overlay is on.
+  const composesOnGpu = layer === 'vegetation_patterns'
+    && (options.vegetation?.gpuFields ?? true)
+    && waterOverlay !== null
+    && vegetationWashField !== undefined
+    && !options.vegetation?.showWetlandDrynessOverlay
+    && !options.vegetation?.showAlpineTreeSuitabilityOverlay
+    && !(erosionOverlayOpacity > 0 && maxErosionDepthM > 0)
+    && !(rainOpacity > 0);
+  if (live && !composesOnGpu) throw new LiveFrameUnavailable();
+  const compositionWindow = options.compositionWindow;
+  const x0 = Math.max(0, Math.floor(compositionWindow?.x0 ?? 0));
+  const y0 = Math.max(0, Math.floor(compositionWindow?.y0 ?? 0));
+  const x1 = Math.min(width, Math.ceil(compositionWindow?.x1 ?? width));
+  const y1 = Math.min(height, Math.ceil(compositionWindow?.y1 ?? height));
+  const frame = composesOnGpu && control?.gpuFrame && !cache && !hasVegetationOverlayOverride
+    && vegetationGeometry && !options.vegetation?.forestSettings?.showStandDebug
+    ? beginCompositeFrameGl(width, height, { x0, y0, x1, y1 })
+    : null;
+  // A failed pass leaves the frame incomplete: the whole tile starts over
+  // from arrays, with the water it already has.
+  const renderWithoutFrame = (): MountainDetailImageData => {
+    detailStop?.();
+    return renderMountainDetailDEMWithCache(
+      dem,
+      { ...options, waterOverlayOverride: waterOverlay },
+      cache,
+      profiler,
+      preparedFieldSet,
+      { ...control, gpuFrame: false },
+    );
+  };
+  if (dem.hillshade.length === 0) {
+    const terrainStop = profiler?.begin('export tile local terrain');
+    // Roads are painted on the CPU and take their shade from the terrain.
+    const shaded = frame && !options.structures?.roads.length && options.terrainFlatShadeOverride !== undefined
+      && drawFrameTerrainGl(frame, {
+        elevation: dem.elevation,
+        dxMeters: dem.dxMeters,
+        dyMeters: dem.dyMeters,
+        ...localTerrainLight(options),
+      });
+    if (!shaded) {
+      Object.assign(dem, deriveLocalTerrain(dem.elevation, width, height, dem.dxMeters, dem.dyMeters, options));
+    }
+    terrainStop?.();
+  }
   profiler?.recordCache('vegetation rasterization', canReuseVegetationOverlay || !vegetationGeometry);
   const vegetationOverlayStop = profiler?.begin('vegetation rasterization');
-  const vegetationOverlay: VegetationOverlay | null = hasVegetationOverlayOverride
-    ? options.vegetationOverlayOverride ?? null
-    : vegetationGeometry
-    ? canReuseVegetationOverlay
-      ? cache!.vegetationOverlay ?? null
-      : renderVegetationOverlay(
-        vegetationDem,
-        vegetationGeometry,
-        options.vegetation,
-        options.sunAzimuthDeg,
-        cache?.vegetationStages,
-        nextVegetationGeometryKey,
-        profiler,
-      )
-    : null;
+  let vegetationOverlay: VegetationOverlay | null;
+  try {
+    vegetationOverlay = hasVegetationOverlayOverride
+      ? options.vegetationOverlayOverride ?? null
+      : vegetationGeometry
+      ? canReuseVegetationOverlay
+        ? cache!.vegetationOverlay ?? null
+        : renderVegetationOverlay(
+          vegetationDem,
+          vegetationGeometry,
+          options.vegetation,
+          options.sunAzimuthDeg,
+          cache?.vegetationStages,
+          nextVegetationGeometryKey,
+          profiler,
+          'all',
+          frame ?? undefined,
+        )
+      : null;
+  } catch (error) {
+    if (!(error instanceof CompositeFrameError)) throw error;
+    vegetationOverlayStop?.();
+    return renderWithoutFrame();
+  }
   vegetationOverlayStop?.();
   if (cache && vegetationGeometry && (hasVegetationOverlayOverride || !canReuseVegetationOverlay)) {
     cache.vegetationOverlayKey = nextVegetationOverlayKey;
@@ -2479,7 +3207,9 @@ export function renderMountainDetailDEMWithCache(
     options.fullTerrainCameraElevationDeg !== undefined &&
     !isPureHeightmapLayer;
   const needsMountainStage = needsMountainIllustrationStage(options);
-  const mountainIllustration = needsMountainStage
+  const mountainIllustration = live
+    ? liveIllustration
+    : needsMountainStage
     ? renderMountainIllustrationStage(
         dem,
         options,
@@ -2531,7 +3261,7 @@ export function renderMountainDetailDEMWithCache(
     ? vegetationOverlay.rasterPropStandWash
     : undefined;
   const vegetationTransitionWashRGB =
-    layer === 'vegetation_patterns' && mountainIllustrationRGBA
+    layer === 'vegetation_patterns' && mountainIllustrationRGBA && !live
       ? new Uint8ClampedArray(totalCells * 3)
       : undefined;
   const vegetationTransitionStrength = vegetationTransitionWashRGB
@@ -2554,7 +3284,10 @@ export function renderMountainDetailDEMWithCache(
   const hasRoads = !isPureHeightmapLayer && (options.structures?.roads.length ?? 0) > 0;
   const needsTerrainDarkness = needsPropShade || waterTerrainShadeStrength > 0 || hasRoads;
   const flatShade = options.terrainFlatShadeOverride
-    ?? (needsTerrainDarkness ? terrainFlatShade(dem, hillshadeStrength, aoStrength) : 1 - hillshadeStrength * 0.3);
+    ?? (needsTerrainDarkness
+      ? keepLiveInput(keepForLive ? cache : undefined, 'flatShade', live, [hillshadeStrength, aoStrength],
+          () => terrainFlatShade(dem, hillshadeStrength, aoStrength))
+      : 1 - hillshadeStrength * 0.3);
   const showWaterDetails = (options.showWaterDetails ?? true) &&
     options.showOceanDetails !== false;
   const siltLayerActive = layer === 'vegetation_patterns';
@@ -2581,53 +3314,68 @@ export function renderMountainDetailDEMWithCache(
   const grainOffset = Math.floor(options.textureCoordinateOffsetY ?? 0) * grainStride
     + Math.floor(options.textureCoordinateOffsetX ?? 0);
   const siltLineOffsetY = options.textureCoordinateOffsetY ?? 0;
-  const roadLayer = !isPureHeightmapLayer && options.structures?.roads.length
-    ? rasterizeRoadLayer(options.structures.roads, {
-        width,
-        height,
-        offsetX: options.textureCoordinateOffsetX ?? 0,
-        offsetY: options.textureCoordinateOffsetY ?? 0,
-        domainWidth: options.textureCoordinateDomainWidth ?? width,
-        domainHeight: options.textureCoordinateDomainHeight ?? height,
-      }, options.structures.style)
+  const roadFrame = {
+    width,
+    height,
+    offsetX: options.textureCoordinateOffsetX ?? 0,
+    offsetY: options.textureCoordinateOffsetY ?? 0,
+    domainWidth: options.textureCoordinateDomainWidth ?? width,
+    domainHeight: options.textureCoordinateDomainHeight ?? height,
+  };
+  const farmland = resolveFarmlandOptions(options.farmland);
+  const farmDomainScale = Math.max(0.5, grainStride / 2048);
+  const rawFarmTowns = !isPureHeightmapLayer && layer === 'vegetation_patterns' && farmland.enabled
+    ? (options.structures?.towns ?? [])
+    : [];
+  const farmTowns: [number, number, number][] = (rawFarmTowns.length > 64
+    ? [...rawFarmTowns].sort((a, b) => b.size - a.size).slice(0, 64)
+    : rawFarmTowns
+  ).map((town) => [
+    town.u * (roadFrame.domainWidth - 1),
+    town.v * (roadFrame.domainHeight - 1),
+    (22 + Math.max(6, town.size) * 2.8) * farmland.reach * farmDomainScale,
+  ]);
+  const roads = !isPureHeightmapLayer && options.structures?.roads.length ? options.structures : undefined;
+  // Every render request carries its own copy of the roads, hence the text key.
+  const roadLayer = roads
+    ? keepLiveInput(keepForLive ? cache : undefined, 'roadLayer', live,
+        [keepForLive ? JSON.stringify([roads.roads, roads.style, roadFrame]) : ''],
+        () => rasterizeRoadLayer(roads.roads, roadFrame, roads.style))
     : null;
   const roadsInForeground = options.fullTerrainCameraElevationDeg !== undefined;
-  const compositionWindow = options.compositionWindow;
-  const x0 = Math.max(0, Math.floor(compositionWindow?.x0 ?? 0));
-  const y0 = Math.max(0, Math.floor(compositionWindow?.y0 ?? 0));
-  const x1 = Math.min(width, Math.ceil(compositionWindow?.x1 ?? width));
-  const y1 = Math.min(height, Math.ceil(compositionWindow?.y1 ?? height));
 
-  // The vegetation layer composes on the GPU unless a diagnostic overlay
-  // or a road (kept on the CPU loop only) is on; null runs the CPU loop below.
-  const gpuPixels = layer === 'vegetation_patterns'
-    && (options.vegetation?.gpuFields ?? true)
-    && waterOverlay
-    && vegetationWashField
-    && !options.vegetation?.showWetlandDrynessOverlay
-    && !options.vegetation?.showAlpineTreeSuitabilityOverlay
-    && !(erosionOverlayOpacity > 0 && maxErosionDepthM > 0)
-    && !(rainOpacity > 0)
-    && !roadLayer
-    ? composeVegetationLayerGl({
+  // Null runs the CPU loop below. Roads clear their corridor of props in the
+  // shader and are painted over the result afterwards (or, under the terrain
+  // camera, into the foreground layer), as the CPU loop does.
+  const cropToWindow = Boolean(control?.cropToWindow && !roadLayer);
+  const packedWater = waterOverlay?.packed;
+  const compositeInput: VegetationCompositeGlInput | null = composesOnGpu && waterOverlay && vegetationWashField
+    ? {
+        holdLayers: keepForLive,
         width,
         height,
         window: { x0, y0, x1, y1 },
+        frame: frame ?? undefined,
+        cameraLayers: options.fullTerrainCameraElevationDeg !== undefined,
+        cropToWindow,
         u8: {
           biome: dem.biomeType,
           ocean: dem.isOcean,
           river: dem.isRiverChannel,
-          waterAlpha: waterOverlay.waterAlpha,
-          wetlandPriority: waterOverlay.wetlandPuddlePriorityAlpha,
-          waterTone: waterOverlay.waterTone,
+          ...(packedWater ? {} : {
+            waterAlpha: waterOverlay.waterAlpha,
+            wetlandPriority: waterOverlay.wetlandPuddlePriorityAlpha,
+            waterTone: waterOverlay.waterTone,
+            turbulence: waterOverlay.oceanTurbulenceAlpha,
+            outlineBank: waterOverlay.outlineBankAlpha ?? waterOverlay.bankAlpha,
+            flowAlpha: waterOverlay.flowAlpha,
+            flowTone: waterOverlay.flowTone,
+          }),
           waveShadow: waterOverlay.oceanWaveShadowAlpha,
           waveLight: waterOverlay.oceanWaveLightAlpha,
-          turbulence: waterOverlay.oceanTurbulenceAlpha,
-          outlineBank: waterOverlay.outlineBankAlpha ?? waterOverlay.bankAlpha,
-          flowAlpha: waterOverlay.flowAlpha,
-          flowTone: waterOverlay.flowTone,
           oceanFlowAlpha: waterOverlay.oceanFlowAlpha,
           oceanFlowTone: waterOverlay.oceanFlowTone,
+          oceanWaveInk: waterOverlay.oceanWaveInkAlpha,
           crest: waterOverlay.crestAlpha,
           washShadow: vegetationOverlay?.washShadowAlpha,
           flowGuide: vegetationOverlay?.flowGuideAlpha,
@@ -2638,6 +3386,10 @@ export function renderMountainDetailDEMWithCache(
           standShare: vegetationOverlay?.rasterPropStandShare,
           propCharcoal: vegetationOverlay?.rasterPropCharcoalAlpha,
           mountainInk: mountainInkAlpha,
+          roadClear: roadLayer
+            ? keepLiveInput(keepForLive ? cache : undefined, 'roadClear', live, [roadLayer],
+                () => roadPropClearanceMask(roadLayer, totalCells))
+            : undefined,
         },
         f32: {
           normElev: dem.normalizedElevation,
@@ -2652,8 +3404,10 @@ export function renderMountainDetailDEMWithCache(
           backgroundNoise: vegetationOverlay?.backgroundNoise,
           backgroundDryness: vegetationOverlay?.backgroundDryness,
           siltCrease: siltLayerActive && dem.siltCreaseDepth && dem.siltDepth
-            ? buildSiltCreaseLayer(dem, waterOverlay, siltLayers, siltLineOpacity, siltLineStyle,
-                siltLineOffsetX, siltLineOffsetY, x0, y0, x1, y1)
+            ? keepLiveInput(keepForLive ? cache : undefined, 'siltCrease', live,
+                [waterOverlay, siltLineOpacity, JSON.stringify(siltLineStyle), siltLineOffsetX, siltLineOffsetY],
+                () => buildSiltCreaseLayer(dem, waterOverlay, siltLayers, siltLineOpacity, siltLineStyle,
+                  siltLineOffsetX, siltLineOffsetY, x0, y0, x1, y1))
             : undefined,
         },
         rgba: {
@@ -2661,6 +3415,8 @@ export function renderMountainDetailDEMWithCache(
           standWash,
           illustration: mountainIllustrationRGBA,
           material: mountainMaterialRGBA,
+          waterBody: packedWater?.body,
+          waterMarks: packedWater?.marks,
         },
         washGrid: vegetationWashField.grid,
         biomeColors: Float32Array.from({ length: 256 * 3 }, (_, index) =>
@@ -2687,6 +3443,7 @@ export function renderMountainDetailDEMWithCache(
         },
         dune: {
           enabled: desertDuneOptions.enabled,
+          coastalEnabled: desertDuneOptions.coastalDunes,
           colorVariation: desertDuneOptions.colorVariation,
           highlight: desertDuneOptions.highlight,
           washShadow: desertDuneOptions.washShadow,
@@ -2708,6 +3465,7 @@ export function renderMountainDetailDEMWithCache(
           waterDeep: waterDeepColor,
           waterOutline: waterOutlineColor,
           waterFlow: waterFlowColor,
+          oceanWaveInk: oceanWaveInkColor,
           vegetationInk: vegetationInkColor,
           aridInk: aridInkColor,
           propOutline: propOutlineColor,
@@ -2717,19 +3475,52 @@ export function renderMountainDetailDEMWithCache(
         },
         biomeTransitionStrength: vegetationBiomeTransitionStrength,
         motifShadowStrength: options.vegetation?.motifShadowStrength ?? 0,
+        oceanWaveInkOpacity,
+        waterRiverBankHalo,
+        waterCenterSheen,
+        farmTowns,
+        farmland: {
+          parcelScale: farmland.parcelScale,
+          oceanSetback: farmland.oceanSetback,
+          maxSlopeDeg: farmland.maxSlopeDeg,
+          maxElevation: farmland.maxElevation,
+          intensity: farmland.intensity,
+          pastureShare: farmland.pastureShare,
+          hedgerowDensity: farmland.hedgerowDensity,
+          clearForests: farmland.clearForests,
+        },
+      }
+    : null;
+  // Roads are painted on the CPU: into the camera's foreground, or the image.
+  const liveComposite = live
+    ? drawLiveCompositeGl(compositeInput!, {
+        pixels: Boolean(roadLayer && !roadsInForeground),
+        foreground: Boolean(roadLayer && roadsInForeground),
       })
     : null;
-  profiler?.recordMetric('final composition on GPU', gpuPixels ? 1 : 0, 'gpu');
+  if (live && !liveComposite) throw new LiveFrameUnavailable();
+  const composed: Partial<VegetationCompositeGlResult> | null = liveComposite
+    ?? (compositeInput && composeVegetationLayerGl(compositeInput));
+  profiler?.recordMetric('final composition on GPU', composed ? 1 : 0, 'gpu');
+  if (frame && !composed) {
+    compositionStop?.();
+    return renderWithoutFrame();
+  }
+  const pixels = composed?.pixels ?? new Uint8ClampedArray(live ? 0 : totalCells * 4);
 
   let propTerrainShade: Float32Array | undefined;
   let terrainDarkness: Float32Array | undefined;
-  // The CPU loop and the camera's foreground props read these per pixel.
-  if (needsTerrainDarkness && (!gpuPixels || options.fullTerrainCameraElevationDeg !== undefined)) {
-    terrainDarkness = new Float32Array(totalCells);
+  // The CPU loop, the roads and the camera's foreground props read these per pixel.
+  const buildTerrainDarkness = (): Float32Array => {
+    const darkness = new Float32Array(totalCells);
     for (let i = 0; i < totalCells; i++) {
       const terrainShade = 1 - hillshadeStrength * (1 - dem.hillshade[i] * (1.0 - aoStrength + aoStrength * dem.ambientOcclusion[i]));
-      terrainDarkness[i] = Math.max(0, Math.min(1, (flatShade - terrainShade) / Math.max(0.01, flatShade)));
+      darkness[i] = Math.max(0, Math.min(1, (flatShade - terrainShade) / Math.max(0.01, flatShade)));
     }
+    return darkness;
+  };
+  if (needsTerrainDarkness && !composed) {
+    terrainDarkness = buildTerrainDarkness();
     if (needsPropShade) {
       propTerrainShade = new Float32Array(totalCells);
       for (let i = 0; i < totalCells; i++) {
@@ -2739,24 +3530,45 @@ export function renderMountainDetailDEMWithCache(
   }
   // Roads take the terrain's hillshade like the props standing beside them:
   // shadow-side slopes darken the ink, bridge decks and fills.
-  let roadShade: Float32Array | undefined;
-  if (roadLayer && terrainDarkness) {
-    roadShade = new Float32Array(totalCells);
-    for (let index = 0; index < totalCells; index++) {
-      roadShade[index] = 1 - propTerrainShadeStrength * terrainDarkness[index];
+  const roadShade = roadLayer && needsTerrainDarkness
+    ? keepLiveInput(keepForLive ? cache : undefined, 'roadShade', live,
+        [hillshadeStrength, aoStrength, flatShade, propTerrainShadeStrength], () => {
+          const darkness = terrainDarkness ?? buildTerrainDarkness();
+          const shade = new Float32Array(totalCells);
+          for (let index = 0; index < totalCells; index++) {
+            shade[index] = 1 - propTerrainShadeStrength * darkness[index];
+          }
+          return shade;
+        })
+    : undefined;
+  const roadRGB = new Float64Array(3);
+  const farmClearMaskCPU = !composed && farmTowns.length > 0 && options.fullTerrainCameraElevationDeg !== undefined
+    ? new Float32Array(totalCells).fill(1)
+    : undefined;
+  if (composed) {
+    // User roads sit above props (the last step of the CPU loop below).
+    if (roadLayer && !roadsInForeground) {
+      for (let y = y0; y < y1; y++) for (let i = y * width + x0; i < y * width + x1; i++) {
+        if (roadPropClearanceAt(roadLayer, i) <= 0 && !(roadLayer.shadow?.alpha[i])) continue;
+        const idx4 = i * 4;
+        roadRGB[0] = pixels[idx4];
+        roadRGB[1] = pixels[idx4 + 1];
+        roadRGB[2] = pixels[idx4 + 2];
+        blendRoadPixel(roadRGB, roadLayer, i, roadShade?.[i] ?? 1);
+        pixels[idx4] = roadRGB[0];
+        pixels[idx4 + 1] = roadRGB[1];
+        pixels[idx4 + 2] = roadRGB[2];
+      }
     }
   }
-  if (gpuPixels) {
-    pixels.set(gpuPixels);
-  }
-  if (!gpuPixels) for (let y = y0; y < y1; y++) for (let i = y * width + x0; i < y * width + x1; i++) {
+  if (!composed) for (let y = y0; y < y1; y++) for (let i = y * width + x0; i < y * width + x1; i++) {
     const idx4 = i * 4;
     // Props are the foreground surface of the map. Keep this coverage value
     // available before the water detail pass so shoreline/river ink cannot
     // be painted through a tree crown or a boulder outline. The underlying
     // water wash remains visible through anti-aliased prop edges, preserving
     // the authored raster appearance while making draw order unambiguous.
-    const rasterPropCoverage = Math.max(
+    let rasterPropCoverage = Math.max(
       (vegetationOverlay?.rasterPropRGBA?.[idx4 + 3] ?? 0) / 255,
       (vegetationOverlay?.rasterPropCharcoalAlpha?.[i] ?? 0) / 255,
     );
@@ -2979,7 +3791,7 @@ export function renderMountainDetailDEMWithCache(
         // Dune sand uses its own wash: the overlay tone here is the dune
         // highlight/shade, and the shared wash stops would push pale sand
         // towards olive (their dark stop cuts red hardest).
-        const washColor: RGB = isDesertDunePixel(desertDuneOptions, dem.biomeType[i])
+        const washColor: RGB = isAnyDunePixel(desertDuneOptions, dem.biomeType[i])
           ? shadeDuneSand([cr, cg, cb], flowTone, desertDuneOptions, washNoise, desertSpotColor)
           : flowPosition < 0.5
             ? mixRGB(outer, middle, flowPosition * 2)
@@ -3155,7 +3967,7 @@ export function renderMountainDetailDEMWithCache(
     if (layer === 'vegetation_patterns') {
       // Dunes are lit by their own sun shading; a wash shadow cast from
       // their tone edges would add offset grey copies of every crest.
-      const washShadowAlpha = isDesertDunePixel(desertDuneOptions, dem.biomeType[i])
+      const washShadowAlpha = isAnyDunePixel(desertDuneOptions, dem.biomeType[i])
         ? 0
         : (vegetationOverlay?.washShadowAlpha[i] ?? 0) / 255;
       if (washShadowAlpha > 0) {
@@ -3193,6 +4005,7 @@ export function renderMountainDetailDEMWithCache(
         toneNorm,
         waterShallowColor,
         waterDeepColor,
+        waterCenterSheen,
       );
 
       const waterShade = 1 - waterTerrainShadeStrength * (terrainDarkness?.[i] ?? 0);
@@ -3255,6 +4068,81 @@ export function renderMountainDetailDEMWithCache(
         b = waterB;
       }
     }
+
+    const rawStandCover = (vegetationOverlay?.rasterPropStandCover?.[i] ?? 0) / 255;
+    let farmMask = 0;
+    if (
+      !paintedWater &&
+      layer === 'vegetation_patterns' &&
+      farmTowns.length > 0 &&
+      dem.isOcean[i] === 0 &&
+      dem.isRiverChannel[i] === 0 &&
+      !isAnyDunePixel(desertDuneOptions, dem.biomeType[i]) &&
+      (farmland.clearForests || rawStandCover < 0.055)
+    ) {
+      const pxLocal = i - y * width;
+      const gx = siltLineOffsetX + pxLocal;
+      const gy = siltLineOffsetY + y;
+      const [fr, fg, fb, fm] = applyFarmlandRGB(
+        r,
+        g,
+        b,
+        pxLocal,
+        y,
+        gx,
+        gy,
+        farmDomainScale,
+        dem.biomeType[i],
+        dem.slopeDeg[i],
+        dem.normalizedElevation[i],
+        dem.siltDepth?.[i] ?? 0,
+        0.55 + 0.45 * effectiveShade,
+        farmTowns,
+        dem.isOcean,
+        width,
+        height,
+        farmland,
+        roadLayer ? 1 - roadPropClearanceAt(roadLayer, i) : 1,
+      );
+      r = fr;
+      g = fg;
+      b = fb;
+      farmMask = fm;
+    }
+    if (
+      !paintedWater &&
+      layer === 'vegetation_patterns' &&
+      showWaterDetails &&
+      waterRiverBankHalo > 0.005 &&
+      waterOverlay &&
+      dem.isOcean[i] === 0 &&
+      !isAnyDunePixel(desertDuneOptions, dem.biomeType[i])
+    ) {
+      const pxLocal = i - y * width;
+      const bankHalo = computeRiverBankHaloCPU(
+        waterOverlay.waterAlpha,
+        dem.isOcean,
+        width,
+        height,
+        pxLocal,
+        y,
+        farmDomainScale,
+      );
+      if (bankHalo > 0.01) {
+        const gx = siltLineOffsetX + pxLocal;
+        const gy = siltLineOffsetY + y;
+        const bankNoise = 0.66 + 0.54 * farmValueNoise(gx / (9 * farmDomainScale) + 3.7, gy / (9 * farmDomainScale) + 11.2);
+        const slopeSoft = 1 - smoothStepJs(16, 36, dem.slopeDeg[i]) * 0.65;
+        const lipAlpha = Math.min(0.68, bankHalo * bankNoise * slopeSoft * waterRiverBankHalo);
+        const ws = 0.55 + 0.45 * effectiveShade;
+        r = Math.round(r * (1 - lipAlpha) + Math.min(255, 226 * ws) * lipAlpha);
+        g = Math.round(g * (1 - lipAlpha) + Math.min(255, 211 * ws) * lipAlpha);
+        b = Math.round(b * (1 - lipAlpha) + Math.min(255, 174 * ws) * lipAlpha);
+      }
+    }
+    const farmClear = farmland.clearForests ? 1 - smoothStepJs(0.18, 0.45, farmMask) : 1;
+    if (farmClearMaskCPU && farmClear < 1) farmClearMaskCPU[i] = farmClear;
+    rasterPropCoverage *= farmClear;
 
     // Diagnostic overlay for the exact visible-water dryness response used
     // by raster wetland shrub placement. Keep it below every ink layer and
@@ -3334,7 +4222,7 @@ export function renderMountainDetailDEMWithCache(
     // The ground's colours and washes before any linework, shown under
     // forest stands (see rasterPropStandCover). Stand areas already keep off
     // the painted water; only crowns rise over it.
-    const standCover = (vegetationOverlay?.rasterPropStandCover?.[i] ?? 0) / 255;
+    const standCover = ((vegetationOverlay?.rasterPropStandCover?.[i] ?? 0) / 255) * farmClear;
     let groundR = paintedWater ? landR : r;
     let groundG = paintedWater ? landG : g;
     let groundB = paintedWater ? landB : b;
@@ -3403,14 +4291,15 @@ export function renderMountainDetailDEMWithCache(
     // Grainy motif/guide shadows sit below the actual ink and are clipped to
     // the same dry-land mask. Their displacement follows the detail renderer's
     // sun, while the renderer breaks the footprint into printed specks.
-    const flowInkColor = isAridBiome(dem.biomeType[i])
+    const flowInkColor = isAridInkBiome(dem.biomeType[i], desertDuneOptions.coastalDunes)
       ? aridInkColor
       : vegetationInkColor;
     // The motif shadow is cast from all ink, dune lines included. On dunes it
     // reads as thick untapered strokes beside each crest, so skip it there.
-    const vegetationShadowAlpha = isDesertDunePixel(desertDuneOptions, dem.biomeType[i])
+    const farmInkClip = 1 - farmMask * 0.85;
+    const vegetationShadowAlpha = isAnyDunePixel(desertDuneOptions, dem.biomeType[i])
       ? 0
-      : (vegetationOverlay?.shadowAlpha[i] ?? 0) / 255 * vegetationSiltClip;
+      : (vegetationOverlay?.shadowAlpha[i] ?? 0) / 255 * vegetationSiltClip * farmInkClip;
     if (vegetationShadowAlpha > 0) {
       const shadow = [
         Math.max(0, Math.round(flowInkColor[0] * 0.62)),
@@ -3425,7 +4314,7 @@ export function renderMountainDetailDEMWithCache(
     // Vegetation is a standalone cartographic ink layer. It sits above the
     // pale flow wash and optional terrain contours, while final water outlines
     // are still composited last so shorelines remain authoritative.
-    const vegetationAlpha = (vegetationOverlay?.alpha[i] ?? 0) / 255 * vegetationSiltClip;
+    const vegetationAlpha = (vegetationOverlay?.alpha[i] ?? 0) / 255 * vegetationSiltClip * farmInkClip;
     if (vegetationAlpha > 0) {
       r = blendContourColor(r, flowInkColor[0], vegetationAlpha);
       g = blendContourColor(g, flowInkColor[1], vegetationAlpha);
@@ -3477,19 +4366,20 @@ export function renderMountainDetailDEMWithCache(
         g = blendContourColor(g, Math.round(waveColor[1]), finalAlpha);
         b = blendContourColor(b, Math.round(waveColor[2]), finalAlpha);
       }
+      const foamAlpha = showWaterDetails
+        ? ((waterOverlay.crestAlpha?.[i] ?? 0) / 255) * (1 - rasterPropCoverage)
+        : 0;
       const oceanWaveInkAlpha = showWaterDetails
         ? ((waterOverlay.oceanWaveInkAlpha?.[i] ?? 0) / 255) *
-          (1 - rasterPropCoverage) * OCEAN_WAVE_INK_OPACITY
+          (1 - rasterPropCoverage) * oceanWaveInkOpacity *
+          Math.max(0, 1 - foamAlpha * 1.6)
         : 0;
       if (oceanWaveInkAlpha > 0) {
-        const finalAlpha = Math.min(0.72, oceanWaveInkAlpha);
+        const finalAlpha = Math.min(0.92, oceanWaveInkAlpha);
         r = blendContourColor(r, oceanWaveInkColor[0], finalAlpha);
         g = blendContourColor(g, oceanWaveInkColor[1], finalAlpha);
         b = blendContourColor(b, oceanWaveInkColor[2], finalAlpha);
       }
-      const foamAlpha = showWaterDetails
-        ? ((waterOverlay.crestAlpha?.[i] ?? 0) / 255) * (1 - rasterPropCoverage)
-        : 0;
       if (foamAlpha > 0) {
         const foamColor = mixRGB(waterShallowColor, [246, 242, 224], 0.78);
         const finalAlpha = Math.min(0.9, foamAlpha);
@@ -3557,7 +4447,7 @@ export function renderMountainDetailDEMWithCache(
     }
     // The stand wash mixes its tree colour into the washed ground beneath
     // as paint mixes, from the ground at 0 to the tree colour at 1.
-    const standWashAmount = (standWash?.[idx4 + 3] ?? 0) / 255;
+    const standWashAmount = ((standWash?.[idx4 + 3] ?? 0) / 255) * farmClear;
     if (standWashAmount > 0) {
       r = mixPaintChannel(r, standWash![idx4], standWashAmount);
       g = mixPaintChannel(g, standWash![idx4 + 1], standWashAmount);
@@ -3592,7 +4482,7 @@ export function renderMountainDetailDEMWithCache(
     // watercolor/canvas pixels may cover the water wash and shoreline outline,
     // matching the intended prop-over-water order. Raster prop shadows are
     // currently disabled in the vegetation overlay.
-    const roadPropKeep = roadLayer ? 1 - roadPropClearanceAt(roadLayer, i) : 1;
+    const roadPropKeep = (roadLayer ? 1 - roadPropClearanceAt(roadLayer, i) : 1) * farmClear;
     const rasterPropShadowAlpha =
       ((vegetationOverlay?.rasterPropShadowAlpha?.[i] ?? 0) / 255) *
       (options.vegetation?.motifShadowStrength ?? 0) * roadPropKeep;
@@ -3647,42 +4537,13 @@ export function renderMountainDetailDEMWithCache(
     // the terrain camera they are painted into the foreground layer instead,
     // which the camera draws after its ridge ink.
     if (roadLayer && !roadsInForeground) {
-      const shade = roadShade?.[i] ?? 1;
-      const roadShadow = (roadLayer.shadow?.alpha[i] ?? 0) / 255 * roadLayer.opacity;
-      if (roadShadow > 0 && roadLayer.shadow) {
-        const color = roadLayer.shadow.colors[roadLayer.shadow.colorIndex[i]];
-        r = blendContourColor(r, color[0] * shade, roadShadow);
-        g = blendContourColor(g, color[1] * shade, roadShadow);
-        b = blendContourColor(b, color[2] * shade, roadShadow);
-      }
-      const roadOutline = (roadLayer.outline?.[i] ?? 0) / 255 * roadLayer.opacity;
-      if (roadOutline > 0) {
-        const color = roadLayer.outlineColors[roadLayer.outlineColorIndex![i]];
-        r = blendContourColor(r, color[0] * shade, roadOutline);
-        g = blendContourColor(g, color[1] * shade, roadOutline);
-        b = blendContourColor(b, color[2] * shade, roadOutline);
-      }
-      const roadInk = roadLayer.ink[i] / 255 * roadLayer.opacity;
-      if (roadInk > 0) {
-        const roadColor = roadLayer.inkColors[roadLayer.inkColorIndex[i]] ?? roadLayer.inkColors[0];
-        r = blendContourColor(r, roadColor[0] * shade, roadInk);
-        g = blendContourColor(g, roadColor[1] * shade, roadInk);
-        b = blendContourColor(b, roadColor[2] * shade, roadInk);
-      }
-      const roadFill = roadLayer.fill[i] / 255 * roadLayer.opacity;
-      if (roadFill > 0) {
-        const fillColor = roadLayer.bridgeColor;
-        r = blendContourColor(r, fillColor[0] * shade, roadFill);
-        g = blendContourColor(g, fillColor[1] * shade, roadFill);
-        b = blendContourColor(b, fillColor[2] * shade, roadFill);
-      }
-      const roadBridgeOutline = (roadLayer.bridgeOutline?.[i] ?? 0) / 255 * roadLayer.opacity;
-      if (roadBridgeOutline > 0) {
-        const color = roadLayer.bridgeOutlineColor;
-        r = blendContourColor(r, color[0] * shade, roadBridgeOutline);
-        g = blendContourColor(g, color[1] * shade, roadBridgeOutline);
-        b = blendContourColor(b, color[2] * shade, roadBridgeOutline);
-      }
+      roadRGB[0] = r;
+      roadRGB[1] = g;
+      roadRGB[2] = b;
+      blendRoadPixel(roadRGB, roadLayer, i, roadShade?.[i] ?? 1);
+      r = roadRGB[0];
+      g = roadRGB[1];
+      b = roadRGB[2];
     }
 
     pixels[idx4 + 0] = r;
@@ -3693,19 +4554,27 @@ export function renderMountainDetailDEMWithCache(
 
   compositionStop?.();
 
-  if (cache) cache.stats.composites++;
-  const image = typeof ImageData !== 'undefined'
-    ? new ImageData(pixels, width, height)
-    : { width, height, data: pixels } as unknown as ImageData;
-  const foregroundPropsRGBA = options.fullTerrainCameraElevationDeg !== undefined
-    ? createForegroundPropRGBA(vegetationOverlay, width, height, propOutlineColor, propTerrainShade, roadLayer, roadShade)
+  if (cache && !live) cache.stats.composites++;
+  if (live && options.fullTerrainCameraElevationDeg === undefined) {
+    return { width, height, image: liveComposite!.image, pixels: liveComposite!.pixels };
+  }
+  const imageWidth = composed && cropToWindow ? x1 - x0 : width;
+  const imageHeight = composed && cropToWindow ? y1 - y0 : height;
+  const image = live
+    ? { width, height, data: pixels } as unknown as ImageData
+    : typeof ImageData !== 'undefined'
+    ? new ImageData(pixels, imageWidth, imageHeight)
+    : { width: imageWidth, height: imageHeight, data: pixels } as unknown as ImageData;
+  if (composed?.foreground && roadLayer) paintRoadForeground(composed.foreground, roadLayer, roadShade);
+  const foregroundPropsRGBA = options.fullTerrainCameraElevationDeg !== undefined && !live
+    ? composed?.foreground ?? createForegroundPropRGBA(vegetationOverlay, width, height, propOutlineColor, propTerrainShade, roadLayer, roadShade, farmClearMaskCPU)
     : undefined;
   if (foregroundPropsRGBA) {
     (image as MountainDetailImageData).foregroundPropsRGBA = foregroundPropsRGBA;
   }
-  const overlayStandCover = vegetationOverlay?.rasterPropStandCover;
+  const overlayStandCover = composed?.standCover ?? vegetationOverlay?.rasterPropStandCover;
   const standCover = options.fullTerrainCameraElevationDeg !== undefined
-    && overlayStandCover?.length === totalCells
+    && overlayStandCover?.length === imageWidth * imageHeight
     ? overlayStandCover
     : undefined;
   if (standCover) (image as MountainDetailImageData).standCover = standCover;
@@ -3767,16 +4636,38 @@ export function renderMountainDetailDEMWithCache(
   };
   // Prepare the projection here so it can travel with the frame; the camera
   // reuses it because its output size matches the composited image.
-  const cameraProjection = prepareFullTerrainCameraProjection(dem, {
-    ...cameraSettings,
-    outputWidth: width,
-    outputHeight: height,
-  });
-  const cameraImage = renderFullTerrainCamera(dem, image, {
-    ...cameraSettings,
-    projection: cameraProjection,
-    foregroundSource,
-  }) as MountainDetailImageData;
+  const cameraProjection = keepLiveInput(
+    keepForLive ? cache : undefined,
+    'cameraProjection',
+    live,
+    [cameraSettings.elevationField, cameraSettings.cameraType, cameraSettings.elevationDeg, cameraSettings.heightExaggeration],
+    () => prepareFullTerrainCameraProjection(dem, {
+      ...cameraSettings,
+      outputWidth: width,
+      outputHeight: height,
+    }),
+  );
+  if (live) {
+    const drawn = drawLiveCameraGl(dem, { ...cameraSettings, projection: cameraProjection }, { width, height },
+      liveComposite!, standCover);
+    if (!drawn) throw new LiveFrameUnavailable();
+    return { width, height, image: drawn, cameraProjection };
+  }
+  const cameraStop = profiler?.begin('terrain camera');
+  const cameraPixels = options.gpuRenderMode !== 'cpuExact'
+    ? renderFullTerrainCameraGl(dem, image, { ...cameraSettings, projection: cameraProjection }, {
+        foreground: foregroundPropsRGBA,
+        standCover,
+      }, keepForLive)
+    : null;
+  const cameraImage = (cameraPixels
+    ? new ImageData(cameraPixels, width, height)
+    : renderFullTerrainCamera(dem, image, {
+        ...cameraSettings,
+        projection: cameraProjection,
+        foregroundSource,
+      })) as MountainDetailImageData;
+  cameraStop?.();
   cameraImage.cameraProjection = cameraProjection;
   detailStop?.();
   return cameraImage;

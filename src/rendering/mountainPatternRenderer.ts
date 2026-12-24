@@ -73,6 +73,8 @@ function mountainBiomeDetailBoost(biome: number): number {
  */
 export interface MountainFieldCache {
   entries: Map<string, MountainFieldCacheEntry>;
+  /** Keeps only these entries, for callers that can't afford every field. */
+  only?: ReadonlySet<string>;
 }
 
 interface MountainFieldCacheEntry {
@@ -91,11 +93,19 @@ export interface MountainFieldCacheSession {
   misses: number;
 }
 
+const CREST_NETWORK_FIELD = 'pattern crest network';
+const SURFACE_FIELD = 'pattern surface material';
+
 /** Stable cache source standing in for a DEM without a visual water mask. */
 const NO_VISUAL_WATER_MASK = new Uint8Array(0);
 
 export function createMountainFieldCache(): MountainFieldCache {
   return { entries: new Map() };
+}
+
+/** Keeps the detected crests and surface material, but none of the smoothed fields. */
+export function createMountainCrestCache(): MountainFieldCache {
+  return { entries: new Map(), only: new Set([SURFACE_FIELD, CREST_NETWORK_FIELD]) };
 }
 
 /**
@@ -173,7 +183,7 @@ export function cachedMountainField<T>(
   signature: string,
   build: () => T,
 ): T {
-  if (!session) return build();
+  if (!session || (session.cache.only && !session.cache.only.has(key))) return build();
   const fingerprints = sources.map(source => fingerprintFor(session, source));
   const entry = session.cache.entries.get(key);
   const reusable = Boolean(
@@ -200,6 +210,48 @@ export function cachedMountainField<T>(
     value,
   });
   return value;
+}
+
+/**
+ * Points hashed by grid cell in flat arrays. A cell's points come in ascending
+ * index order, so ties between candidates resolve by index.
+ */
+class PointGrid {
+  private readonly mask: number;
+  private readonly head: Int32Array;
+  private readonly next: Int32Array;
+  private readonly cellX: Int32Array;
+  private readonly cellY: Int32Array;
+
+  constructor(count: number, cellOf: (index: number, axis: 0 | 1) => number, accepts?: (index: number) => boolean) {
+    let size = 16;
+    while (size < count * 2) size *= 2;
+    this.mask = size - 1;
+    this.head = new Int32Array(size).fill(-1);
+    this.next = new Int32Array(count);
+    this.cellX = new Int32Array(count);
+    this.cellY = new Int32Array(count);
+    for (let index = count - 1; index >= 0; index--) {
+      const cx = this.cellX[index] = cellOf(index, 0), cy = this.cellY[index] = cellOf(index, 1);
+      if (accepts && !accepts(index)) continue;
+      const slot = this.slot(cx, cy);
+      this.next[index] = this.head[slot];
+      this.head[slot] = index;
+    }
+  }
+
+  private slot(cx: number, cy: number): number {
+    const hash = Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663);
+    return (hash ^ (hash >>> 15)) & this.mask;
+  }
+
+  /** Appends the points of a cell to `found` from `count` on and returns the new count. */
+  collect(cx: number, cy: number, found: number[], count: number): number {
+    for (let index = this.head[this.slot(cx, cy)]; index >= 0; index = this.next[index]) {
+      if (this.cellX[index] === cx && this.cellY[index] === cy) found[count++] = index;
+    }
+    return count;
+  }
 }
 
 /** Walk edges through junctions in their straightest direction. Texture and
@@ -268,17 +320,8 @@ export function joinMountainChains<T extends { x: number; y: number }>(
       { path, atStart: true, ...endpoint(chain, true) },
       { path, atStart: false, ...endpoint(chain, false) },
     ]);
-    const buckets = new Map<number, number[]>();
     const cellX = (value: number) => Math.floor((value + offsetX) / Math.max(1, maxGap));
     const cellY = (value: number) => Math.floor((value + offsetY) / Math.max(1, maxGap));
-    // Exact integer key (cells stay far inside +/-2^21), avoiding a string
-    // allocation for each of the nine bucket probes per endpoint.
-    const cellKey = (cx: number, cy: number) => (cx + 2097152) * 4194304 + (cy + 2097152);
-    for (let i = 0; i < ends.length; i++) {
-      const e = ends[i], key = cellKey(cellX(e.point.x), cellY(e.point.y));
-      const bucket = buckets.get(key);
-      if (bucket) bucket.push(i); else buckets.set(key, [i]);
-    }
     const nearest = new Int32Array(ends.length).fill(-1);
     const nearestScore = new Float32Array(ends.length).fill(Infinity);
     // Flat endpoint arrays keep the candidate scan (hundreds of millions of
@@ -290,6 +333,8 @@ export function joinMountainChains<T extends { x: number; y: number }>(
       const e = ends[i];
       endX[i] = e.point.x; endY[i] = e.point.y; endDx[i] = e.dx; endDy[i] = e.dy; endPath[i] = e.path;
     }
+    const grid = new PointGrid(ends.length, (i, axis) => axis === 0 ? cellX(endX[i]) : cellY(endY[i]));
+    const candidates: number[] = [];
     // Conservative squared-distance reject: anything beyond this is certainly
     // farther than maxGap, so only near candidates pay for Math.hypot.
     const maxGapSquaredSlack = maxGap * maxGap * (1 + 1e-9);
@@ -297,9 +342,9 @@ export function joinMountainChains<T extends { x: number; y: number }>(
       const ax = endX[i], ay = endY[i], adx = endDx[i], ady = endDy[i], apath = endPath[i];
       const cx = cellX(ax), cy = cellY(ay);
       for (let by = cy - 1; by <= cy + 1; by++) for (let bx = cx - 1; bx <= cx + 1; bx++) {
-        const candidates = buckets.get(cellKey(bx, by));
-        if (!candidates) continue;
-        for (const j of candidates) {
+        const count = grid.collect(bx, by, candidates, 0);
+        for (let candidate = 0; candidate < count; candidate++) {
+          const j = candidates[candidate];
           if (apath === endPath[j]) continue;
           const vx = endX[j] - ax, vy = endY[j] - ay;
           if (vx * vx + vy * vy > maxGapSquaredSlack) continue;
@@ -356,6 +401,22 @@ export function joinMountainChains<T extends { x: number; y: number }>(
   return result;
 }
 
+/**
+ * `sampleScalarField` for float32 fields only. The shared sampler sees many
+ * array types, which keeps the engine from specializing it for these loops.
+ */
+function sampleFloatField(field: Float32Array, width: number, height: number, x: number, y: number): number {
+  const clampedX = x > 0 ? (x < width - 1 ? x : width - 1) : 0;
+  const clampedY = y > 0 ? (y < height - 1 ? y : height - 1) : 0;
+  const x0 = Math.floor(clampedX), y0 = Math.floor(clampedY);
+  const x1 = x0 + 1 < width ? x0 + 1 : x0;
+  const row0 = y0 * width, row1 = y0 + 1 < height ? row0 + width : row0;
+  const tx = clampedX - x0, ty = clampedY - y0;
+  const top = field[row0 + x0] * (1 - tx) + field[row0 + x1] * tx;
+  const bottom = field[row1 + x0] * (1 - tx) + field[row1 + x1] * tx;
+  return top * (1 - ty) + bottom * ty;
+}
+
 /** Pixel distance to the nearest detected crest, used to concentrate fall
  * lines near the main ridge while retaining deterministic tile coordinates. */
 function buildMountainRidgeDistance(points: MountainLinePoint[], width: number, height: number): Float32Array {
@@ -365,19 +426,41 @@ function buildMountainRidgeDistance(points: MountainLinePoint[], width: number, 
     if (x < 0 || y < 0 || x >= width || y >= height) continue;
     distance[y * width + x] = 0;
   }
-  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
-    const i = y * width + x;
-    if (x > 0) distance[i] = Math.min(distance[i], distance[i - 1] + 1);
-    if (y > 0) distance[i] = Math.min(distance[i], distance[i - width] + 1);
-    if (x > 0 && y > 0) distance[i] = Math.min(distance[i], distance[i - width - 1] + 1.4143);
-    if (x + 1 < width && y > 0) distance[i] = Math.min(distance[i], distance[i - width + 1] + 1.4143);
+  // Each cell takes the least of itself and four settled neighbours; rounding
+  // to float32 keeps their order, so one store per cell gives the same value.
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let left = Infinity;
+    for (let x = 0; x < width; x++) {
+      const i = row + x;
+      let value = distance[i];
+      if (left + 1 < value) value = left + 1;
+      if (y > 0) {
+        const above = distance[i - width] + 1;
+        if (above < value) value = above;
+        if (x > 0) { const diagonal = distance[i - width - 1] + 1.4143; if (diagonal < value) value = diagonal; }
+        if (x + 1 < width) { const diagonal = distance[i - width + 1] + 1.4143; if (diagonal < value) value = diagonal; }
+      }
+      distance[i] = value;
+      left = distance[i];
+    }
   }
-  for (let y = height - 1; y >= 0; y--) for (let x = width - 1; x >= 0; x--) {
-    const i = y * width + x;
-    if (x + 1 < width) distance[i] = Math.min(distance[i], distance[i + 1] + 1);
-    if (y + 1 < height) distance[i] = Math.min(distance[i], distance[i + width] + 1);
-    if (x + 1 < width && y + 1 < height) distance[i] = Math.min(distance[i], distance[i + width + 1] + 1.4143);
-    if (x > 0 && y + 1 < height) distance[i] = Math.min(distance[i], distance[i + width - 1] + 1.4143);
+  for (let y = height - 1; y >= 0; y--) {
+    const row = y * width;
+    let right = Infinity;
+    for (let x = width - 1; x >= 0; x--) {
+      const i = row + x;
+      let value = distance[i];
+      if (right + 1 < value) value = right + 1;
+      if (y + 1 < height) {
+        const below = distance[i + width] + 1;
+        if (below < value) value = below;
+        if (x + 1 < width) { const diagonal = distance[i + width + 1] + 1.4143; if (diagonal < value) value = diagonal; }
+        if (x > 0) { const diagonal = distance[i + width - 1] + 1.4143; if (diagonal < value) value = diagonal; }
+      }
+      distance[i] = value;
+      right = distance[i];
+    }
   }
   return distance;
 }
@@ -421,36 +504,98 @@ function selectStructuralRidgeChains(
   const minimumSignal = density < 1 ? (1 - density) * 0.24 : 0;
   const targetCount = density < 1 ? Math.ceil(candidates.length * density) : Infinity;
   const selected: MountainLinePoint[][] = [];
+  const samples = 7;
   const sampleAt = (points: MountainLinePoint[], t: number) => {
     const index = Math.min(points.length - 1, Math.round(t * (points.length - 1)));
     return points[index];
+  };
+  // Each chain's samples and tangents are fixed, so they are taken once
+  // rather than for every pair; the pair test below repeats the original
+  // arithmetic in the original order, so the decisions are unchanged.
+  interface ChainSamples {
+    x: Float64Array; y: Float64Array;
+    tx: Float64Array; ty: Float64Array; tl: Float64Array;
+    minX: number; minY: number; maxX: number; maxY: number;
+  }
+  const sampleChain = (points: MountainLinePoint[]): ChainSamples => {
+    const chain: ChainSamples = {
+      x: new Float64Array(samples), y: new Float64Array(samples),
+      tx: new Float64Array(samples), ty: new Float64Array(samples), tl: new Float64Array(samples),
+      minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity,
+    };
+    for (let sample = 0; sample < samples; sample++) {
+      const a = sampleAt(points, sample / (samples - 1));
+      const ai = sampleAt(points, Math.min(1, sample / (samples - 1) + 0.03));
+      chain.x[sample] = a.x;
+      chain.y[sample] = a.y;
+      chain.tx[sample] = ai.x - a.x;
+      chain.ty[sample] = ai.y - a.y;
+      chain.tl[sample] = Math.max(1e-6, Math.hypot(ai.x - a.x, ai.y - a.y));
+      chain.minX = Math.min(chain.minX, a.x);
+      chain.minY = Math.min(chain.minY, a.y);
+      chain.maxX = Math.max(chain.maxX, a.x);
+      chain.maxY = Math.max(chain.maxY, a.y);
+    }
+    return chain;
+  };
+  const maxDistance = 12 * scale;
+  // Every sample pair is at least the gap between the two sample boxes
+  // apart, so a pair whose boxes are further apart than the duplicate
+  // distance can't average below it (a small margin covers rounding).
+  const rejectGap = maxDistance * (1 + 1e-9) + 1e-9;
+  // Retained chains are indexed by their sample box, widened by that gap,
+  // in a uniform grid; a candidate only meets the chains in its own cells.
+  const cellSize = Math.max(64, 4 * maxDistance);
+  const grid = new Map<number, number[]>();
+  const retained: ChainSamples[] = [];
+  const seen: number[] = [];
+  let visit = 0;
+  const cellKey = (cx: number, cy: number) => (cx + 1_048_576) * 2_097_152 + (cy + 1_048_576);
+  const isDuplicate = (candidate: ChainSamples, other: ChainSamples): boolean => {
+    const gapX = Math.max(other.minX - candidate.maxX, candidate.minX - other.maxX);
+    const gapY = Math.max(other.minY - candidate.maxY, candidate.minY - other.maxY);
+    if (gapX > rejectGap || gapY > rejectGap) return false;
+    let distance = 0;
+    let tangentAlignment = 0;
+    for (let sample = 0; sample < samples; sample++) {
+      distance += Math.hypot(candidate.x[sample] - other.x[sample], candidate.y[sample] - other.y[sample]);
+      tangentAlignment += (candidate.tx[sample] * other.tx[sample] + candidate.ty[sample] * other.ty[sample])
+        / (candidate.tl[sample] * other.tl[sample]);
+    }
+    const averageDistance = distance / samples;
+    return averageDistance <= maxDistance && tangentAlignment / samples >= 0.72;
   };
   for (const candidate of candidates) {
     if (selected.length >= targetCount) break;
     const signal = candidate.meanStrength * 0.72 + candidate.meanProminence * 0.28;
     if (signal < minimumSignal) continue;
+    const chain = sampleChain(candidate.points);
+    const cx0 = Math.floor(chain.minX / cellSize), cx1 = Math.floor(chain.maxX / cellSize);
+    const cy0 = Math.floor(chain.minY / cellSize), cy1 = Math.floor(chain.maxY / cellSize);
     let duplicate = false;
-    for (const retained of selected) {
-      const samples = 7;
-      let distance = 0;
-      let tangentAlignment = 0;
-      for (let sample = 0; sample < samples; sample++) {
-        const a = sampleAt(candidate.points, sample / (samples - 1));
-        const b = sampleAt(retained, sample / (samples - 1));
-        distance += Math.hypot(a.x - b.x, a.y - b.y);
-        const ai = sampleAt(candidate.points, Math.min(1, sample / (samples - 1) + 0.03));
-        const bi = sampleAt(retained, Math.min(1, sample / (samples - 1) + 0.03));
-        const al = Math.max(1e-6, Math.hypot(ai.x - a.x, ai.y - a.y));
-        const bl = Math.max(1e-6, Math.hypot(bi.x - b.x, bi.y - b.y));
-        tangentAlignment += ((ai.x - a.x) * (bi.x - b.x) + (ai.y - a.y) * (bi.y - b.y)) / (al * bl);
-      }
-      const averageDistance = distance / samples;
-      if (averageDistance <= 12 * scale && tangentAlignment / samples >= 0.72) {
-        duplicate = true;
-        break;
+    const stamp = ++visit;
+    for (let cy = cy0; cy <= cy1 && !duplicate; cy++) for (let cx = cx0; cx <= cx1 && !duplicate; cx++) {
+      const bucket = grid.get(cellKey(cx, cy));
+      if (!bucket) continue;
+      for (const index of bucket) {
+        if (seen[index] === stamp) continue;
+        seen[index] = stamp;
+        if (isDuplicate(chain, retained[index])) { duplicate = true; break; }
       }
     }
-    if (!duplicate) selected.push(candidate.points);
+    if (duplicate) continue;
+    selected.push(candidate.points);
+    const index = retained.length;
+    retained.push(chain);
+    seen.push(0);
+    const gx0 = Math.floor((chain.minX - rejectGap) / cellSize), gx1 = Math.floor((chain.maxX + rejectGap) / cellSize);
+    const gy0 = Math.floor((chain.minY - rejectGap) / cellSize), gy1 = Math.floor((chain.maxY + rejectGap) / cellSize);
+    for (let cy = gy0; cy <= gy1; cy++) for (let cx = gx0; cx <= gx1; cx++) {
+      const key = cellKey(cx, cy);
+      const bucket = grid.get(key);
+      if (bucket) bucket.push(index);
+      else grid.set(key, [index]);
+    }
   }
   return selected;
 }
@@ -596,16 +741,18 @@ function connectMountainContours(
   // contains valid crest crossings several cells apart.
   const linkRadius = Math.max(8, Math.min(12, minimumSpan * 3));
   const cellSize = linkRadius;
-  // Exact integer cell key; avoids a string allocation per bucket probe.
-  const cellKey = (cx: number, cy: number): number => (cx + 2097152) * 4194304 + (cy + 2097152);
-  const buckets = new Map<number, number[]>();
+  // Flat copies: the search below tests millions of pairs.
+  const px = new Float64Array(points.length), py = new Float64Array(points.length);
+  const pnx = new Float64Array(points.length), pny = new Float64Array(points.length);
   for (let i = 0; i < points.length; i++) {
-    const point = points[i];
-    if (point.x < 0 || point.y < 0 || point.x >= width || point.y >= height) continue;
-    const key = cellKey(Math.floor(point.x / cellSize), Math.floor(point.y / cellSize));
-    const bucket = buckets.get(key);
-    if (bucket) bucket.push(i); else buckets.set(key, [i]);
+    px[i] = points[i].x; py[i] = points[i].y; pnx[i] = points[i].nx; pny[i] = points[i].ny;
   }
+  const grid = new PointGrid(
+    points.length,
+    (i, axis) => Math.floor((axis === 0 ? px[i] : py[i]) / cellSize),
+    i => !(px[i] < 0 || py[i] < 0 || px[i] >= width || py[i] >= height),
+  );
+  const candidates: number[] = [];
 
   const maskAt = (mask: Uint8Array, x: number, y: number): boolean => {
     const ix = Math.round(x), iy = Math.round(y);
@@ -632,20 +779,29 @@ function connectMountainContours(
   for (let i = 0; i < points.length; i++) {
     const p = points[i];
     const best = [-1, -1], scores = [Infinity, Infinity];
-    const bucketX = Math.floor(p.x / cellSize), bucketY = Math.floor(p.y / cellSize);
-    const tangentX = -p.ny, tangentY = p.nx;
+    const x = px[i], y = py[i], nx = pnx[i], ny = pny[i];
+    const bucketX = Math.floor(x / cellSize), bucketY = Math.floor(y / cellSize);
+    const tangentX = -ny, tangentY = nx;
+    // A score is at least the distance less 0.36 (cross relief) and 0.15 of
+    // the strength, so a pair farther than this can't replace either best.
+    const scoreCredit = 0.36 + Math.max(0, p.strength) * 0.15 + 1e-6;
+    let reach = linkRadius * (1 + 1e-9);
+    let reachSquared = reach * reach;
     for (let by = bucketY - 1; by <= bucketY + 1; by++) for (let bx = bucketX - 1; bx <= bucketX + 1; bx++) {
-      for (const j of buckets.get(cellKey(bx, by)) ?? []) {
-        if (j === i) continue;
-        const q = points[j], vx = q.x - p.x, vy = q.y - p.y;
-      const length = Math.hypot(vx, vy);
+      const count = grid.collect(bx, by, candidates, 0);
+      for (let candidate = 0; candidate < count; candidate++) {
+        const j = candidates[candidate];
+        const vx = px[j] - x, vy = py[j] - y;
+        if (vx * vx + vy * vy > reachSquared || j === i) continue;
+        // The tangents are the normals turned by 90 degrees, so one product
+        // tests both.
+        if (Math.abs(nx * pnx[j] + ny * pny[j]) < 0.48) continue;
+        const length = Math.hypot(vx, vy);
         if (length < 0.2 || length > linkRadius) continue;
         const along = (vx * tangentX + vy * tangentY) / length;
-        const qTangentX = -q.ny, qTangentY = q.nx;
-        const tangentAgreement = Math.abs(tangentX * qTangentX + tangentY * qTangentY);
-        if (Math.abs(along) < 0.38 || tangentAgreement < 0.48) continue;
-        if (Math.abs(p.nx * q.nx + p.ny * q.ny) < 0.48) continue;
-        const lateral = Math.abs(vx * p.nx + vy * p.ny);
+        if (Math.abs(along) < 0.38) continue;
+        const q = points[j];
+        const lateral = Math.abs(vx * nx + vy * ny);
         const crossRelief = Math.min(p.crossRelief ?? 0, q.crossRelief ?? 0);
         const side = along < 0 ? 0 : 1;
         const score = length + lateral * 1.8
@@ -656,6 +812,8 @@ function connectMountainContours(
         if (!(score < scores[side])) continue;
         if (!segmentSupported(p, q)) continue;
         best[side] = j; scores[side] = score;
+        reach = Math.min(linkRadius * (1 + 1e-9), Math.max(scores[0], scores[1]) + scoreCredit);
+        reachSquared = reach * reach;
       }
     }
     for (const j of best) if (j >= 0 && !links[i].includes(j)) { links[i].push(j); links[j].push(i); }
@@ -677,6 +835,92 @@ function connectMountainContours(
     for (const i of component) for (const j of links[i]) if (i < j) segments.push([points[i], points[j]]);
   }
   return segments;
+}
+
+// The per-cell loops below are functions of their own: inside the overlay's
+// long closure the engine keeps them in slower code.
+
+function fieldRange(field: ArrayLike<number>, count: number): [number, number] {
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const value = field[i];
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  return [min, max];
+}
+
+/** Range of the difference between the elevation and its normalized field. */
+function datumResidualRange(
+  elevation: ArrayLike<number>, normalized: Float32Array,
+  minElevationM: number, elevationRange: number, count: number,
+): [number, number] {
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const residual = elevation[i] - (minElevationM + normalized[i] * elevationRange);
+    min = Math.min(min, residual);
+    max = Math.max(max, residual);
+  }
+  return [min, max];
+}
+
+interface AdaptiveFieldInputs {
+  geometryElevation: Float32Array;
+  broadElevation: Float32Array;
+  elevation: Float32Array;
+  faceElevation: Float32Array;
+  traceElevation: Float32Array;
+  regionalElevation: Float32Array;
+  regionalReliefMagnitude: Float32Array;
+  /** Missing on flat terrain with a stale slope field: every slope is zero. */
+  slopes?: Float32Array;
+}
+
+/** Feature importance per cell, and the face and trace surfaces it blends. */
+function blendAdaptiveFields(fields: AdaptiveFieldInputs, minimumReliefScale: number): {
+  featureImportance: Float32Array; adaptiveFaceElevation: Float32Array; adaptiveTraceElevation: Float32Array;
+} {
+  const {
+    geometryElevation, broadElevation, elevation, faceElevation, traceElevation,
+    regionalElevation, regionalReliefMagnitude, slopes,
+  } = fields;
+  const count = elevation.length;
+  const featureImportance = new Float32Array(count);
+  const adaptiveFaceElevation = new Float32Array(count);
+  const adaptiveTraceElevation = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const localReliefScale = Math.max(24, regionalReliefMagnitude[i] * 0.68, minimumReliefScale);
+    const broadRelief = clamp01(Math.abs(elevation[i] - broadElevation[i]) / localReliefScale);
+    const slopeImportance = clamp01(((slopes ? slopes[i] : 0) - 7) / 30);
+    const localProminenceImportance = clamp01(
+      (geometryElevation[i] - regionalElevation[i]) / localReliefScale,
+    );
+    const importance = clamp01(
+      broadRelief * 0.56 + slopeImportance * 0.34 + localProminenceImportance * 0.1,
+    );
+    featureImportance[i] = importance;
+    const faceMix = 0.2 + importance * 0.8;
+    const face = Math.fround(broadElevation[i] * (1 - faceMix) + faceElevation[i] * faceMix);
+    adaptiveFaceElevation[i] = face;
+    const traceMix = 0.38 + importance * 0.62;
+    adaptiveTraceElevation[i] = face * (1 - traceMix) + traceElevation[i] * traceMix;
+  }
+  return { featureImportance, adaptiveFaceElevation, adaptiveTraceElevation };
+}
+
+function buildMountainDetailDensity(
+  regionalReliefMagnitude: Float32Array, featureImportance: Float32Array, biomeDetailBoost: Float32Array,
+  massifReliefReference: number, maximum: number, foothillMultiplier: number, biomeMultiplier: number,
+): Float32Array {
+  const density = new Float32Array(featureImportance.length);
+  for (let i = 0; i < density.length; i++) {
+    const massifness = clamp01(regionalReliefMagnitude[i] / massifReliefReference);
+    const localFaceOpportunity = clamp01(featureImportance[i] * 1.35);
+    const lowerReliefOpportunity = (1 - massifness) * localFaceOpportunity;
+    const biomeBoost = biomeDetailBoost[i] * biomeMultiplier * (1 - massifness);
+    density[i] = Math.min(maximum, 1 + lowerReliefOpportunity * (foothillMultiplier - 1) + biomeBoost);
+  }
+  return density;
 }
 
 /** Relief-derived crest ink and falling hachures, shared by preview and export. */
@@ -780,13 +1024,9 @@ export function renderMountainPatternOverlay(
     hasNormalizedGeometry = validSamples === totalCells;
   }
   if (hasNormalizedGeometry) {
-    let residualMin = Infinity, residualMax = -Infinity;
-    for (let i = 0; i < totalCells; i++) {
-      const expected = dem.minElevationM + geometryNormalized![i] * elevationRange;
-      const residual = localElevation[i] - expected;
-      residualMin = Math.min(residualMin, residual);
-      residualMax = Math.max(residualMax, residual);
-    }
+    const [residualMin, residualMax] = datumResidualRange(
+      localElevation, geometryNormalized!, dem.minElevationM, elevationRange, totalCells,
+    );
     // A complete normalized field is valid when it differs from the physical
     // samples by one constant datum (including a user-applied elevation
     // offset). A stale field left behind after reshaping the elevation has a
@@ -852,7 +1092,11 @@ export function renderMountainPatternOverlay(
     width,
     height,
     `cellSize:${dem.dxMeters},${dem.dyMeters}:radius:${Math.max(1, scale)}`,
-    () => smoothMountainField(geometryElevation, width, height, Math.max(1, scale)),
+    // The smoothing radius is whole cells, so at small scales this is the
+    // first pass of the crest field.
+    () => Math.ceil(Math.max(1, scale)) === Math.max(1, Math.ceil(3 * scale))
+      ? fineElevationPass
+      : smoothMountainField(geometryElevation, width, height, Math.max(1, scale)),
   );
   const slopes = cachedMountainField(
     fieldSession,
@@ -863,8 +1107,8 @@ export function renderMountainPatternOverlay(
     `cellSize:${dem.dxMeters},${dem.dyMeters}:radius:${3 * scale}`,
     () => smoothMountainField(localSlope as Float32Array, width, height, 3 * scale),
   );
-  const sample = (x: number, y: number) => sampleScalarField(elevation, width, height, x, y);
-  const crestSample = (x: number, y: number) => sampleScalarField(broadElevation, width, height, x, y);
+  const sample = (x: number, y: number) => sampleFloatField(elevation, width, height, x, y);
+  const crestSample = (x: number, y: number) => sampleFloatField(broadElevation, width, height, x, y);
   const regionalElevation = cachedMountainField(
     fieldSession,
     'pattern regional crest elevation',
@@ -888,16 +1132,8 @@ export function renderMountainPatternOverlay(
   // derived slope array untouched. Treat that combination as flat material
   // terrain; an explicit, uniform slope field is still honoured for tests
   // and synthetic faces that intentionally provide one.
-  let observedElevationMin = Infinity;
-  let observedElevationMax = -Infinity;
-  let observedSlopeMin = Infinity;
-  let observedSlopeMax = -Infinity;
-  for (let i = 0; i < totalCells; i++) {
-    observedElevationMin = Math.min(observedElevationMin, localElevation[i]);
-    observedElevationMax = Math.max(observedElevationMax, localElevation[i]);
-    observedSlopeMin = Math.min(observedSlopeMin, localSlope[i]);
-    observedSlopeMax = Math.max(observedSlopeMax, localSlope[i]);
-  }
+  const [observedElevationMin, observedElevationMax] = fieldRange(localElevation, totalCells);
+  const [observedSlopeMin, observedSlopeMax] = fieldRange(localSlope, totalCells);
   const staleSlopeOnFlatTerrain = observedElevationMax - observedElevationMin < 1e-3
     && observedSlopeMax - observedSlopeMin > 0.5;
   const slopeAt = (index: number): number => staleSlopeOnFlatTerrain ? 0 : slopes[index];
@@ -910,31 +1146,14 @@ export function renderMountainPatternOverlay(
   // low-LOD surface, while steep/prominent terrain retains finer samples for
   // its face flow and hatching. The blend is world anchored, so adjacent
   // preview/export crops choose the same level of detail.
-  const featureImportance = new Float32Array(width * height);
-  const adaptiveFaceElevation = new Float32Array(width * height);
-  const adaptiveTraceElevation = new Float32Array(width * height);
-  for (let i = 0; i < featureImportance.length; i++) {
-    const localReliefScale = Math.max(
-      24,
-      regionalReliefMagnitude[i] * 0.68,
-      Math.max(dem.dxMeters, dem.dyMeters) * 1.8,
-    );
-    const broadRelief = clamp01(
-      Math.abs(elevation[i] - broadElevation[i]) / localReliefScale,
-    );
-    const slopeImportance = clamp01((slopeAt(i) - 7) / 30);
-    const localProminenceImportance = clamp01(
-      (geometryElevation[i] - regionalElevation[i]) / localReliefScale,
-    );
-    const importance = clamp01(
-      broadRelief * 0.56 + slopeImportance * 0.34 + localProminenceImportance * 0.1,
-    );
-    featureImportance[i] = importance;
-    const faceMix = 0.2 + importance * 0.8;
-    adaptiveFaceElevation[i] = broadElevation[i] * (1 - faceMix) + faceElevation[i] * faceMix;
-    const traceMix = 0.38 + importance * 0.62;
-    adaptiveTraceElevation[i] = adaptiveFaceElevation[i] * (1 - traceMix) + traceElevation[i] * traceMix;
-  }
+  const { featureImportance, adaptiveFaceElevation, adaptiveTraceElevation } = blendAdaptiveFields(
+    {
+      geometryElevation, broadElevation, elevation, faceElevation, traceElevation,
+      regionalElevation, regionalReliefMagnitude,
+      slopes: staleSlopeOnFlatTerrain ? undefined : slopes,
+    },
+    Math.max(dem.dxMeters, dem.dyMeters) * 1.8,
+  );
   // Localized linework is an additive presentation layer. A high-relief
   // massif remains at the existing 1x density; only lower-relief terrain with
   // a real local face can receive extra marks. Biome influence is smoothed so
@@ -954,22 +1173,15 @@ export function renderMountainPatternOverlay(
       8 * scale,
     ),
   );
-  const mountainDetailDensity = new Float32Array(totalCells);
-  const massifReliefReference = Math.max(24, elevationRange * 0.14);
-  for (let i = 0; i < mountainDetailDensity.length; i++) {
-    const massifness = clamp01(regionalReliefMagnitude[i] / massifReliefReference);
-    const localFaceOpportunity = clamp01(featureImportance[i] * 1.35);
-    const lowerReliefOpportunity = (1 - massifness) * localFaceOpportunity;
-    const biomeBoost = smoothedBiomeDetailBoost[i] * biomeDetailMultiplier * (1 - massifness);
-    mountainDetailDensity[i] = Math.min(
-      localDetailDensityMax,
-      1 + lowerReliefOpportunity * (foothillDetailMultiplier - 1) + biomeBoost,
-    );
-  }
-  const faceSample = (x: number, y: number) => sampleScalarField(adaptiveFaceElevation, width, height, x, y);
-  const traceSample = (x: number, y: number) => sampleScalarField(adaptiveTraceElevation, width, height, x, y);
+  const mountainDetailDensity = buildMountainDetailDensity(
+    regionalReliefMagnitude, featureImportance, smoothedBiomeDetailBoost,
+    Math.max(24, elevationRange * 0.14),
+    localDetailDensityMax, foothillDetailMultiplier, biomeDetailMultiplier,
+  );
+  const faceSample = (x: number, y: number) => sampleFloatField(adaptiveFaceElevation, width, height, x, y);
+  const traceSample = (x: number, y: number) => sampleFloatField(adaptiveTraceElevation, width, height, x, y);
   const detailDensityAt = (x: number, y: number): number =>
-    sampleScalarField(mountainDetailDensity, width, height, x, y);
+    sampleFloatField(mountainDetailDensity, width, height, x, y);
   if (fieldSession && profiler) {
     profiler.recordCache('mountain pattern terrain fields', fieldSession.misses === 0);
   }
@@ -1035,7 +1247,8 @@ export function renderMountainPatternOverlay(
   const crestYMinus = buildCrestAxisLookup(height, -radius, width);
   const crestYPlus = buildCrestAxisLookup(height, radius, width);
   const crestYCenter = buildCrestAxisLookup(height, 0, width);
-  const sampleFixedCrest = (
+  const sampleFixedOffset = (
+    field: Float32Array,
     xLookup: CrestAxisLookup,
     yLookup: CrestAxisLookup,
     x: number,
@@ -1044,10 +1257,8 @@ export function renderMountainPatternOverlay(
     const x0 = xLookup.lower[x], x1 = xLookup.upper[x];
     const tx = xLookup.weight[x], ty = yLookup.weight[y];
     const row0 = yLookup.lowerOffset[y], row1 = yLookup.upperOffset[y];
-    const top = broadElevation[row0 + x0] * (1 - tx)
-      + broadElevation[row0 + x1] * tx;
-    const bottom = broadElevation[row1 + x0] * (1 - tx)
-      + broadElevation[row1 + x1] * tx;
+    const top = field[row0 + x0] * (1 - tx) + field[row0 + x1] * tx;
+    const bottom = field[row1 + x0] * (1 - tx) + field[row1 + x1] * tx;
     return top * (1 - ty) + bottom * ty;
   };
   const flowRadius = Math.max(1.5, 2.2 * scale);
@@ -1100,28 +1311,30 @@ export function renderMountainPatternOverlay(
     noiseY19[y] = worldY / noiseDenominator19;
     noiseY53[y] = worldY / noiseDenominator53;
   }
-  // Crest detection and ridge chaining are the most expensive part of the
-  // pattern (seconds at preview size). They depend only on the terrain and
-  // these geometry settings, never on pen opacity, thickness or colour, so
-  // cache them and let those edits re-trace and re-ink only the strokes.
-  const crestNetworkSignature = JSON.stringify([
-    scale, ox, oy, sourceStride, seed, ridgeDensity,
+  // The surface material, crest detection and ridge chaining are the most
+  // expensive part of the pattern. They depend only on the terrain and these
+  // geometry settings, never on pen opacity, thickness or colour, so cache
+  // them and let those edits re-trace and re-ink only the strokes. A ridge
+  // density above one finds more crests on the same surface; up to one it
+  // only selects among the same chains.
+  const crestSources = [
+    localElevation, localSlope, normalizedElevation, dem.biomeType,
+    dem.isOcean, dem.isRiverChannel, dem.temperatureC,
+    dem.visualWaterMask ?? NO_VISUAL_WATER_MASK,
+  ];
+  const surfaceSignature = JSON.stringify([
+    scale, ox, oy, sourceStride, seed,
     [...lineworkExcludedBiomes].sort((a, b) => a - b),
     dem.dxMeters, dem.dyMeters, dem.minElevationM, dem.maxElevationM,
     hasNormalizedGeometry,
   ]);
-  const crestNetworkMissesBefore = fieldSession?.misses ?? 0;
-  const crestNetwork = cachedMountainField(
+  const surface = cachedMountainField(
     fieldSession,
-    'pattern crest network',
-    [
-      localElevation, localSlope, normalizedElevation, dem.biomeType,
-      dem.isOcean, dem.isRiverChannel, dem.temperatureC,
-      dem.visualWaterMask ?? NO_VISUAL_WATER_MASK,
-    ],
+    SURFACE_FIELD,
+    crestSources,
     width,
     height,
-    crestNetworkSignature,
+    surfaceSignature,
     () => {
     const coverage = new Uint8Array(width * height);
     // Line eligibility is a geometric question. Keep a separate dry-land mask
@@ -1132,66 +1345,38 @@ export function renderMountainPatternOverlay(
     const crestSupportCoverage = new Uint8Array(width * height);
     let snow: Float32Array = new Float32Array(width * height);
     const wash = new Float32Array(width * height);
-    const crests: MountainLinePoint[] = [];
+    const { biomeType, isOcean, isRiverChannel, temperatureC } = dem;
+    const visualWaterMask = dem.visualWaterMask ?? NO_VISUAL_WATER_MASK;
+    const hasVisualWaterMask = visualWaterMask.length > 0;
+    const excludesLinework = new Uint8Array(256);
+    for (const biome of lineworkExcludedBiomes) if (biome >= 0 && biome < 256) excludesLinework[biome] = 1;
     const waterMask = new Uint8Array(totalCells);
     for (let index = 0; index < totalCells; index++) {
-      const biome = dem.biomeType[index];
-      waterMask[index] = dem.isOcean[index] > 0
-        || (dem.visualWaterMask?.[index] ?? 0) > 0
-        || dem.isRiverChannel[index] > 0
+      const biome = biomeType[index];
+      waterMask[index] = isOcean[index] > 0
+        || (hasVisualWaterMask && visualWaterMask[index] > 0)
+        || isRiverChannel[index] > 0
         || biome === 6
         || biome === 8
         ? 1
         : 0;
     }
 
-    // Crests below this broad prominence are lower spurs/shoulders whose main
-    // line should follow the cliff edge rather than the spur centre.
-    const lowerCrestBrinkProminence = 0.45;
-    const brinkStep = Math.max(0.75, scale);
-    const brinkReach = 2 * radius;
-    const brinkCurvatureSpan = Math.max(1, 2 * scale);
-    const brinkSample = (x: number, y: number) => sampleScalarField(faceElevation, width, height, x, y);
-    /** Return the convex slope break on the steeper side of a crest transect. */
-    const findCrestBrink = (
-      cx: number, cy: number, ux: number, uy: number, reliefScale: number,
-    ): { x: number; y: number } | undefined => {
-      const at = (t: number) => brinkSample(cx + ux * t, cy + uy * t);
-      const convexity = (t: number) =>
-        2 * at(t) - at(t - brinkCurvatureSpan) - at(t + brinkCurvatureSpan);
-      const centerZ = at(0);
-      const side = centerZ - at(brinkReach) >= centerZ - at(-brinkReach) ? 1 : -1;
-      let bestT = 0;
-      let bestConvexity = -Infinity;
-      for (let t = brinkCurvatureSpan; t <= brinkReach; t += brinkStep) {
-        const value = convexity(side * t);
-        if (value > bestConvexity) { bestConvexity = value; bestT = side * t; }
-      }
-      const centerConvexity = convexity(0);
-      if (bestT === 0 || bestConvexity < 0.05
-        || bestConvexity <= Math.max(0, centerConvexity) * 1.2) return undefined;
-      // The ground past the brink must actually fall away as a face.
-      const drop = at(bestT) - at(bestT + side * radius);
-      if (drop < reliefScale * 0.05) return undefined;
-      return {
-        x: Math.max(0, Math.min(width - 1, cx + ux * bestT)),
-        y: Math.max(0, Math.min(height - 1, cy + uy * bestT)),
-      };
-    };
-    const crestDetectionStop = profiler?.begin('mountain pattern crest detection and chaining');
+    const snowCurvatureDenominator = Math.max(1, (dem.maxElevationM - dem.minElevationM) * 0.018);
+    const surfaceStop = profiler?.begin('mountain pattern surface material');
     for (let y = 0; y < height; y++) {
       const rowOffset = rowOffsets[y];
       const rowAboveOffset = rowAboveOffsets[y];
       const rowBelowOffset = rowBelowOffsets[y];
       for (let x = 0; x < width; x++) {
         const i = rowOffset + x;
-        const biome = dem.biomeType[i];
         if (waterMask[i]) continue;
+        const biome = biomeType[i];
         // Every dry terrain cell is available to the geometric linework pass,
         // except biomes drawn by their own linework (sand desert dunes).
         // Material coverage below may still be zero for a meadow, floodplain,
         // or other non-mountain biome.
-        lineworkCoverage[i] = lineworkExcludedBiomes.has(biome) ? 0 : 255;
+        lineworkCoverage[i] = excludesLinework[biome] ? 0 : 255;
         const materialSlope = staleSlopeOnFlatTerrain && (biome === 3 || biome === 4 || biome === 5 || biome >= 15)
           ? 0
           : slopes[i];
@@ -1246,7 +1431,8 @@ export function renderMountainPatternOverlay(
         const gradientX = (rightElevation - leftElevation) / gradientDxDenominator;
         const gradientY = (downElevation - upElevation) / gradientDyDenominator;
         const heightmapGradient = Math.sqrt(gradientX * gradientX + gradientY * gradientY);
-        const heightmapSlopeDeg = Math.atan(heightmapGradient) * 180 / Math.PI;
+        // Below 5 degrees (a gradient of 0.0875) every use of the angle is zero.
+        const heightmapSlopeDeg = heightmapGradient < 0.087 ? 0 : Math.atan(heightmapGradient) * 180 / Math.PI;
         const heightmapSteepness = clamp01((heightmapSlopeDeg - 5) / 34);
         const heightmapProminence = clamp01(
           (localElevation[i] - broadElevation[i]) / localProminenceDenominator,
@@ -1300,128 +1486,47 @@ export function renderMountainPatternOverlay(
         // Low-frequency terrain noise breaks the material into patches while
         // remaining anchored to world coordinates for tiled exports. It changes
         // the amount of exposed rock; it never turns a flat cell into a ridge.
-        const patchNoise = clamp01(
-          0.5 + 0.5 * noise.noise2D(noiseX46[x], noiseY46[y]),
-        );
-        const patchFactor = 0.72 + patchNoise * 0.5;
         const heightmapRidge = clamp01(
           heightmapSteepness * 0.74
             + heightmapProminence * (0.2 + localElevationNormalized * 0.18)
             + steepRidge * 0.16,
         );
-        const terrainRidge = clamp01(heightmapRidge * patchFactor);
-        const mountain = clamp01(Math.max(biomeMountain * patchFactor, terrainRidge));
-        coverage[i] = Math.round(mountain * 255);
-        if (mountain) {
+        if (biomeMountain > 0 || heightmapRidge > 0) {
+          const patchNoise = clamp01(
+            0.5 + 0.5 * noise.noise2D(noiseX46[x], noiseY46[y]),
+          );
+          const patchFactor = 0.72 + patchNoise * 0.5;
+          const terrainRidge = clamp01(heightmapRidge * patchFactor);
+          const mountain = clamp01(Math.max(biomeMountain * patchFactor, terrainRidge));
+          coverage[i] = Math.round(mountain * 255);
           const grain = noise.noise2D(noiseX19[x], noiseY19[y]);
           wash[i] = grain * 0.55
             + noise.noise2D(noiseX53[x], noiseY53[y]) * 0.45;
           const upperSlopeEligibility = clamp01((normalizedElevation[i] - 0.48) / 0.28);
           const cold = clamp01(
-            (5 - dem.temperatureC[i]) / 8 + upperSlopeEligibility * 0.32 + grain * 0.05,
+            (5 - temperatureC[i]) / 8 + upperSlopeEligibility * 0.32 + grain * 0.05,
           );
-          const z = sample(x, y);
           // Snow persists in cold accumulation areas but sheds from steep cliffs.
           // Shelter is derived from broad curvature rather than pixel noise so a
           // gully can carry one connected blanket while a convex rock rib stays
           // exposed. The physical field remains deliberately generous; the
           // illustration stage applies the final projected drift edge.
           const retention = 1 - clamp01((slopes[i] - 38) / 27);
-          const curvatureRadius = 6 * scale;
-          const curvature = (
-            sample(x - curvatureRadius, y) + sample(x + curvatureRadius, y)
-            + sample(x, y - curvatureRadius) + sample(x, y + curvatureRadius)
-            - 4 * z
-          ) / Math.max(1, (dem.maxElevationM - dem.minElevationM) * 0.018);
-          const shelter = clamp01(0.5 + curvature * 0.75);
-          const broadRetention = 0.9 + shelter * 0.1;
-          const exposedRib = clamp01((slopes[i] - 24) / 38) * (1 - shelter * 0.55);
-          snow[i] = clamp01(
-            (biome === 0 ? Math.max(0.85, cold) : cold)
-              * retention
-              * broadRetention
-              * (1 - exposedRib * 0.22),
-          );
-        }
-
-        // Trace the range-scale summit spine, rather than the small convex
-        // folds running down its faces. Snow and hatches retain their fine field.
-        const crestZ = broadElevation[i];
-        const l = sampleFixedCrest(crestXMinus, crestYCenter, x, y);
-        const r = sampleFixedCrest(crestXPlus, crestYCenter, x, y);
-        const u = sampleFixedCrest(crestXCenter, crestYMinus, x, y);
-        const d = sampleFixedCrest(crestXCenter, crestYPlus, x, y);
-        const gx = (r - l) * 0.5 * inverseRadius;
-        const gy = (d - u) * 0.5 * inverseRadius;
-        const xx = (r + l - 2 * crestZ) * inverseRadiusSquared;
-        const yy = (d + u - 2 * crestZ) * inverseRadiusSquared;
-        const xy = (
-          sampleFixedCrest(crestXPlus, crestYPlus, x, y)
-          - sampleFixedCrest(crestXPlus, crestYMinus, x, y)
-          - sampleFixedCrest(crestXMinus, crestYPlus, x, y)
-          + sampleFixedCrest(crestXMinus, crestYMinus, x, y)
-        ) * hessianCrossScale;
-        // Most concave Hessian axis crosses a crest. Distance to its derivative
-        // zero gives a narrow ridge, even when the ridge climbs toward a peak.
-        const eigenvalue = (xx + yy - Math.sqrt((xx - yy) * (xx - yy) + (2 * xy) * (2 * xy))) / 2;
-        let ux = xy, uy = eigenvalue - xx;
-        const norm = Math.sqrt(ux * ux + uy * uy);
-        if (norm > 1e-8) { ux /= norm; uy /= norm; }
-        else { ux = xx <= yy ? 1 : 0; uy = xx <= yy ? 0 : 1; }
-        const relief = -eigenvalue * radius * radius;
-        // A main crest must stand above its surroundings. Steepness alone
-        // otherwise promotes downhill ribs to the same pen as summit chains.
-        const localReliefSupport = clamp01((relief - crestReliefThreshold) / 8);
-        if (relief > crestReliefThreshold) {
-          const displacementAlongAxis = (gx * ux + gy * uy) / Math.max(1e-8, -eigenvalue);
-          const displacementX = ux * displacementAlongAxis;
-          const displacementY = uy * displacementAlongAxis;
-          // The Hessian eigenvector is normalized above, so the displacement
-          // vector has exactly the scalar length used to construct it. Avoid a
-          // second norm and a second normalization in the candidate hot path.
-          const displacement = Math.abs(displacementAlongAxis);
-          const nx = ux;
-          const ny = uy;
-          const localProminenceScale = Math.max(
-            24,
-            regionalReliefMagnitude[i] * 0.68,
-            physicalFeatureScale * 1.8,
-          );
-          const prominence = clamp01((crestZ - regionalElevation[i]) / localProminenceScale);
-          const maxCrossingCorrection = Math.max(0.65, radius * 0.9);
-          // Most Hessian cells are rejected here. Delay the three extra
-          // candidate/cross-ridge samples until both correction distance and
-          // broad prominence already prove that a crest is plausible.
-          if (displacement > maxCrossingCorrection
-            || prominence <= prominenceSupportThreshold) continue;
-          // Evaluate the actual zero-crossing instead of accepting a Hessian
-          // sample solely because its curvature is strong. Both neighbouring
-          // faces must fall away from that crossing; this is the geometric
-          // signature shared by lit and shadowed sides of a summit.
-          let candidateX = x + displacementX;
-          let candidateY = y + displacementY;
-          const candidateZ = crestSample(candidateX, candidateY);
-          const crossProbe = Math.max(1, radius * 0.85);
-          const crossPlus = crestSample(candidateX + ux * crossProbe, candidateY + uy * crossProbe);
-          const crossMinus = crestSample(candidateX - ux * crossProbe, candidateY - uy * crossProbe);
-          const crossRelief = Math.min(candidateZ - crossPlus, candidateZ - crossMinus);
-          const crossSupport = clamp01(crossRelief / localProminenceScale);
-          if (crossRelief > Math.max(0.25, crestReliefThreshold * 0.25)) {
-            // Lower spurs are rounded by the broad crest field, so their Hessian
-            // centre lies mid-shoulder. Move those lines onto the brink where
-            // the finer face field breaks into its steeper falloff.
-            if (prominence < lowerCrestBrinkProminence) {
-              const brink = findCrestBrink(candidateX, candidateY, ux, uy, localProminenceScale);
-              if (brink) { candidateX = brink.x; candidateY = brink.y; }
-            }
-            crests.push({ x: candidateX, y: candidateY,
-              nx, ny,
-              strength: clamp01(localReliefSupport * 0.3 + prominence * 0.5 + crossSupport * 0.2),
-              prominence,
-              crossRelief });
-            const candidateIndex = Math.round(candidateY) * width + Math.round(candidateX);
-            if (candidateIndex >= 0 && candidateIndex < crestSupportCoverage.length
-              && lineworkCoverage[candidateIndex]) crestSupportCoverage[candidateIndex] = 255;
+          const amount = (biome === 0 ? Math.max(0.85, cold) : cold) * retention;
+          // Too warm or too steep: no snow, whatever the shelter.
+          if (amount > 0) {
+            // The snow curvature uses the crest radius, so it shares its offsets.
+            const curvature = (
+              sampleFixedOffset(elevation, crestXMinus, crestYCenter, x, y)
+              + sampleFixedOffset(elevation, crestXPlus, crestYCenter, x, y)
+              + sampleFixedOffset(elevation, crestXCenter, crestYMinus, x, y)
+              + sampleFixedOffset(elevation, crestXCenter, crestYPlus, x, y)
+              - 4 * elevation[i]
+            ) / snowCurvatureDenominator;
+            const shelter = clamp01(0.5 + curvature * 0.75);
+            const broadRetention = 0.9 + shelter * 0.1;
+            const exposedRib = clamp01((slopes[i] - 24) / 38) * (1 - shelter * 0.55);
+            snow[i] = clamp01(amount * broadRetention * (1 - exposedRib * 0.22));
           }
         }
       }
@@ -1436,6 +1541,145 @@ export function renderMountainPatternOverlay(
       // threshold. The illustration stage still shapes the final edge.
       const amount = clamp01((snow[i] - 0.04) / 0.3);
       snow[i] = coverage[i] ? amount * amount * (3 - 2 * amount) : 0;
+    }
+    surfaceStop?.();
+    return { coverage, lineworkCoverage, crestSupport: crestSupportCoverage, waterMask, snow, wash };
+  });
+  const { coverage, lineworkCoverage, waterMask, snow, wash } = surface;
+  const crestNetworkMissesBefore = fieldSession?.misses ?? 0;
+  const crestNetwork = cachedMountainField(
+    fieldSession,
+    CREST_NETWORK_FIELD,
+    crestSources,
+    width,
+    height,
+    `${surfaceSignature}:${ridgeSensitivity}`,
+    () => {
+    const crests: MountainLinePoint[] = [];
+    const crestSupportCoverage = surface.crestSupport.slice();
+    // Crests below this broad prominence are lower spurs/shoulders whose main
+    // line should follow the cliff edge rather than the spur centre.
+    const lowerCrestBrinkProminence = 0.45;
+    const brinkStep = Math.max(0.75, scale);
+    const brinkReach = 2 * radius;
+    const brinkCurvatureSpan = Math.max(1, 2 * scale);
+    const brinkSample = (x: number, y: number) => sampleFloatField(faceElevation, width, height, x, y);
+    /** Return the convex slope break on the steeper side of a crest transect. */
+    const findCrestBrink = (
+      cx: number, cy: number, ux: number, uy: number, reliefScale: number,
+    ): { x: number; y: number } | undefined => {
+      const at = (t: number) => brinkSample(cx + ux * t, cy + uy * t);
+      const convexity = (t: number) =>
+        2 * at(t) - at(t - brinkCurvatureSpan) - at(t + brinkCurvatureSpan);
+      const centerZ = at(0);
+      const side = centerZ - at(brinkReach) >= centerZ - at(-brinkReach) ? 1 : -1;
+      let bestT = 0;
+      let bestConvexity = -Infinity;
+      for (let t = brinkCurvatureSpan; t <= brinkReach; t += brinkStep) {
+        const value = convexity(side * t);
+        if (value > bestConvexity) { bestConvexity = value; bestT = side * t; }
+      }
+      const centerConvexity = convexity(0);
+      if (bestT === 0 || bestConvexity < 0.05
+        || bestConvexity <= Math.max(0, centerConvexity) * 1.2) return undefined;
+      // The ground past the brink must actually fall away as a face.
+      const drop = at(bestT) - at(bestT + side * radius);
+      if (drop < reliefScale * 0.05) return undefined;
+      return {
+        x: Math.max(0, Math.min(width - 1, cx + ux * bestT)),
+        y: Math.max(0, Math.min(height - 1, cy + uy * bestT)),
+      };
+    };
+    const crestDetectionStop = profiler?.begin('mountain pattern crest detection and chaining');
+    for (let y = 0; y < height; y++) {
+      const rowOffset = rowOffsets[y];
+      for (let x = 0; x < width; x++) {
+        const i = rowOffset + x;
+        if (waterMask[i]) continue;
+        // Trace the range-scale summit spine, rather than the small convex
+        // folds running down its faces. Snow and hatches retain their fine field.
+        const crestZ = broadElevation[i];
+        const localReliefScale = Math.max(
+          24,
+          regionalReliefMagnitude[i] * 0.68,
+          physicalFeatureScale * 1.8,
+        );
+        // A main crest must stand above its surroundings. Most cells don't, so
+        // this comes before the curvature samples.
+        const prominence = clamp01((crestZ - regionalElevation[i]) / localReliefScale);
+        if (prominence <= prominenceSupportThreshold) continue;
+        const l = sampleFixedOffset(broadElevation, crestXMinus, crestYCenter, x, y);
+        const r = sampleFixedOffset(broadElevation, crestXPlus, crestYCenter, x, y);
+        const u = sampleFixedOffset(broadElevation, crestXCenter, crestYMinus, x, y);
+        const d = sampleFixedOffset(broadElevation, crestXCenter, crestYPlus, x, y);
+        const gx = (r - l) * 0.5 * inverseRadius;
+        const gy = (d - u) * 0.5 * inverseRadius;
+        const xx = (r + l - 2 * crestZ) * inverseRadiusSquared;
+        const yy = (d + u - 2 * crestZ) * inverseRadiusSquared;
+        const xy = (
+          sampleFixedOffset(broadElevation, crestXPlus, crestYPlus, x, y)
+          - sampleFixedOffset(broadElevation, crestXPlus, crestYMinus, x, y)
+          - sampleFixedOffset(broadElevation, crestXMinus, crestYPlus, x, y)
+          + sampleFixedOffset(broadElevation, crestXMinus, crestYMinus, x, y)
+        ) * hessianCrossScale;
+        // Most concave Hessian axis crosses a crest. Distance to its derivative
+        // zero gives a narrow ridge, even when the ridge climbs toward a peak.
+        const eigenvalue = (xx + yy - Math.sqrt((xx - yy) * (xx - yy) + (2 * xy) * (2 * xy))) / 2;
+        let ux = xy, uy = eigenvalue - xx;
+        const norm = Math.sqrt(ux * ux + uy * uy);
+        if (norm > 1e-8) { ux /= norm; uy /= norm; }
+        else { ux = xx <= yy ? 1 : 0; uy = xx <= yy ? 0 : 1; }
+        const relief = -eigenvalue * radius * radius;
+        // Steepness alone would promote downhill ribs to the same pen as
+        // summit chains.
+        const localReliefSupport = clamp01((relief - crestReliefThreshold) / 8);
+        if (relief > crestReliefThreshold) {
+          const displacementAlongAxis = (gx * ux + gy * uy) / Math.max(1e-8, -eigenvalue);
+          const displacementX = ux * displacementAlongAxis;
+          const displacementY = uy * displacementAlongAxis;
+          // The Hessian eigenvector is normalized above, so the displacement
+          // vector has exactly the scalar length used to construct it. Avoid a
+          // second norm and a second normalization in the candidate hot path.
+          const displacement = Math.abs(displacementAlongAxis);
+          const nx = ux;
+          const ny = uy;
+          const maxCrossingCorrection = Math.max(0.65, radius * 0.9);
+          // Delay the three extra candidate/cross-ridge samples until the
+          // correction distance proves that a crest is plausible.
+          if (displacement > maxCrossingCorrection) continue;
+          // Evaluate the actual zero-crossing instead of accepting a Hessian
+          // sample solely because its curvature is strong. Both neighbouring
+          // faces must fall away from that crossing; this is the geometric
+          // signature shared by lit and shadowed sides of a summit.
+          let candidateX = x + displacementX;
+          let candidateY = y + displacementY;
+          const candidateZ = crestSample(candidateX, candidateY);
+          const crossProbe = Math.max(1, radius * 0.85);
+          const crossPlus = crestSample(candidateX + ux * crossProbe, candidateY + uy * crossProbe);
+          const crossMinus = crestSample(candidateX - ux * crossProbe, candidateY - uy * crossProbe);
+          const crossRelief = Math.min(candidateZ - crossPlus, candidateZ - crossMinus);
+          const crossSupport = clamp01(crossRelief / localReliefScale);
+          if (crossRelief > Math.max(0.25, crestReliefThreshold * 0.25)) {
+            // Lower spurs are rounded by the broad crest field, so their Hessian
+            // centre lies mid-shoulder. Move those lines onto the brink where
+            // the finer face field breaks into its steeper falloff.
+            if (prominence < lowerCrestBrinkProminence) {
+              const brink = findCrestBrink(candidateX, candidateY, ux, uy, localReliefScale);
+              if (brink) { candidateX = brink.x; candidateY = brink.y; }
+            }
+            crests.push({ x: candidateX, y: candidateY,
+              nx, ny,
+              strength: clamp01(localReliefSupport * 0.3 + prominence * 0.5 + crossSupport * 0.2),
+              prominence,
+              crossRelief });
+            const candidateIndex = Math.round(candidateY) * width + Math.round(candidateX);
+            // Only at or before this cell: a crest moved ahead leaves the
+            // terrain's own support in place there.
+            if (candidateIndex >= 0 && candidateIndex <= i
+              && lineworkCoverage[candidateIndex]) crestSupportCoverage[candidateIndex] = 255;
+          }
+        }
+      }
     }
 
     const contourConnectStop = profiler?.begin('mountain pattern crest contour linking');
@@ -1455,42 +1699,41 @@ export function renderMountainPatternOverlay(
       crestSupportCoverage, width, height,
     );
     chainJoinStop?.();
-    // The Hessian finds every small local fold. Only retain substantial chains
-    // as structural crests; using every local sample as a distance seed makes
-    // the lower face look uniformly hairy instead of concentrating marks at the
-    // principal creases.
-    const ridgeSpanScale = 1 / Math.sqrt(Math.max(0.25, ridgeDensity));
-    const structuralCandidates = ridgeChains.filter(points => {
-      if (ridgeDensity <= 0) return false;
-      if (points.length < 10) return false;
-      let span = 0;
-      for (let i = 1; i < points.length; i++) span += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
-      const first = points[0], last = points[points.length - 1];
-      const closedLoop = Math.hypot(last.x - first.x, last.y - first.y) < 4 * scale;
-      const endSpan = Math.hypot(last.x - first.x, last.y - first.y);
-      return span >= 60 * scale * ridgeSpanScale && endSpan >= 24 * scale * ridgeSpanScale
-        && span / Math.max(endSpan, 1) < 4.2
-        && !(closedLoop && span < 72 * scale * ridgeSpanScale);
-    });
     ridgeChainStop?.();
-    const ridgeSelectStop = profiler?.begin('mountain pattern structural ridge selection');
-    const structuralRidgeChains = selectStructuralRidgeChains(structuralCandidates, scale, ridgeDensity);
-    ridgeSelectStop?.();
     crestDetectionStop?.();
     return {
-      coverage, lineworkCoverage, snow, wash, crests, structuralRidgeChains,
+      crests, ridgeChains,
       ridgeSegmentCount: ridgeSegments.length,
-      ridgeChainCount: ridgeChains.length,
     };
   });
   profiler?.recordCache(
     'mountain pattern crest network',
     Boolean(fieldSession) && fieldSession!.misses === crestNetworkMissesBefore,
   );
-  const { coverage, lineworkCoverage, snow, wash, crests, structuralRidgeChains } = crestNetwork;
+  const { crests, ridgeChains } = crestNetwork;
+  const ridgeSelectStop = profiler?.begin('mountain pattern structural ridge selection');
+  // The Hessian finds every small local fold. Only retain substantial chains
+  // as structural crests; using every local sample as a distance seed makes
+  // the lower face look uniformly hairy instead of concentrating marks at the
+  // principal creases.
+  const ridgeSpanScale = 1 / Math.sqrt(Math.max(0.25, ridgeDensity));
+  const structuralCandidates = ridgeChains.filter(points => {
+    if (ridgeDensity <= 0) return false;
+    if (points.length < 10) return false;
+    let span = 0;
+    for (let i = 1; i < points.length; i++) span += Math.hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y);
+    const first = points[0], last = points[points.length - 1];
+    const closedLoop = Math.hypot(last.x - first.x, last.y - first.y) < 4 * scale;
+    const endSpan = Math.hypot(last.x - first.x, last.y - first.y);
+    return span >= 60 * scale * ridgeSpanScale && endSpan >= 24 * scale * ridgeSpanScale
+      && span / Math.max(endSpan, 1) < 4.2
+      && !(closedLoop && span < 72 * scale * ridgeSpanScale);
+  });
+  const structuralRidgeChains = selectStructuralRidgeChains(structuralCandidates, scale, ridgeDensity);
+  ridgeSelectStop?.();
   profiler?.recordMetric('mountain pattern crest points', crests.length, 'count');
   profiler?.recordMetric('mountain pattern ridge segments', crestNetwork.ridgeSegmentCount, 'count');
-  profiler?.recordMetric('mountain pattern ridge chains', crestNetwork.ridgeChainCount, 'count');
+  profiler?.recordMetric('mountain pattern ridge chains', ridgeChains.length, 'count');
   profiler?.recordMetric(
     'mountain pattern structural ridge chains',
     structuralRidgeChains.length,
@@ -1586,7 +1829,7 @@ export function renderMountainPatternOverlay(
       if (x < 1 || y < 1 || x >= width - 1 || y >= height - 1) break;
       const i = Math.round(y) * width + Math.round(x);
       if (!lineworkCoverage[i] || slopes[i] < 6) break;
-      if (hatchHasRidges && sampleScalarField(hatchRidgeDistance, width, height, x, y) > ridgeLimit * scale) break;
+      if (hatchHasRidges && sampleFloatField(hatchRidgeDistance, width, height, x, y) > ridgeLimit * scale) break;
       const flow = downhillFlow(x, y);
       if (flow.length < 0.01) break;
       stream.push({ x, y, opacity: hatchSampleOpacity(verticalHatchOpacity) });
@@ -1611,14 +1854,10 @@ export function renderMountainPatternOverlay(
   const crestHachureStop = profiler?.begin(
     'mountain pattern crest anchored hachures',
   );
-  const crestBuckets = new Map<string, MountainLinePoint[]>();
-  for (const point of hatchCrests) {
-    const cellX = Math.floor((point.x + ox) / crestSeedSpacing);
-    const cellY = Math.floor((point.y + oy) / crestSeedSpacing);
-    const cellKey = `${cellX},${cellY}`;
-    const bucket = crestBuckets.get(cellKey);
-    if (bucket) bucket.push(point); else crestBuckets.set(cellKey, [point]);
-  }
+  const crestGrid = new PointGrid(hatchCrests.length, (index, axis) => Math.floor(
+    (axis === 0 ? hatchCrests[index].x + ox : hatchCrests[index].y + oy) / crestSeedSpacing,
+  ));
+  const cellCrests: number[] = [];
   const emitCrestHachure = (point: MountainLinePoint, key: number, offsetMultiplier = 1): boolean => {
     const normalLength = Math.max(1e-6, Math.hypot(point.nx, point.ny));
     const nx = point.nx / normalLength, ny = point.ny / normalLength;
@@ -1639,13 +1878,21 @@ export function renderMountainPatternOverlay(
     for (let cellX = Math.floor(ox / crestSeedSpacing) - 1;
       cellX <= Math.floor((ox + width) / crestSeedSpacing) + 1; cellX++) {
       let point: MountainLinePoint | undefined;
-      let nearest = Infinity;
+      let nearest = Infinity, nearestSquaredSlack = Infinity;
       const centerX = (cellX + 0.5) * crestSeedSpacing - ox;
       const centerY = (cellY + 0.5) * crestSeedSpacing - oy;
       for (let by = cellY - 1; by <= cellY + 1; by++) for (let bx = cellX - 1; bx <= cellX + 1; bx++) {
-        for (const candidate of crestBuckets.get(`${bx},${by}`) ?? []) {
-          const distance = Math.hypot(candidate.x - centerX, candidate.y - centerY);
-          if (distance < nearest) { nearest = distance; point = candidate; }
+        const count = crestGrid.collect(bx, by, cellCrests, 0);
+        for (let index = 0; index < count; index++) {
+          const candidate = hatchCrests[cellCrests[index]];
+          const dx = candidate.x - centerX, dy = candidate.y - centerY;
+          if (dx * dx + dy * dy > nearestSquaredSlack) continue;
+          const distance = Math.hypot(dx, dy);
+          if (distance < nearest) {
+            nearest = distance;
+            nearestSquaredSlack = distance * distance * (1 + 1e-9);
+            point = candidate;
+          }
         }
       }
       if (!point || nearest > cellDistance) continue;
@@ -1710,7 +1957,7 @@ export function renderMountainPatternOverlay(
       if (x < 1 || y < 1 || x >= width - 1 || y >= height - 1) break;
       const i = Math.round(y) * width + Math.round(x);
       if (!lineworkCoverage[i] || slopes[i] < 6) break;
-      if (hatchHasRidges && sampleScalarField(hatchRidgeDistance, width, height, x, y) > contourReach) break;
+      if (hatchHasRidges && sampleFloatField(hatchRidgeDistance, width, height, x, y) > contourReach) break;
       const flow = downhillFlow(x, y);
       if (flow.length < 0.01) break;
       const tangentX = -flow.y * direction;
@@ -1750,7 +1997,7 @@ export function renderMountainPatternOverlay(
       if (x < 1 || y < 1 || x >= width - 1 || y >= height - 1) continue;
       const i = Math.round(y) * width + Math.round(x);
       if (!lineworkCoverage[i] || slopes[i] < 6) continue;
-      const ridgeDistanceAtAnchor = sampleScalarField(hatchRidgeDistance, width, height, x, y);
+      const ridgeDistanceAtAnchor = sampleFloatField(hatchRidgeDistance, width, height, x, y);
       const ridgeBand = hatchHasRidges ? clamp01(1 - ridgeDistanceAtAnchor / contourReach) : 0.35;
       // Use crop-safe physical fields here. Hillshade is an optional global
       // cache and export crops intentionally omit it; slope and crest distance
@@ -1809,7 +2056,7 @@ export function renderMountainPatternOverlay(
       const key = (Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ seed) | 0;
       const anchorX = (cx + 0.15 + hash01(key, 31) * 0.7) * spacing - ox;
       const anchorY = (cy + 0.15 + hash01(key, 37) * 0.7) * spacing - oy;
-      const ridgeDistanceAtAnchor = sampleScalarField(hatchRidgeDistance, width, height, anchorX, anchorY);
+      const ridgeDistanceAtAnchor = sampleFloatField(hatchRidgeDistance, width, height, anchorX, anchorY);
       const ridgeBand = hatchHasRidges
         ? Math.pow(clamp01(1 - ridgeDistanceAtAnchor / (62 * scale)), 1.15)
         : 0.35;
@@ -1837,7 +2084,7 @@ export function renderMountainPatternOverlay(
         // The oblique relief exaggerates these physical slopes into visible
         // faces, so their structural hatching must start below alpine cliffs.
         if (!lineworkCoverage[i] || slopes[i] < 6) break;
-        if (hatchHasRidges && step > 8 && sampleScalarField(hatchRidgeDistance, width, height, x, y) > secondaryMaxRidgeDistance) break;
+        if (hatchHasRidges && step > 8 && sampleFloatField(hatchRidgeDistance, width, height, x, y) > secondaryMaxRidgeDistance) break;
         const flow = downhillFlow(x, y);
         if (flow.length < 0.01) break;
         const nextX = x - flow.x * scale;
@@ -1855,7 +2102,7 @@ export function renderMountainPatternOverlay(
       // downhill trace is represented by an occasional dot, so the foot of
       // the face stays open instead of filling with parallel hairlines.
       const lineCut = hatchHasRidges ? path.findIndex((point, index) => index > 5
-        && sampleScalarField(hatchRidgeDistance, width, height, point.x, point.y) > secondaryLineRidgeDistance) : -1;
+        && sampleFloatField(hatchRidgeDistance, width, height, point.x, point.y) > secondaryLineRidgeDistance) : -1;
       let linePath = hatchHasRidges ? path.slice(0, lineCut < 0 ? path.length : lineCut) : path;
       if (hatchHasRidges && ridgeDistanceAtAnchor > secondaryLineRidgeDistance) {
         // A seed already low on the face may add a short mark or a dot, but
@@ -1906,7 +2153,8 @@ export function renderMountainPatternOverlay(
           if (bx < 1 || by < 1 || bx >= width - 1 || by >= height - 1
             || !lineworkCoverage[Math.round(by) * width + Math.round(bx)]) break;
           branch.push({ x: bx, y: by });
-          const join = linePath.find(p => Math.hypot(p.x - bx, p.y - by) < secondaryBranchJoinRadius);
+          const join = linePath.find(p => Math.abs(p.x - bx) < secondaryBranchJoinRadius
+            && Math.hypot(p.x - bx, p.y - by) < secondaryBranchJoinRadius);
           if (join) { branch.push(join); attached = true; break; }
           const flow = downhillFlow(bx, by);
           if (flow.length < 0.01) break;

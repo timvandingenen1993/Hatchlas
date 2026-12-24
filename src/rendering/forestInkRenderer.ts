@@ -1,8 +1,9 @@
 import { charcoalStrokePressureAt, createCharcoalStrokeRuns, hash01 } from "./cartographicStrokeRenderer";
 import type { MountainProfiler } from "./mountainProfiler";
-import { mulberry, type ForestStandGeometry, type Point } from "./forestStandGeometry";
+import { forestMaskCells, mulberry, type ForestStandGeometry } from "./forestStandGeometry";
 import { forestStandWashCells, forestStandWashCellsGl, type ForestStandPaint } from "./forestStandRenderer";
 import {
+  forestMaskView,
   INK_WASH_TREE_SIZE_PER_MARK,
   inkMarkOutline,
   inkMarkPen,
@@ -123,7 +124,6 @@ const PEN_WIDTH = 0.2;
 const DETAIL_MIN_MARK_PX = 6;
 
 type Ctx = OffscreenCanvasRenderingContext2D;
-type PathTarget = Ctx | Path2D;
 
 /** A mark's stroke as flat x, y pairs, with the distance along it at every point. */
 interface MarkLine {
@@ -140,6 +140,9 @@ interface MarkLine {
 const detailedLines = new WeakMap<ForestInkMark, MarkLine>();
 const simpleLines = new WeakMap<ForestInkMark, MarkLine>();
 
+/** The line being built, x, y pairs; grown as needed. */
+let flat = new Float64Array(1024);
+
 /**
  * The mark's stroke as a dense polyline: quadratic curves between the
  * midpoints of the outline points, broken at every corner (tips and valleys
@@ -153,69 +156,108 @@ function markLine(mark: ForestInkMark, detailed: boolean): MarkLine {
     ? inkMarkOutline(mark)
     : inkMarkOutline(mark, mark.forest === "deciduous" ? 6 : 10);
   const samples = detailed ? 3 : 1;
-  const flat: number[] = [points[0].x, points[0].y];
-  const breaks = [...new Set([0, ...corners.filter((index) => index > 0 && index < points.length - 1), points.length - 1])].sort((a, b) => a - b);
-  for (let piece = 0; piece < breaks.length - 1; piece++) {
-    const from = breaks[piece];
-    const to = breaks[piece + 1];
-    let start: Point = points[from];
+  const last = points.length - 1;
+  // Room for every sample, the first point and a closing one.
+  if (flat.length < (points.length * samples + 2) * 2) flat = new Float64Array((points.length * samples + 2) * 4);
+  let used = 0;
+  flat[used++] = points[0].x;
+  flat[used++] = points[0].y;
+  // Pieces run from corner to corner; the corners come in order.
+  for (let from = 0, corner = 0; from < last;) {
+    while (corner < corners.length && corners[corner] <= from) corner++;
+    const to = corner < corners.length && corners[corner] < last ? corners[corner] : last;
+    let startX = points[from].x;
+    let startY = points[from].y;
     for (let index = from + 1; index < to; index++) {
       const control = points[index];
       const next = points[index + 1];
-      const end = index + 1 === to ? next : { x: (control.x + next.x) / 2, y: (control.y + next.y) / 2 };
+      const ends = index + 1 === to;
+      const endX = ends ? next.x : (control.x + next.x) / 2;
+      const endY = ends ? next.y : (control.y + next.y) / 2;
       for (let step = 1; step <= samples; step++) {
         const t = step / samples;
         const u = 1 - t;
-        flat.push(u * u * start.x + 2 * u * t * control.x + t * t * end.x, u * u * start.y + 2 * u * t * control.y + t * t * end.y);
+        flat[used++] = u * u * startX + 2 * u * t * control.x + t * t * endX;
+        flat[used++] = u * u * startY + 2 * u * t * control.y + t * t * endY;
       }
-      start = end;
+      startX = endX;
+      startY = endY;
     }
-    if (to === from + 1) flat.push(points[to].x, points[to].y);
+    if (to === from + 1) {
+      flat[used++] = points[to].x;
+      flat[used++] = points[to].y;
+    }
+    from = to;
   }
-  if (closed) flat.push(flat[0], flat[1]);
-  const line = { points: Float32Array.from(flat), lengths: new Float32Array(flat.length / 2), closed };
-  for (let index = 1; index < line.lengths.length; index++) {
-    line.lengths[index] = line.lengths[index - 1] +
-      Math.hypot(flat[index * 2] - flat[index * 2 - 2], flat[index * 2 + 1] - flat[index * 2 - 1]);
+  if (closed) {
+    flat[used++] = flat[0];
+    flat[used++] = flat[1];
   }
+  const lengths = new Float32Array(used / 2);
+  for (let index = 1; index < lengths.length; index++) {
+    const dx = flat[index * 2] - flat[index * 2 - 2];
+    const dy = flat[index * 2 + 1] - flat[index * 2 - 1];
+    lengths[index] = lengths[index - 1] + Math.sqrt(dx * dx + dy * dy);
+  }
+  const line = { points: Float32Array.from(flat.subarray(0, used)), lengths, closed };
   cache.set(mark, line);
   return line;
 }
 
-/** Add the line to a path (or a context's current path) as one subpath. */
-function traceLine(target: PathTarget, line: MarkLine, close: boolean): void {
+/** Add the line to a path as one subpath. */
+function traceLine(target: Path2D, line: MarkLine, close: boolean): void {
   const { points } = line;
   target.moveTo(points[0], points[1]);
   for (let index = 2; index < points.length; index += 2) target.lineTo(points[index], points[index + 1]);
   if (close) target.closePath();
 }
 
-/** Stroke the part of the line between two distances along it. */
-function strokeSpan(ctx: Ctx, line: MarkLine, from: number, to: number, width: number): void {
+/**
+ * Whether any ink of a mark can reach the box [left, right] x [top, bottom]
+ * of map pixels. A tree grows up from its foot at (x, y): its outline stays
+ * within 1.1 heights above it and, tilted under 0.1 radians, within 0.15
+ * widths below it and one width plus 0.15 heights to its sides.
+ */
+function markReaches(mark: ForestInkMark, left: number, top: number, right: number, bottom: number, lineWidth: number): boolean {
+  const side = mark.width + mark.height * 0.15 + lineWidth;
+  return mark.x + side >= left && mark.x - side <= right
+    && mark.y + mark.width * 0.15 + lineWidth >= top
+    && mark.y - mark.height * 1.1 - mark.width * 0.15 - lineWidth <= bottom;
+}
+
+/** x (axis 0) or y (axis 1) at a distance along the line, on the segment that ends at point `index`. */
+function lineAt({ points, lengths }: MarkLine, distance: number, index: number, axis: 0 | 1): number {
+  const span = lengths[index] - lengths[index - 1] || 1;
+  const from = points[index * 2 - 2 + axis];
+  return from + (points[index * 2 + axis] - from) * ((distance - lengths[index - 1]) / span);
+}
+
+/**
+ * Stroke the part of the line between two distances along it. The spans of a
+ * line come in order: the search starts at point `index`, where the span
+ * before stopped, and the point this one stops at is returned.
+ */
+function strokeSpan(ctx: Ctx, line: MarkLine, from: number, to: number, width: number, index: number): number {
   const { points, lengths } = line;
-  const at = (distance: number, index: number) => {
-    const span = lengths[index] - lengths[index - 1] || 1;
-    const f = (distance - lengths[index - 1]) / span;
-    return [points[index * 2 - 2] + (points[index * 2] - points[index * 2 - 2]) * f,
-      points[index * 2 - 1] + (points[index * 2 + 1] - points[index * 2 - 1]) * f];
-  };
-  let index = 1;
-  while (index < lengths.length - 1 && lengths[index] < from) index++;
+  const last = lengths.length - 1;
+  while (index < last && lengths[index] < from) index++;
   ctx.lineWidth = width;
   ctx.beginPath();
-  const [x0, y0] = at(from, index);
-  ctx.moveTo(x0, y0);
-  while (index < lengths.length - 1 && lengths[index] < to) {
+  ctx.moveTo(lineAt(line, from, index, 0), lineAt(line, from, index, 1));
+  while (index < last && lengths[index] < to) {
     ctx.lineTo(points[index * 2], points[index * 2 + 1]);
     index++;
   }
-  const [x1, y1] = at(Math.min(to, lengths[lengths.length - 1]), index);
-  ctx.lineTo(x1, y1);
+  const end = Math.min(to, lengths[last]);
+  ctx.lineTo(lineAt(line, end, index, 0), lineAt(line, end, index, 1));
   ctx.stroke();
+  return index;
 }
 
 /** Where a run's tapered ends are split: three steps of width at each end. */
 const TAPER_STEPS = [0, 0.067, 0.133, 0.2, 0.8, 0.867, 0.933, 1];
+/** Pen pressure halfway along each step. */
+const TAPER_PRESSURE = TAPER_STEPS.slice(1).map((to, step) => charcoalStrokePressureAt((TAPER_STEPS[step] + to) / 2));
 
 /**
  * Ink one mark like a charcoal-dipped pen: the stroke breaks where the pen
@@ -235,19 +277,21 @@ function strokeCharcoal(ctx: Ctx, mark: ForestInkMark, line: MarkLine, width: nu
   });
   // A mark the gaps would nearly erase keeps its line.
   if (runs.reduce((sum, run) => sum + run.end - run.start, 0) < total * 0.5) runs = [{ start: 0, end: total }];
-  for (const [runIndex, run] of runs.entries()) {
+  let index = 1;
+  for (let runIndex = 0; runIndex < runs.length; runIndex++) {
+    const run = runs[runIndex];
     ctx.globalAlpha = 0.84 + hash01(mark.shape | 0, 401 + runIndex) * 0.16;
     const span = run.end - run.start;
     if (charcoal <= 0) {
-      strokeSpan(ctx, line, run.start, run.end, width);
+      index = strokeSpan(ctx, line, run.start, run.end, width, index);
       continue;
     }
     for (let step = 0; step < TAPER_STEPS.length - 1; step++) {
       const from = run.start + span * TAPER_STEPS[step];
       const to = run.start + span * TAPER_STEPS[step + 1];
-      const pressure = charcoalStrokePressureAt((TAPER_STEPS[step] + TAPER_STEPS[step + 1]) / 2);
       // The middle (step 3) is the full-width body.
-      strokeSpan(ctx, line, from, to, step === 3 ? width : width * (1 - charcoal * 0.55 * (1 - pressure)));
+      const pen = step === 3 ? width : width * (1 - charcoal * 0.55 * (1 - TAPER_PRESSURE[step]));
+      index = strokeSpan(ctx, line, from, to, pen, index);
     }
   }
   ctx.globalAlpha = 1;
@@ -275,8 +319,8 @@ function charcoalGrain(): OffscreenCanvas {
 interface StandWash {
   key: string;
   /** Wash and opaque fill textures in mask cells, from (gx0, gy0). */
-  wash: OffscreenCanvas;
-  fill: OffscreenCanvas;
+  wash: OffscreenCanvas | ImageBitmap;
+  fill: OffscreenCanvas | ImageBitmap;
   gx0: number;
   gy0: number;
 }
@@ -313,7 +357,7 @@ function standWash(geometry: ForestInkGeometry, paint: ForestInkPaint, width: nu
   if (cached && cached.key === key) return cached;
   // The painter reads only the mask, light clusters, seed and tree size.
   const stands = {
-    mask: geometry.mask, maskWidth, maskHeight, shade: geometry.shade, treeSize, inkSize: treeSize,
+    mask: geometry.mask, maskWidth, maskHeight, maskWindow: geometry.maskWindow, shade: geometry.shade, treeSize, inkSize: treeSize,
     scaleX: 1, scaleY: 1, offsetX: 0, offsetY: 0, seed: geometry.seed, items: [],
   } satisfies ForestStandGeometry;
   const cellWidth = gx1 - gx0;
@@ -322,30 +366,44 @@ function standWash(geometry: ForestInkGeometry, paint: ForestInkPaint, width: nu
   const shift = paint.washField && base ? { ...paint.washField, base } : undefined;
   // The amount of paint mixed in is the strength itself inside the patch,
   // so the whole slider range stays usable.
-  const gpu = paint.gpu
-    ? forestStandWashCellsGl(stands, standPaint, gx0, gy0, gx1, gy1, 1, shift)
-    : null;
-  let washCells: Uint8ClampedArray<ArrayBuffer>;
-  let fillCells: Uint8ClampedArray<ArrayBuffer>;
-  if (gpu) {
-    washCells = gpu.wash;
-    fillCells = gpu.fill;
-  } else {
-    washCells = new Uint8ClampedArray(cellWidth * cellHeight * 4);
-    fillCells = forestStandWashCells(stands, standPaint, gx0, gy0, gx1, gy1, true, washCells, 1);
+  const paintStandWash = () => {
+    const washCells = new Uint8ClampedArray(cellWidth * cellHeight * 4);
+    const fillCells = forestStandWashCells(stands, standPaint, gx0, gy0, gx1, gy1, true, washCells, 1);
     if (shift) {
       shiftWashCells(washCells, cellWidth, gx0, gy0, shift.base, shift);
       shiftWashCells(fillCells, cellWidth, gx0, gy0, shift.base, shift);
     }
-  }
-  const wash = new OffscreenCanvas(cellWidth, cellHeight);
-  const fill = new OffscreenCanvas(cellWidth, cellHeight);
-  // Only drawn from, never read back: GPU canvases keep them on the GPU.
-  wash.getContext("2d")!.putImageData(new ImageData(washCells, cellWidth, cellHeight), 0, 0);
-  fill.getContext("2d")!.putImageData(new ImageData(fillCells, cellWidth, cellHeight), 0, 0);
+    const wash = new OffscreenCanvas(cellWidth, cellHeight);
+    const fill = new OffscreenCanvas(cellWidth, cellHeight);
+    // Only drawn from, never read back: GPU canvases keep them on the GPU.
+    wash.getContext("2d")!.putImageData(new ImageData(washCells, cellWidth, cellHeight), 0, 0);
+    fill.getContext("2d")!.putImageData(new ImageData(fillCells, cellWidth, cellHeight), 0, 0);
+    return { wash, fill };
+  };
+  const gpu = paint.gpu
+    ? forestStandWashCellsGl(stands, standPaint, gx0, gy0, gx1, gy1, 1, shift)
+    : null;
+  const { wash, fill } = gpu ?? paintStandWash();
   const result = { key, wash, fill, gx0, gy0 };
   standWashes.set(geometry.mask, result);
   return result;
+}
+
+/**
+ * Whether any of the stand reaches a `width` × `height` view: an export tile
+ * maps every stand of the map, and most of them grow elsewhere.
+ */
+function standInView(geometry: ForestInkGeometry, paint: ForestInkPaint, width: number, height: number): boolean {
+  const { mask, markSize, scaleX, scaleY, offsetX, offsetY } = geometry;
+  const margin = markSize * 4;
+  const left = offsetX / scaleX;
+  const top = offsetY / scaleY;
+  const right = (offsetX + width) / scaleX;
+  const bottom = (offsetY + height) / scaleY;
+  if (geometry.marks.some((mark) => mark.x >= left - margin && mark.x <= right + margin
+    && mark.y >= top - margin && mark.y <= bottom + margin)) return true;
+  const { x, y, width: columns, height: rows } = forestMaskView(geometry, width, height, paint.washSoftness ?? 0);
+  return forestMaskCells(mask, geometry, x, y, x + columns, y + rows).some((value) => value > 0);
 }
 
 /** Scratch ink and wash canvases, reused across stands and renders of one size. */
@@ -402,11 +460,18 @@ export function renderForestInkCanvas(
   profiler?: MountainProfiler,
 ): OffscreenCanvas | null {
   const { cover } = layers;
-  if (width <= 0 || height <= 0 || typeof OffscreenCanvas === "undefined") return null;
-  const contexts = scratchContexts(width, height);
+  const window = layers.window ?? { x0: 0, y0: 0, x1: width, y1: height };
+  const windowWidth = window.x1 - window.x0;
+  const windowHeight = window.y1 - window.y0;
+  if (windowWidth <= 0 || windowHeight <= 0 || typeof OffscreenCanvas === "undefined") return null;
+  const { scaleX, scaleY } = geometry;
+  const offsetX = geometry.offsetX + window.x0;
+  const offsetY = geometry.offsetY + window.y0;
+  const windowGeometry = { ...geometry, offsetX, offsetY };
+  if (target && !standInView(windowGeometry, paint, windowWidth, windowHeight)) return target.canvas as OffscreenCanvas;
+  const contexts = scratchContexts(windowWidth, windowHeight);
   if (!contexts) return null;
   const { ink: ctx } = contexts;
-  const { scaleX, scaleY, offsetX, offsetY } = geometry;
   ctx.setTransform(scaleX, 0, 0, scaleY, -offsetX, -offsetY);
   if (cover) {
     cover.save();
@@ -421,7 +486,7 @@ export function renderForestInkCanvas(
   // strength, so a crown matches the wash around it and tops above the
   // stand edge look the same.
   const washStop = profiler?.begin("vegetation forest stand wash texture");
-  const washTexture = washAlpha > 0 ? standWash(geometry, paint, width, height) : null;
+  const washTexture = washAlpha > 0 ? standWash(windowGeometry, paint, windowWidth, windowHeight) : null;
   washStop?.();
   const inkStop = profiler?.begin("vegetation forest stand ink");
   const tint = washTexture ? contexts.tint : null;
@@ -435,25 +500,19 @@ export function renderForestInkCanvas(
     crownFill = tint.createPattern(washTexture.fill, "no-repeat");
     crownFill?.setTransform(new DOMMatrix([1, 0, 0, 1, washTexture.gx0, washTexture.gy0]));
   }
-  const clearBodies = (bodies: Path2D | null) => {
+  const clearBodies = (bodies: Path2D) => {
     if (tint && crownFill) {
       tint.globalAlpha = 1;
       tint.globalCompositeOperation = "destination-out";
-      if (bodies) tint.fill(bodies);
-      else tint.fill();
+      tint.fill(bodies);
       tint.globalCompositeOperation = "source-over";
       tint.globalAlpha = crownAlpha;
       tint.fillStyle = crownFill;
-      if (bodies) tint.fill(bodies);
-      else tint.fill();
+      tint.fill(bodies);
     }
-    if (cover) {
-      if (bodies) cover.fill(bodies);
-      else cover.fill();
-    }
+    cover?.fill(bodies);
     ctx.globalCompositeOperation = "destination-out";
-    if (bodies) ctx.fill(bodies);
-    else ctx.fill();
+    ctx.fill(bodies);
     ctx.globalCompositeOperation = "source-over";
   };
   ctx.lineCap = "round";
@@ -467,13 +526,19 @@ export function renderForestInkCanvas(
   const detailed = geometry.markSize * scale >= DETAIL_MIN_MARK_PX;
   // At least a hairline in output pixels, so the fine pen never vanishes.
   const minimum = 0.6 / scale;
-  const margin = geometry.markSize * 4;
-  const left = offsetX / scaleX - margin;
-  const top = offsetY / scaleY - margin;
-  const right = (offsetX + width) / scaleX + margin;
-  const bottom = (offsetY + height) / scaleY + margin;
+  const left = offsetX / scaleX;
+  const top = offsetY / scaleY;
+  const right = (offsetX + windowWidth) / scaleX;
+  const bottom = (offsetY + windowHeight) / scaleY;
 
-  // Small trees: one band of bodies and per-width line paths at a time.
+  // Small trees: one band of bodies and per-width line paths at a time. The
+  // bands start from the marks of the whole view, whatever part is drawn.
+  const viewMargin = geometry.markSize * 4;
+  const viewLeft = geometry.offsetX / scaleX - viewMargin;
+  const viewTop = geometry.offsetY / scaleY - viewMargin;
+  const viewRight = (geometry.offsetX + width) / scaleX + viewMargin;
+  const viewBottom = (geometry.offsetY + height) / scaleY + viewMargin;
+  let banded = false;
   const bandHeight = geometry.markSize * 0.6;
   let bandBottom = -Infinity;
   let bodies = new Path2D();
@@ -481,6 +546,8 @@ export function renderForestInkCanvas(
   // Line widths in steps of a tenth of an output pixel share a path.
   const widthStep = 0.1 / scale;
   const flushBand = () => {
+    if (!banded) return;
+    banded = false;
     clearBodies(bodies);
     for (const [step, path] of lines) {
       ctx.lineWidth = step * widthStep;
@@ -491,13 +558,15 @@ export function renderForestInkCanvas(
   };
 
   for (const mark of geometry.marks) {
-    if (mark.x < left || mark.x > right || mark.y < top || mark.y > bottom) continue;
+    if (mark.x < viewLeft || mark.x > viewRight || mark.y < viewTop || mark.y > viewBottom) continue;
+    if (!detailed && mark.y > bandBottom) {
+      flushBand();
+      bandBottom = mark.y + bandHeight;
+    }
     const lineWidth = Math.max(minimum, pen * inkMarkThickness(mark, paint.thickness));
+    if (!markReaches(mark, left, top, right, bottom, lineWidth)) continue;
     if (!detailed) {
-      if (mark.y > bandBottom) {
-        flushBand();
-        bandBottom = mark.y + bandHeight;
-      }
+      banded = true;
       const step = Math.max(1, Math.round(lineWidth / widthStep));
       let path = lines.get(step);
       if (!path) {
@@ -524,13 +593,9 @@ export function renderForestInkCanvas(
     }
     const line = markLine(mark, true);
     // The body (closed over the stroke's ends) hides what lies behind.
-    if (tint) tint.beginPath();
-    if (cover) cover.beginPath();
-    ctx.beginPath();
-    traceLine(ctx, line, true);
-    if (tint) traceLine(tint, line, true);
-    if (cover) traceLine(cover, line, true);
-    clearBodies(null);
+    const body = new Path2D();
+    traceLine(body, line, true);
+    clearBodies(body);
     // The fine pen inside stands skips often, the outline pen less, and the
     // bold front chain hardly at all.
     const breaks = interruptions * (mark.role === "fill" ? 1.5 * (1 - mark.edge) + 0.7 * mark.edge : mark.role === "front" ? 0.25 : 0.7);
@@ -543,12 +608,15 @@ export function renderForestInkCanvas(
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = "destination-out";
     ctx.globalAlpha = charcoal * 0.35;
-    ctx.fillStyle = ctx.createPattern(charcoalGrain(), "repeat")!;
-    ctx.fillRect(0, 0, width, height);
+    const grain = ctx.createPattern(charcoalGrain(), "repeat")!;
+    // The tooth stays on the same pixels of the view, whatever window is drawn.
+    if (window.x0 !== 0 || window.y0 !== 0) grain.setTransform(new DOMMatrix([1, 0, 0, 1, -window.x0, -window.y0]));
+    ctx.fillStyle = grain;
+    ctx.fillRect(0, 0, windowWidth, windowHeight);
     ctx.restore();
   }
   inkStop?.();
-  const output = target ?? new OffscreenCanvas(width, height).getContext("2d");
+  const output = target ?? new OffscreenCanvas(windowWidth, windowHeight).getContext("2d");
   if (!output) return null;
   const compositeStop = profiler?.begin("vegetation forest stand compositing");
   output.save();
@@ -574,8 +642,8 @@ export function renderForestInkCanvas(
 }
 
 /** Mask values where the stand area starts to hide lines, and fully hides them. */
-const STAND_AREA_FROM = 0.3;
-const STAND_AREA_TO = 0.5;
+export const STAND_AREA_FROM = 0.3;
+export const STAND_AREA_TO = 0.5;
 
 function standAreaAlpha(value: number): number {
   if (value <= STAND_AREA_FROM) return 0;
@@ -607,7 +675,7 @@ export function addForestStandArea(
 ): void {
   const { mask, maskWidth, maskHeight, scaleX, scaleY, offsetX, offsetY } = geometry;
   if (maskWidth <= 0 || maskHeight <= 0 || scaleX <= 0 || scaleY <= 0) return;
-  if (scaleX === 1 && scaleY === 1 && offsetX === 0 && offsetY === 0
+  if (!geometry.maskWindow && scaleX === 1 && scaleY === 1 && offsetX === 0 && offsetY === 0
     && maskWidth === width && maskHeight === height) {
     for (let index = 0; index < width * height; index++) {
       const value = mask[index];
@@ -617,13 +685,14 @@ export function addForestStandArea(
     }
     return;
   }
+  const held = geometry.maskWindow ?? { x: 0, y: 0, width: maskWidth, height: maskHeight };
   for (let y = 0; y < height; y++) {
-    const cellY = Math.floor((y + 0.5 + offsetY) / scaleY);
-    if (cellY < 0 || cellY >= maskHeight) continue;
+    const cellY = Math.floor((y + 0.5 + offsetY) / scaleY) - held.y;
+    if (cellY < 0 || cellY >= held.height) continue;
     for (let x = 0; x < width; x++) {
-      const cellX = Math.floor((x + 0.5 + offsetX) / scaleX);
-      if (cellX < 0 || cellX >= maskWidth) continue;
-      const alpha = standAreaAlpha(mask[cellY * maskWidth + cellX]);
+      const cellX = Math.floor((x + 0.5 + offsetX) / scaleX) - held.x;
+      if (cellX < 0 || cellX >= held.width) continue;
+      const alpha = standAreaAlpha(mask[cellY * held.width + cellX]);
       if (alpha > cover[y * width + x]) cover[y * width + x] = alpha;
     }
   }
@@ -635,6 +704,11 @@ export interface ForestInkLayers {
   cover?: Ctx;
   /** The wash on its own: paint colour, alpha = how much of it is mixed in. */
   wash?: Ctx;
+  /**
+   * The pixels [x0, x1) x [y0, y1) of the view to draw. Every canvas then has
+   * the size of this window and holds just those pixels of the full view.
+   */
+  window?: { x0: number; y0: number; x1: number; y1: number };
 }
 
 const SRGB_TO_LINEAR = Float32Array.from({ length: 256 }, (_, value) => {

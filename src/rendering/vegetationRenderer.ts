@@ -28,9 +28,11 @@ import {
 import { VEGETATION_MOTIF_DEFINITIONS } from "./vegetationMotifs";
 import {
   DESERT_DUNE_BIOME_ID,
+  SANDY_BEACH_BIOME_ID,
   desertDuneSignature,
-  isDesertDunePixel,
+  isAnyDunePixel,
   paintDesertDunes,
+  resolveCoastalDuneOptions,
   resolveDesertDuneOptions,
   type DesertDuneOptions,
   type ResolvedDesertDuneOptions,
@@ -70,7 +72,17 @@ import {
   renderVegetationMotifShadowGl,
   renderVegetationWashShadowGl,
   type VegetationFieldDomain,
+  type VegetationBackgroundGlInput,
+  type VegetationMotifShadowGlInput,
+  type VegetationWashShadowGlInput,
 } from "./vegetationFieldGl";
+import {
+  CompositeFrameError,
+  markFrameLayers,
+  vegetationFrameLayers,
+  type CompositeFrameGl,
+} from "./mountainCompositeGl";
+import { joinStandLayersGl } from "./standLayersGl";
 import { isMountainTintBiome, mountainGrassAmount } from "./mountainTerrainTint";
 import { DEFAULT_SILT_LAYERS, riverSiltCoverage } from "./riverSilt";
 
@@ -277,6 +289,37 @@ export type VegetationPlacementTerrain = Pick<
   | "wetlandPoolCoverage"
   | "siltDepth"
 >>;
+
+/** What placing props and building their stands read of the terrain. */
+export type PropStandTerrain = VegetationPlacementTerrain & Partial<Pick<
+  MountainDEMData,
+  "hillshade" | "normalizedElevation" | "temperatureC"
+>>;
+
+/** Only the fields of PropStandTerrain, so a worker is not sent the rest of the terrain. */
+export function propStandTerrain(dem: MountainDEMData): PropStandTerrain {
+  return {
+    width: dem.width,
+    height: dem.height,
+    dxMeters: dem.dxMeters,
+    dyMeters: dem.dyMeters,
+    biomeType: dem.biomeType,
+    elevation: dem.elevation,
+    slopeDeg: dem.slopeDeg,
+    precipitationMmYr: dem.precipitationMmYr,
+    runoffDepthMmYr: dem.runoffDepthMmYr,
+    isOcean: dem.isOcean,
+    isRiverChannel: dem.isRiverChannel,
+    visualWaterMask: dem.visualWaterMask,
+    visualWaterCoverage: dem.visualWaterCoverage,
+    wetlandPoolMask: dem.wetlandPoolMask,
+    wetlandPoolCoverage: dem.wetlandPoolCoverage,
+    siltDepth: dem.siltDepth,
+    hillshade: dem.hillshade,
+    normalizedElevation: dem.normalizedElevation,
+    temperatureC: dem.temperatureC,
+  };
+}
 
 export type RasterPropBiomeSettings = Partial<Record<number, {
   /** Density of props outside the tree and shrub stands. */
@@ -1219,36 +1262,28 @@ export function buildVegetationWaterDistance(
   return distance;
 }
 
-function isVisibleWaterAt(dem: MountainDEMData, x: number, y: number): boolean {
-  const ix = Math.max(0, Math.min(dem.width - 1, Math.round(x)));
-  const iy = Math.max(0, Math.min(dem.height - 1, Math.round(y)));
-  const index = iy * dem.width + ix;
-  const hasVisualWaterClassification = Boolean(
-    dem.visualWaterCoverage || dem.visualWaterMask,
-  );
-  return Boolean(
-    dem.isOcean?.[index] === 1 ||
-    dem.visualWaterMask?.[index] === 1 ||
-    (dem.visualWaterCoverage?.[index] ?? 0) > 0.1 ||
-    dem.wetlandPoolMask?.[index] === 1 ||
-    (dem.wetlandPoolCoverage?.[index] ?? 0) > 0.1 ||
-    (!hasVisualWaterClassification && dem.isRiverChannel?.[index] === 1)
-  );
-}
-
 /** Distance to water that is actually visible on the rendered map. Internal
  * sub-threshold drainage channels must not make the entire wetland read as a
  * shoreline habitat for raster props. */
 export function buildWetlandImageWaterDistance(
-  dem: MountainDEMData,
+  dem: VegetationPlacementTerrain,
   profiler?: MountainProfiler,
 ): Float32Array {
   const landMask = new Uint8Array(dem.width * dem.height);
   const maskStop = profiler?.begin("vegetation wetland image land mask");
+  const { isOcean, visualWaterMask, visualWaterCoverage, wetlandPoolMask, wetlandPoolCoverage } = dem;
+  // Routed channels count only where no drawn-water classification exists.
+  const isRiverChannel = visualWaterCoverage || visualWaterMask ? undefined : dem.isRiverChannel;
   for (let index = 0; index < landMask.length; index++) {
-    const x = index % dem.width;
-    const y = Math.floor(index / dem.width);
-    landMask[index] = isVisibleWaterAt(dem, x, y) ? 0 : 1;
+    landMask[index] =
+      (isOcean !== undefined && isOcean[index] === 1) ||
+      (visualWaterMask !== undefined && visualWaterMask[index] === 1) ||
+      (visualWaterCoverage !== undefined && visualWaterCoverage[index] > 0.1) ||
+      (wetlandPoolMask !== undefined && wetlandPoolMask[index] === 1) ||
+      (wetlandPoolCoverage !== undefined && wetlandPoolCoverage[index] > 0.1) ||
+      (isRiverChannel !== undefined && isRiverChannel[index] === 1)
+        ? 0
+        : 1;
   }
   maskStop?.();
   const distanceStop = profiler?.begin(
@@ -1885,6 +1920,96 @@ function wetlandImagePropHabitatAtDistance(
   return 1 - smoothStep(0.08, 0.26, biasDistance);
 }
 
+function flowBackgroundRanges(
+  options: ResolvedVegetationPatternOptions,
+): { blurRadius: number; dryDistanceStart: number; dryDistanceEnd: number } {
+  // Sample a much wider neighbourhood so the three-stop wash reads as broad
+  // cartographic shading rather than a second line pattern.
+  // Keep the support within the export halo (16px minimum in regression
+  // renders, 32px in production exports) while still broadening the prior
+  // 10px neighbourhood.
+  const blurRadius = Math.min(
+    14,
+    Math.max(10, 18 / options.coordinatePatternScale),
+  );
+  const dryDistanceStart = Math.min(
+    options.wetlandDryDistanceStart,
+    options.wetlandDryDistanceEnd - 1,
+  );
+  const dryDistanceEnd = Math.max(dryDistanceStart + 1, options.wetlandDryDistanceEnd);
+  return { blurRadius, dryDistanceStart, dryDistanceEnd };
+}
+
+function flowBackgroundWaterDistance(
+  dem: MountainDEMData,
+  options: ResolvedVegetationPatternOptions,
+  profiler?: MountainProfiler,
+): Float32Array {
+  return options.waterDistanceOverride?.length === dem.width * dem.height
+    ? options.waterDistanceOverride
+    : profiler
+      ? profiler.measure("vegetation wetland image distance", () =>
+          buildWetlandImageWaterDistance(dem, profiler),
+        )
+      : buildWetlandImageWaterDistance(dem, profiler);
+}
+
+function flowBackgroundGlInput(
+  dem: MountainDEMData,
+  clip: Uint8Array,
+  waterDistance: Float32Array,
+  options: ResolvedVegetationPatternOptions,
+): VegetationBackgroundGlInput {
+  const { blurRadius, dryDistanceStart, dryDistanceEnd } = flowBackgroundRanges(options);
+  const sampling = createVegetationFlowSampling(dem, options);
+  const grid = vegetationFlowCacheGrid(dem, options.coordinateOffsetX, options.coordinateOffsetY);
+  return {
+    domain: vegetationFieldDomain(dem, options, sampling),
+    seeds: {
+      flow: options.seed + 907,
+      wash: options.seed + 1403,
+      dryPatch: options.seed + 1801,
+      grain: options.seed + 3221,
+    },
+    clip,
+    biomeType: dem.biomeType,
+    waterDistance,
+    gridOriginX: grid.gridOriginX,
+    gridOriginY: grid.gridOriginY,
+    gridWidth: grid.width,
+    gridHeight: grid.height,
+    flowSalt: (options.seed + 1907) | 0,
+    swirlStrength: options.swirlStrength,
+    flowScale: sampling.flowScale,
+    swirlScale: sampling.swirlScale,
+    cellSize: sampling.cellSize,
+    washNoiseScale: sampling.washNoiseScale,
+    dryPatchScale: sampling.dryPatchScale,
+    blurRadius,
+    dryDistanceStart,
+    dryDistanceEnd,
+    dryNoiseStrength: options.wetlandDryNoiseStrength,
+  };
+}
+
+/** buildFlowBackgroundTone into the frame's layers; the returned arrays are empty. */
+function drawFlowBackground(
+  frame: CompositeFrameGl,
+  dem: MountainDEMData,
+  clip: Uint8Array,
+  options: ResolvedVegetationPatternOptions,
+  profiler?: MountainProfiler,
+): ReturnType<typeof buildFlowBackgroundTone> {
+  const stop = profiler?.begin("vegetation gpu wash background");
+  const input = flowBackgroundGlInput(dem, clip, flowBackgroundWaterDistance(dem, options, profiler), options);
+  const drawn = renderVegetationBackgroundGl(input, vegetationFrameLayers(frame));
+  stop?.();
+  if (!drawn) throw new CompositeFrameError();
+  markFrameLayers(frame, "backgroundTone", "backgroundNoise", "backgroundDryness");
+  const empty = new Float32Array(0);
+  return { tone: empty, noise: empty, dryness: empty, wetlandDryness: empty, wetlandImagePropHabitat: empty };
+}
+
 function buildFlowBackgroundTone(
   dem: MountainDEMData,
   clip: Uint8Array,
@@ -1903,59 +2028,11 @@ function buildFlowBackgroundTone(
   const washNoise = new SimplexNoise(options.seed + 1403);
   const dryPatchNoise = new SimplexNoise(options.seed + 1801);
   const grainNoise = new SimplexNoise(options.seed + 3221);
-  const waterDistance =
-    options.waterDistanceOverride?.length === dem.width * dem.height
-      ? options.waterDistanceOverride
-      : profiler
-        ? profiler.measure("vegetation wetland image distance", () =>
-            buildWetlandImageWaterDistance(dem, profiler),
-          )
-        : buildWetlandImageWaterDistance(dem, profiler);
-  // Sample a much wider neighbourhood so the three-stop wash reads as broad
-  // cartographic shading rather than a second line pattern.
-  // Keep the support within the export halo (16px minimum in regression
-  // renders, 32px in production exports) while still broadening the prior
-  // 10px neighbourhood.
-  const blurRadius = Math.min(
-    14,
-    Math.max(10, 18 / options.coordinatePatternScale),
-  );
-  const dryDistanceStart = Math.min(
-    options.wetlandDryDistanceStart,
-    options.wetlandDryDistanceEnd - 1,
-  );
-  const dryDistanceEnd = Math.max(dryDistanceStart + 1, options.wetlandDryDistanceEnd);
+  const waterDistance = flowBackgroundWaterDistance(dem, options, profiler);
+  const { blurRadius, dryDistanceStart, dryDistanceEnd } = flowBackgroundRanges(options);
   if (options.gpuFields) {
     const gpuStop = profiler?.begin("vegetation gpu wash background");
-    const sampling = createVegetationFlowSampling(dem, options);
-    const grid = vegetationFlowCacheGrid(dem, options.coordinateOffsetX, options.coordinateOffsetY);
-    const gpu = renderVegetationBackgroundGl({
-      domain: vegetationFieldDomain(dem, options, sampling),
-      seeds: {
-        flow: options.seed + 907,
-        wash: options.seed + 1403,
-        dryPatch: options.seed + 1801,
-        grain: options.seed + 3221,
-      },
-      clip,
-      biomeType: dem.biomeType,
-      waterDistance,
-      gridOriginX: grid.gridOriginX,
-      gridOriginY: grid.gridOriginY,
-      gridWidth: grid.width,
-      gridHeight: grid.height,
-      flowSalt: (options.seed + 1907) | 0,
-      swirlStrength: options.swirlStrength,
-      flowScale: sampling.flowScale,
-      swirlScale: sampling.swirlScale,
-      cellSize: sampling.cellSize,
-      washNoiseScale: sampling.washNoiseScale,
-      dryPatchScale: sampling.dryPatchScale,
-      blurRadius,
-      dryDistanceStart,
-      dryDistanceEnd,
-      dryNoiseStrength: options.wetlandDryNoiseStrength,
-    });
+    const gpu = renderVegetationBackgroundGl(flowBackgroundGlInput(dem, clip, waterDistance, options));
     gpuStop?.();
     if (gpu) {
       for (let index = 0; index < dem.biomeType.length; index++) {
@@ -2657,7 +2734,7 @@ export function placeMotifsAlongPath(
     const placementBiome = borderBiomeId ?? biomeAt(dem, sample.x, sample.y);
     // Streamlines seeded next door can run into sand desert; the dune
     // renderer owns those pixels, so no flow-line marks are placed there.
-    if (borderBiomeId === undefined && isDesertDunePixel(options.desertDunes, placementBiome)) {
+    if (borderBiomeId === undefined && isAnyDunePixel(options.desertDunes, placementBiome)) {
       placementIndex++;
       continue;
     }
@@ -3430,6 +3507,15 @@ export function buildForestCandidates(
         const dx = x - gap.x, dy = y - gap.y;
         const u = (dx * gap.cos + dy * gap.sin) / gap.radius;
         const v = (-dx * gap.sin + dy * gap.cos) / (gap.radius * gap.aspect);
+        // The edge wanders between 0.72 and 1.28, so most points are settled
+        // by their radius alone: past 1.6 the gap has no effect, and within
+        // 0.57 it is fully open.
+        const squared = u * u + v * v;
+        if (squared > 1.601 * 1.601) continue;
+        if (squared < 0.575 * 0.575) {
+          woodland = 0;
+          break;
+        }
         const angle = Math.atan2(v, u);
         const edge = 1 + 0.18 * Math.sin(angle * 3 + gap.phase) +
           0.1 * Math.sin(angle * 5 - gap.phase);
@@ -4254,9 +4340,9 @@ function placeRasterProps(
   const wetlandWaterDistance = hasWetlandHabitatRasterProps
     ? profiler
       ? profiler.measure("vegetation wetland image distance", () =>
-          buildWetlandImageWaterDistance(dem as MountainDEMData, profiler),
+          buildWetlandImageWaterDistance(dem, profiler),
         )
-      : buildWetlandImageWaterDistance(dem as MountainDEMData, profiler)
+      : buildWetlandImageWaterDistance(dem, profiler)
     : undefined;
   // Trees and shrubs grow as stands: each kind gets its own woodland-style
   // candidates at that kind's density for this biome.
@@ -4626,7 +4712,6 @@ function buildVegetationFlowGeometry(
   const waterDistance = buildVegetationWaterDistance(dem, profiler);
   waterDistanceStop?.();
   let flowGridCandidates = 0;
-  let flowSuitabilityPasses = 0;
   let flowTraceAttempts = 0;
   let flowTracedPaths = 0;
   let flowCollisionRejects = 0;
@@ -4709,8 +4794,8 @@ function buildVegetationFlowGeometry(
         const y = (row + 0.5 + (hash01(key, 43) - 0.5) * 0.74) * spacing;
         if (x < 1 || y < 1 || x >= dem.width - 1 || y >= dem.height - 1)
           continue;
-        // Sand desert is drawn by the procedural dune renderer, not flow lines.
-        if (isDesertDunePixel(options.desertDunes, biomeAt(dem, x, y))) continue;
+        // Sand desert and coastal dune beaches use the procedural dune renderer, not flow lines.
+        if (isAnyDunePixel(options.desertDunes, biomeAt(dem, x, y))) continue;
         const suitability = sampleVegetationSuitabilityAt(
           dem,
           x,
@@ -4719,6 +4804,15 @@ function buildVegetationFlowGeometry(
           options,
           flowSampling,
         );
+        const seedChance = hash01(key, 47);
+        // The cheap tests come first: the edge weight below can only lower
+        // this chance, and takes five potential samples.
+        if (seedChance > Math.min(1, suitability * options.density * 0.94)) continue;
+        const clearance = spacing * (0.62 + (1 - suitability) * 0.28);
+        // PoissonGrid now treats values as physical radii. Halving the old
+        // seed clearance preserves the intended density-based centre spacing.
+        const seedRadius = clearance * 0.5;
+        if (!seedPoisson.isClear(x, y, seedRadius)) continue;
         const edgeWeight = sampleVegetationFlowEdgeWeightAt(
           dem,
           flowNoise,
@@ -4732,16 +4826,10 @@ function buildVegetationFlowGeometry(
         // legible instead of coating the entire biome with universal hatching.
         const edgePresence = Math.min(1, 0.08 + edgeWeight * 1.3);
         if (
-          hash01(key, 47) >
+          seedChance >
           Math.min(1, suitability * options.density * 0.94 * edgePresence)
         )
           continue;
-        flowSuitabilityPasses++;
-        const clearance = spacing * (0.62 + (1 - suitability) * 0.28);
-        // PoissonGrid now treats values as physical radii. Halving the old
-        // seed clearance preserves the intended density-based centre spacing.
-        const seedRadius = clearance * 0.5;
-        if (!seedPoisson.isClear(x, y, seedRadius)) continue;
 
         flowTraceAttempts++;
         const traceSeedState: VegetationTraceSeedState = {
@@ -4860,7 +4948,6 @@ function buildVegetationFlowGeometry(
   }
   if (profiler) {
     profiler.recordMetric("vegetation flow grid candidates", flowGridCandidates, "count");
-    profiler.recordMetric("vegetation flow suitability passes", flowSuitabilityPasses, "count");
     profiler.recordMetric("vegetation flow trace attempts", flowTraceAttempts, "count");
     profiler.recordMetric("vegetation flow traced paths", flowTracedPaths, "count");
     profiler.recordMetric("vegetation flow collision rejects", flowCollisionRejects, "count");
@@ -5223,15 +5310,22 @@ export function formPropStandArea(
     }
     const { x: px, y: py } = centre(placement);
     for (let y = Math.max(0, Math.floor(py - radius)); y <= Math.min(height - 1, Math.ceil(py + radius)); y++) {
-      for (let x = Math.max(0, Math.floor(px - radius)); x <= Math.min(width - 1, Math.ceil(px + radius)); x++) {
-        if ((x - px) ** 2 + (y - py) ** 2 <= radius * radius) discs[y * width + x] = 1;
-      }
+      // The disc covers one unbroken run of each row.
+      const room = radius * radius;
+      const across = (y - py) ** 2;
+      let from = Math.max(0, Math.floor(px - radius));
+      let to = Math.min(width - 1, Math.ceil(px + radius));
+      while (from <= to && (from - px) ** 2 + across > room) from++;
+      while (to > from && (to - px) ** 2 + across > room) to--;
+      for (let index = y * width + from; index <= y * width + to; index++) discs[index] = 1;
     }
   });
   // Soften the disc edges a little; the ink stands round them further.
   const softened = standBoxBlur(discs, width, height, Math.max(1, Math.round(radius * 0.3)));
   const forest = new Float32Array(width * height);
-  for (let index = 0; index < forest.length; index++) forest[index] = smoothStep(0.35, 0.65, softened[index]);
+  for (let index = 0; index < forest.length; index++) {
+    if (softened[index] > 0.35) forest[index] = smoothStep(0.35, 0.65, softened[index]);
+  }
   return { forest, loneTrees };
 }
 
@@ -5253,12 +5347,14 @@ export function buildPropStandTerrain(
     Partial<Pick<MountainDEMData, "slopeDeg" | "normalizedElevation" | "temperatureC">>,
 ): Float32Array {
   const terrain = new Float32Array(dem.width * dem.height);
+  const { biomeType, normalizedElevation, temperatureC, slopeDeg } = dem;
   for (let index = 0; index < terrain.length; index++) {
-    const biome = dem.biomeType[index];
-    const snow = biome === 0 || ((dem.normalizedElevation?.[index] ?? 0) > 0.72 && (dem.temperatureC?.[index] ?? 0) < -2);
+    const biome = biomeType[index];
+    const snow = biome === 0 || ((normalizedElevation?.[index] ?? 0) > 0.72 && (temperatureC?.[index] ?? 0) < -2);
     // Biome 8 is open ocean, whatever the water mask says.
     if (snow || biome === 8) continue;
-    terrain[index] = 1 - smoothStep(36, 46, dem.slopeDeg?.[index] ?? 0);
+    const slope = slopeDeg?.[index] ?? 0;
+    terrain[index] = slope <= 36 ? 1 : 1 - smoothStep(36, 46, slope);
   }
   return terrain;
 }
@@ -5300,6 +5396,7 @@ export function propStandGround(terrain: Float32Array, waterDistance: Float32Arr
   const clearance = Math.max(1, markSize * 0.35);
   const ground = new Float32Array(terrain.length);
   for (let index = 0; index < ground.length; index++) {
+    if (terrain[index] === 0) continue;
     ground[index] = terrain[index] * smoothStep(clearance * 0.5, clearance * 1.5, waterDistance[index] ?? Infinity);
   }
   return ground;
@@ -5321,7 +5418,7 @@ interface PropStandBucket {
 }
 
 /** Map-wide fields every stand is built from. */
-interface PropStandFields {
+export interface PropStandFields {
   light?: Float32Array;
   waterDistance: Float32Array;
   terrain: Float32Array;
@@ -5374,7 +5471,7 @@ function propStandBucketIndices(buckets: readonly PropStandBucket[]): number[] {
 }
 
 function buildPropStandFields(
-  dem: MountainDEMData,
+  dem: PropStandTerrain,
   options: ResolvedVegetationPatternOptions,
   width: number,
   height: number,
@@ -5384,18 +5481,19 @@ function buildPropStandFields(
   // Terrain light relative to flat ground (the same reference the map's
   // prop shading uses): 0.5 on flat ground, lower in shadow, higher when lit.
   let light: Float32Array | undefined;
-  if (dem.hillshade && dem.hillshade.length === width * height) {
+  const { hillshade, slopeDeg, siltDepth } = dem;
+  if (hillshade && hillshade.length === width * height) {
     let flatSum = 0;
     let flatCount = 0;
-    for (let index = 0; index < dem.hillshade.length; index++) {
-      if ((dem.slopeDeg?.[index] ?? 0) >= 3) continue;
-      flatSum += dem.hillshade[index];
+    for (let index = 0; index < hillshade.length; index++) {
+      if ((slopeDeg?.[index] ?? 0) >= 3) continue;
+      flatSum += hillshade[index];
       flatCount++;
     }
     const flat = Math.max(0.01, flatCount > 0 ? flatSum / flatCount : 0.7);
     light = new Float32Array(width * height);
     for (let index = 0; index < light.length; index++) {
-      light[index] = Math.max(0, Math.min(1, 0.5 + 0.75 * (dem.hillshade[index] - flat) / flat));
+      light[index] = Math.max(0, Math.min(1, 0.5 + 0.75 * (hillshade[index] - flat) / flat));
     }
   }
 
@@ -5408,11 +5506,12 @@ function buildPropStandFields(
   // in), while the few plants out on it stand as lone trees, thinned as
   // placement thins them.
   let silt: { depth: Float32Array; sparse: Float32Array; noise: SimplexNoise } | undefined;
-  if (dem.siltDepth?.length === width * height) {
+  if (siltDepth?.length === width * height) {
     const sparse = new Float32Array(width * height);
     const inside = new Uint8Array(width * height);
     for (let index = 0; index < sparse.length; index++) {
-      const cover = riverSiltCoverage(dem.siltDepth[index], DEFAULT_SILT_LAYERS);
+      if (!(siltDepth[index] > 0)) continue;
+      const cover = riverSiltCoverage(siltDepth[index], DEFAULT_SILT_LAYERS);
       sparse[index] = cover * SILT_PLANT_THINNING;
       inside[index] = cover >= 0.5 ? 1 : 0;
     }
@@ -5422,12 +5521,24 @@ function buildPropStandFields(
   return { light, waterDistance, terrain, silt };
 }
 
+/**
+ * The fields every stand of this render needs. They depend on the DEM and the
+ * seed alone, so a worker can build them before the placements are complete.
+ */
+export function preparePropStandFields(
+  dem: PropStandTerrain,
+  rawOptions: VegetationPatternOptions | undefined,
+  profiler?: MountainProfiler,
+): PropStandFields {
+  return buildPropStandFields(dem, resolveVegetationPatternOptions(rawOptions), dem.width, dem.height, profiler);
+}
+
 /** One stand, without the group's biome shares (buildPropStands adds them). */
 function buildPropStand(
   { group, style, forest: forestType, biomeIds, placements }: PropStandBucket,
   bucketIndex: number,
   { light, waterDistance, terrain, silt }: PropStandFields,
-  dem: MountainDEMData,
+  dem: PropStandTerrain,
   options: ResolvedVegetationPatternOptions,
   width: number,
   height: number,
@@ -5573,19 +5684,21 @@ export function propStandSizes(
 
 /**
  * Builds the stands at `bucketIndices` from the full placement list, exactly
- * as buildPropStands would, so they can be built on other workers.
+ * as buildPropStands would, so they can be built on other workers. `prepared`
+ * holds preparePropStandFields of the same DEM and options, if already built.
  */
 export function buildPropStandsForBuckets(
-  dem: MountainDEMData,
+  dem: PropStandTerrain,
   rawOptions: VegetationPatternOptions | undefined,
   rasterProps: readonly VegetationRasterPropPlacement[],
   bucketIndices: readonly number[],
   profiler?: MountainProfiler,
+  prepared?: PropStandFields,
 ): VegetationPropStand[] {
   const options = resolveVegetationPatternOptions(rawOptions);
   const { buckets } = collectPropStandBuckets(rasterProps, options);
   if (bucketIndices.length === 0) return [];
-  const fields = buildPropStandFields(dem, options, dem.width, dem.height, profiler);
+  const fields = prepared ?? buildPropStandFields(dem, options, dem.width, dem.height, profiler);
   const indices = propStandBucketIndices(buckets);
   return bucketIndices.map((index) =>
     buildPropStand(buckets[index], indices[index], fields, dem, options, dem.width, dem.height, profiler));
@@ -5921,6 +6034,8 @@ export function mapVegetationGeometryToTile(
   tileWidth: number,
   tileHeight: number,
   rasterPropAssets: readonly VegetationRasterPropAsset[] = EMPTY_VEGETATION_RASTER_ASSETS,
+  /** Of the stand wash: cuts the stand masks to what the tile needs. */
+  washSoftness?: number,
 ): VegetationGeometry {
   const scaleX = (outputWidth - 1) / Math.max(1, geometry.width - 1);
   const scaleY = (outputHeight - 1) / Math.max(1, geometry.height - 1);
@@ -6052,7 +6167,9 @@ export function mapVegetationGeometryToTile(
       group: stand.group,
       biomeIds: stand.biomeIds,
       forest: stand.forest,
-      geometry: mapForestInkGeometry(stand.geometry, scaleX, scaleY, tileX, tileY, tileWidth, tileHeight),
+      // The debug view draws the whole mask.
+      geometry: mapForestInkGeometry(stand.geometry, scaleX, scaleY, tileX, tileY, tileWidth, tileHeight,
+        stand.debug ? undefined : washSoftness),
       // In the stand geometry's own map pixels, like its mask.
       biomeShares: stand.biomeShares,
       debug: stand.debug,
@@ -7356,17 +7473,11 @@ function paintRasterProp(
   }
 }
 
-function buildNoisyDirectionalShadowCoverage(
-  dem: MountainDEMData,
-  alpha: Uint8Array,
-  clip: Uint8Array,
-  width: number,
-  height: number,
+/** Direction, length and grain size of the motifs' cast shadow, in pixels. */
+function motifShadowGeometry(
   options: ResolvedVegetationPatternOptions,
   sunAzimuthDeg: number,
-  profiler?: MountainProfiler,
-): Float32Array {
-  if (options.motifShadowDistance <= 0) return new Float32Array(alpha.length);
+): { shadowX: number; shadowY: number; distance: number; grainRadius: number } {
   const azimuth = (sunAzimuthDeg * Math.PI) / 180;
   // Screen coordinates have Y down. A 315° northwest sun therefore casts
   // southeast (+X,+Y), matching the terrain hillshade convention.
@@ -7380,19 +7491,45 @@ function buildNoisyDirectionalShadowCoverage(
       (0.45 + options.motifShadowSoftness * 0.7) * options.patternScale,
     ),
   );
+  return { shadowX, shadowY, distance, grainRadius };
+}
+
+function motifShadowGlInput(
+  dem: MountainDEMData,
+  alpha: Uint8Array,
+  clip: Uint8Array,
+  options: ResolvedVegetationPatternOptions,
+  sunAzimuthDeg: number,
+): VegetationMotifShadowGlInput {
+  const { shadowX, shadowY, distance, grainRadius } = motifShadowGeometry(options, sunAzimuthDeg);
+  return {
+    domain: vegetationFieldDomain(dem, options, createVegetationFlowSampling(dem, options)),
+    grainSeed: options.seed + 3221,
+    clip,
+    alpha,
+    shiftX: shadowX * distance,
+    shiftY: shadowY * distance,
+    grainRadius,
+  };
+}
+
+function buildNoisyDirectionalShadowCoverage(
+  dem: MountainDEMData,
+  alpha: Uint8Array,
+  clip: Uint8Array,
+  width: number,
+  height: number,
+  options: ResolvedVegetationPatternOptions,
+  sunAzimuthDeg: number,
+  profiler?: MountainProfiler,
+): Float32Array {
+  if (options.motifShadowDistance <= 0) return new Float32Array(alpha.length);
+  const { shadowX, shadowY, distance, grainRadius } = motifShadowGeometry(options, sunAzimuthDeg);
   const grainSampling = createVegetationFlowSampling(dem, options);
   if (options.gpuFields) {
     // The GPU skips the occupancy blocks: an empty block gives no footprint.
     const gpuStop = profiler?.begin("vegetation gpu motif shadow");
-    const gpu = renderVegetationMotifShadowGl({
-      domain: vegetationFieldDomain(dem, options, grainSampling),
-      grainSeed: options.seed + 3221,
-      clip,
-      alpha,
-      shiftX: shadowX * distance,
-      shiftY: shadowY * distance,
-      grainRadius,
-    });
+    const gpu = renderVegetationMotifShadowGl(motifShadowGlInput(dem, alpha, clip, options, sunAzimuthDeg));
     gpuStop?.();
     if (gpu) return gpu;
   }
@@ -7547,6 +7684,54 @@ function sampleVegetationFieldLookup(
   return top * (1 - ty) + bottom * ty;
 }
 
+/** Direction, length and sideways spread of the wash's cast shadow, in pixels. */
+function washShadowGeometry(options: ResolvedVegetationPatternOptions, sunAzimuthDeg: number): {
+  shadowX: number;
+  shadowY: number;
+  distance: number;
+  spread: number;
+  perpendicularX: number;
+  perpendicularY: number;
+} {
+  const azimuth = (sunAzimuthDeg * Math.PI) / 180;
+  // A 315° northwest sun casts southeast (+X,+Y) in screen coordinates.
+  const shadowX = -Math.sin(azimuth);
+  const shadowY = Math.cos(azimuth);
+  const distance =
+    (options.washShadowDistance + options.washShadowGap) * options.patternScale;
+  const spread = Math.max(
+    0.75,
+    (0.9 + options.washShadowDistance * 0.28) * options.patternScale,
+  );
+  const perpendicularX = -shadowY;
+  const perpendicularY = shadowX;
+  return { shadowX, shadowY, distance, spread, perpendicularX, perpendicularY };
+}
+
+function washShadowGlInput(
+  dem: MountainDEMData,
+  tone: Float32Array,
+  clip: Uint8Array,
+  options: ResolvedVegetationPatternOptions,
+  sunAzimuthDeg: number,
+): VegetationWashShadowGlInput {
+  const { shadowX, shadowY, distance, spread, perpendicularX, perpendicularY } = washShadowGeometry(options, sunAzimuthDeg);
+  const centreX = -shadowX * distance;
+  const centreY = -shadowY * distance;
+  return {
+    domain: vegetationFieldDomain(dem, options, createVegetationFlowSampling(dem, options)),
+    grainSeed: options.seed + 3221,
+    clip,
+    tone,
+    minus: [centreX - perpendicularX * spread, centreY - perpendicularY * spread],
+    centre: [centreX, centreY],
+    plus: [centreX + perpendicularX * spread, centreY + perpendicularY * spread],
+    shiftX: shadowX * distance,
+    shiftY: shadowY * distance,
+    washShadowGrain: options.washShadowGrain,
+  };
+}
+
 /**
  * Cast a subtle, independent shadow from the neutral wash into a separate
  * down-sun receiver. The shadow is kept as its own alpha field so it does not
@@ -7564,35 +7749,13 @@ function buildDirectionalWashShadowCoverage(
 ): Float32Array {
   if (options.washShadowDistance + options.washShadowGap <= 0) return new Float32Array(tone.length);
 
-  const azimuth = (sunAzimuthDeg * Math.PI) / 180;
-  // A 315° northwest sun casts southeast (+X,+Y) in screen coordinates.
-  const shadowX = -Math.sin(azimuth);
-  const shadowY = Math.cos(azimuth);
-  const distance =
-    (options.washShadowDistance + options.washShadowGap) * options.patternScale;
-  const spread = Math.max(
-    0.75,
-    (0.9 + options.washShadowDistance * 0.28) * options.patternScale,
-  );
-  const perpendicularX = -shadowY;
-  const perpendicularY = shadowX;
+  const { shadowX, shadowY, distance, spread, perpendicularX, perpendicularY } = washShadowGeometry(options, sunAzimuthDeg);
   const grainSampling = createVegetationFlowSampling(dem, options);
   const receiverXOffset = -shadowX * distance;
   const receiverYOffset = -shadowY * distance;
   if (options.gpuFields) {
     const gpuStop = profiler?.begin("vegetation gpu wash shadow");
-    const gpu = renderVegetationWashShadowGl({
-      domain: vegetationFieldDomain(dem, options, grainSampling),
-      grainSeed: options.seed + 3221,
-      clip,
-      tone,
-      minus: [receiverXOffset - perpendicularX * spread, receiverYOffset - perpendicularY * spread],
-      centre: [receiverXOffset, receiverYOffset],
-      plus: [receiverXOffset + perpendicularX * spread, receiverYOffset + perpendicularY * spread],
-      shiftX: shadowX * distance,
-      shiftY: shadowY * distance,
-      washShadowGrain: options.washShadowGrain,
-    });
+    const gpu = renderVegetationWashShadowGl(washShadowGlInput(dem, tone, clip, options, sunAzimuthDeg));
     gpuStop?.();
     if (gpu) return gpu;
   }
@@ -7740,9 +7903,17 @@ interface RasterPropLayers {
   rasterPropStandWash?: Uint8ClampedArray;
 }
 
+/** Rounds every byte times `opacity`, through a table: the layers are tile-sized. */
+function scaleBytes(values: Uint8Array, opacity: number): void {
+  const scaled = Uint8Array.from({ length: 256 }, (_, value) => Math.round(value * opacity));
+  for (let index = 0; index < values.length; index++) values[index] = scaled[values[index]];
+}
+
 /**
  * Paints raster props and forest stands. Independent of the flow ink and
  * wash layers, so a worker can render it without the streamline geometry.
+ * With a composite `frame` the stands are joined in its layers, and prop
+ * layers with nothing on them stay empty.
  */
 function renderRasterPropLayers(
   dem: MountainDEMData,
@@ -7752,6 +7923,7 @@ function renderRasterPropLayers(
   stageCache: VegetationOverlayStageCache | undefined,
   geometryKey: string,
   profiler: MountainProfiler | undefined,
+  frame?: CompositeFrameGl,
 ): RasterPropLayers {
   const rasterPropKey = JSON.stringify([
     geometryKey,
@@ -7821,10 +7993,11 @@ function renderRasterPropLayers(
   if (!rasterPropRGBA || !rasterPropShadowAlpha || !rasterPropCharcoalAlpha) {
     // Placement already excludes water at ground level. Raised silhouettes
     // may overlap water and are composited above its fill and shoreline ink.
-    const propClip = new Uint8Array(dem.width * dem.height).fill(1);
-    rasterPropRGBA = new Uint8ClampedArray(dem.width * dem.height * 4);
-    rasterPropCharcoalAlpha = new Uint8Array(dem.width * dem.height);
-    rasterPropShadowAlpha = new Uint8Array(dem.width * dem.height);
+    const propPixels = frame && !geometry.rasterProps?.length ? 0 : dem.width * dem.height;
+    const propClip = new Uint8Array(propPixels).fill(1);
+    rasterPropRGBA = new Uint8ClampedArray(propPixels * 4);
+    rasterPropCharcoalAlpha = new Uint8Array(propPixels);
+    rasterPropShadowAlpha = new Uint8Array(propPixels);
     const rasterAssets = new Map(
       options.rasterPropAssets.map((asset) => [asset.key, asset]),
     );
@@ -7833,12 +8006,12 @@ function renderRasterPropLayers(
     );
     const rasterPropSegments: BatchedInkSegment[] = [];
     const outlineCoverages: RasterPropOutlineCoverage[] = [];
-    const propDepth = new Uint32Array(dem.width * dem.height);
+    const propDepth = new Uint32Array(propPixels);
     // Visual-bottom depth for every non-forest prop pixel. The forest canvas
     // fills a matching map so fills and charcoal edges can be interleaved by
     // the same back-to-front rule instead of painting all rocks beneath all
     // trees.
-    const rasterPropDepth = new Float32Array(dem.width * dem.height);
+    const rasterPropDepth = new Float32Array(propPixels);
     rasterPropDepth.fill(Number.NEGATIVE_INFINITY);
     const rasterPropPlacements = [...(geometry.rasterProps ?? [])].sort(
       (first, second) => {
@@ -7955,15 +8128,17 @@ function renderRasterPropLayers(
          );
       }
     }
-    paintInkSegmentsBatched(
-      rasterPropCharcoalAlpha,
-      propClip,
-      dem.width,
-      dem.height,
-      rasterPropSegments,
-      64,
-      rasterPropDepth,
-    );
+    if (rasterPropSegments.length > 0) {
+      paintInkSegmentsBatched(
+        rasterPropCharcoalAlpha,
+        propClip,
+        dem.width,
+        dem.height,
+        rasterPropSegments,
+        64,
+        rasterPropDepth,
+      );
+    }
     rasterPropSegments.length = 0;
     rasterPaintingStop?.();
     for (const coverage of outlineCoverages) {
@@ -8051,8 +8226,13 @@ function renderRasterPropLayers(
     // stand is drawn on GPU scratch canvases and copied onto them, which on a
     // CPU canvas reads the full-size scratch back once per stand. Each is
     // read back once, after the last stand.
+    // A composite frame keeps only its window, and nothing reads the stands
+    // of a neighbouring pixel: draw them there alone.
+    const standWindow = frame?.window ?? { x0: 0, y0: 0, x1: dem.width, y1: dem.height };
+    const standCanvasWidth = standWindow.x1 - standWindow.x0;
+    const standCanvasHeight = standWindow.y1 - standWindow.y0;
     const standsCanvas = allStands.length > 0 && typeof OffscreenCanvas !== "undefined"
-      ? new OffscreenCanvas(dem.width, dem.height).getContext("2d")
+      ? new OffscreenCanvas(standCanvasWidth, standCanvasHeight).getContext("2d")
       : null;
     if (standsCanvas) {
       const standStop = profiler?.begin("vegetation forest stands");
@@ -8060,11 +8240,11 @@ function renderRasterPropLayers(
       // Stand areas and crowns, for the compositor to show line-free ground under.
       const coverCanvas = settings.showStandDebug
         ? null
-        : new OffscreenCanvas(dem.width, dem.height).getContext("2d");
+        : new OffscreenCanvas(standCanvasWidth, standCanvasHeight).getContext("2d");
       // The wash on its own, for the compositor to mix into the ground.
       const washCanvas = settings.showStandDebug
         ? null
-        : new OffscreenCanvas(dem.width, dem.height).getContext("2d");
+        : new OffscreenCanvas(standCanvasWidth, standCanvasHeight).getContext("2d");
       // Every stand paints onto one canvas. A later stand goes underneath
       // the earlier ones, so stands are drawn last to first.
       for (let standIndex = allStands.length - 1; standIndex >= 0; standIndex--) {
@@ -8095,46 +8275,61 @@ function renderRasterPropLayers(
           interruptions: settings.inkInterruptions,
           thickness: STAND_LINE_WEIGHTS,
           gpu: options.gpuFields,
-        }, standsCanvas, { cover: coverCanvas ?? undefined, wash: washCanvas ?? undefined }, profiler);
+        }, standsCanvas, { cover: coverCanvas ?? undefined, wash: washCanvas ?? undefined, window: standWindow }, profiler);
       }
       standStop?.();
-      const readbackStop = profiler?.begin("vegetation forest stand readback");
-      const standPixels = standsCanvas.getImageData(0, 0, dem.width, dem.height).data;
-      if (coverCanvas) {
-        const coverPixels = coverCanvas.getImageData(0, 0, dem.width, dem.height).data;
-        rasterPropStandCover = new Uint8Array(dem.width * dem.height);
-        for (let pixel = 0; pixel < rasterPropStandCover.length; pixel++) {
-          rasterPropStandCover[pixel] = coverPixels[pixel * 4 + 3];
+      if (frame && coverCanvas && washCanvas) {
+        const joinStop = profiler?.begin("vegetation forest stand join on the GPU");
+        const joined = joinStandLayersGl(frame, {
+          stands: standsCanvas.canvas,
+          wash: washCanvas.canvas,
+          cover: coverCanvas.canvas,
+          geometries: allStands.map((stand) => stand.geometry),
+          props: rasterPropRGBA,
+        });
+        joinStop?.();
+        if (!joined) throw new CompositeFrameError();
+        // The frame's prop layer holds these pixels now.
+        rasterPropRGBA = new Uint8ClampedArray(0);
+      } else {
+        const readbackStop = profiler?.begin("vegetation forest stand readback");
+        const standPixels = standsCanvas.getImageData(0, 0, dem.width, dem.height).data;
+        if (coverCanvas) {
+          const coverPixels = coverCanvas.getImageData(0, 0, dem.width, dem.height).data;
+          rasterPropStandCover = new Uint8Array(dem.width * dem.height);
+          for (let pixel = 0; pixel < rasterPropStandCover.length; pixel++) {
+            rasterPropStandCover[pixel] = coverPixels[pixel * 4 + 3];
+          }
+          // The whole stand area, not just the crowns, keeps lines out.
+          for (const stand of allStands) {
+            addForestStandArea(rasterPropStandCover, dem.width, dem.height, stand.geometry);
+          }
         }
-        // The whole stand area, not just the crowns, keeps lines out.
-        for (const stand of allStands) {
-          addForestStandArea(rasterPropStandCover, dem.width, dem.height, stand.geometry);
-        }
-      }
-      if (washCanvas) {
-        rasterPropStandWash = new Uint8ClampedArray(
-          washCanvas.getImageData(0, 0, dem.width, dem.height).data.buffer,
-        );
-      }
-      readbackStop?.();
-      rasterPropStandShare ??= new Uint8Array(dem.width * dem.height);
-      // Stands are background: composite them beneath every other prop.
-      for (let pixel = 0; pixel < dem.width * dem.height; pixel++) {
-        const offset = pixel * 4;
-        const standAlpha = standPixels[offset + 3] / 255;
-        if (standAlpha <= 0) continue;
-        const propAlpha = rasterPropRGBA[offset + 3] / 255;
-        const outputAlpha = propAlpha + standAlpha * (1 - propAlpha);
-        for (let channel = 0; channel < 3; channel++) {
-          rasterPropRGBA[offset + channel] = Math.round(
-            (rasterPropRGBA[offset + channel] * propAlpha +
-              standPixels[offset + channel] * standAlpha * (1 - propAlpha)) /
-              outputAlpha,
+        if (washCanvas) {
+          rasterPropStandWash = new Uint8ClampedArray(
+            washCanvas.getImageData(0, 0, dem.width, dem.height).data.buffer,
           );
         }
-        rasterPropRGBA[offset + 3] = Math.round(outputAlpha * 255);
-        // Share of the pixel that is stand paint.
-        rasterPropStandShare[pixel] = Math.round(standAlpha * (1 - propAlpha) / outputAlpha * 255);
+        readbackStop?.();
+        rasterPropStandShare ??= new Uint8Array(dem.width * dem.height);
+        // Stands are background: composite them beneath every other prop.
+        for (let pixel = 0; pixel < dem.width * dem.height; pixel++) {
+          const offset = pixel * 4;
+          const standAlpha = standPixels[offset + 3] / 255;
+          if (standAlpha <= 0) continue;
+          const propAlpha = rasterPropRGBA[offset + 3] / 255;
+          const outputAlpha = propAlpha + standAlpha * (1 - propAlpha);
+          for (let channel = 0; channel < 3; channel++) {
+            rasterPropRGBA[offset + channel] = Math.round(
+              (rasterPropRGBA[offset + channel] * propAlpha +
+                standPixels[offset + channel] * standAlpha * (1 - propAlpha)) /
+                outputAlpha,
+            );
+          }
+          rasterPropRGBA[offset + 3] = Math.round(outputAlpha * 255);
+          // Share of the pixel that is stand paint.
+          rasterPropStandShare[pixel] = Math.round(standAlpha * (1 - propAlpha) / outputAlpha * 255);
+        }
       }
     }
     const rasterInkOpacityStop = profiler?.begin(
@@ -8142,13 +8337,7 @@ function renderRasterPropLayers(
     );
     // Match the forest canvas outlines: prop charcoal opacity alone.
     const rasterPropCharcoalOpacity = options.forestSettings.propCharcoalAlpha;
-    if (rasterPropCharcoalOpacity < 1) {
-      for (let index = 0; index < rasterPropCharcoalAlpha.length; index++) {
-        rasterPropCharcoalAlpha[index] = Math.round(
-          rasterPropCharcoalAlpha[index] * rasterPropCharcoalOpacity,
-        );
-      }
-    }
+    if (rasterPropCharcoalOpacity < 1) scaleBytes(rasterPropCharcoalAlpha, rasterPropCharcoalOpacity);
     rasterInkOpacityStop?.();
     if (stageCache) {
       stageCache.rasterPropKey = rasterPropKey;
@@ -8191,6 +8380,14 @@ export function mergeVegetationOverlay(
   };
 }
 
+/**
+ * The vegetation's raster layers.
+ *
+ * With a composite `frame` (no stage cache and no stand debug view then) the
+ * wash, the shadows and the forest stands go straight into its GPU layers and
+ * their arrays here stay empty. It throws CompositeFrameError when the GPU
+ * fails: render again without the frame.
+ */
 export function renderVegetationOverlay(
   dem: MountainDEMData,
   geometry: VegetationGeometry,
@@ -8200,6 +8397,7 @@ export function renderVegetationOverlay(
   geometryKey = "",
   profiler?: MountainProfiler,
   part: VegetationLayerPart = "all",
+  frame?: CompositeFrameGl,
 ): VegetationOverlay {
   const options = resolveVegetationPatternOptions(rawOptions);
   if (part === "props") {
@@ -8384,34 +8582,50 @@ export function renderVegetationOverlay(
       flowMotifSegments,
     );
     const duneStop = profiler?.begin("vegetation desert dunes");
-    if (options.desertDunes.enabled) {
+    if (options.desertDunes.enabled || options.desertDunes.coastalDunes) {
       const duneSampling = createVegetationFlowSampling(dem, options);
-      paintDesertDunes(
-        alpha,
-        clip,
-        dem,
-        options.desertDunes,
-        {
-          sourceXByPixel: duneSampling.sourceXByPixel,
-          sourceYByPixel: duneSampling.sourceYByPixel,
-          sourcePerPixel:
-            duneSampling.sourceXRange / duneSampling.outputXDenominator,
-        },
-        options.seed,
-        options.strokeThickness,
-        undefined,
-        undefined,
-        sunAzimuthDeg,
-        outputPixelScale,
-      );
+      const duneRaster = {
+        sourceXByPixel: duneSampling.sourceXByPixel,
+        sourceYByPixel: duneSampling.sourceYByPixel,
+        sourcePerPixel:
+          duneSampling.sourceXRange / duneSampling.outputXDenominator,
+      };
+      if (options.desertDunes.enabled) {
+        paintDesertDunes(
+          alpha,
+          clip,
+          dem,
+          options.desertDunes,
+          duneRaster,
+          options.seed,
+          options.strokeThickness,
+          undefined,
+          undefined,
+          sunAzimuthDeg,
+          outputPixelScale,
+          DESERT_DUNE_BIOME_ID,
+        );
+      }
+      if (options.desertDunes.coastalDunes) {
+        paintDesertDunes(
+          alpha,
+          clip,
+          dem,
+          resolveCoastalDuneOptions(options.desertDunes),
+          duneRaster,
+          options.seed + 7919,
+          options.strokeThickness * 0.78,
+          undefined,
+          undefined,
+          sunAzimuthDeg,
+          outputPixelScale,
+          SANDY_BEACH_BIOME_ID,
+        );
+      }
     }
     duneStop?.();
     const inkOpacityStop = profiler?.begin("vegetation ink opacity");
-    if (options.strokeOpacity < 1) {
-      for (let index = 0; index < alpha.length; index++) {
-        alpha[index] = Math.round(alpha[index] * options.strokeOpacity);
-      }
-    }
+    if (options.strokeOpacity < 1) scaleBytes(alpha, options.strokeOpacity);
     inkOpacityStop?.();
     if (stageCache) {
       stageCache.inkKey = inkKey;
@@ -8443,7 +8657,8 @@ export function renderVegetationOverlay(
     // The dune wash is lit by the sun. Dunes are on by default, so key the
     // sun only when this map has dune cells; otherwise a sun edit would
     // rebuild a background it cannot affect.
-    options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)
+    (options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)) ||
+    (options.desertDunes.coastalDunes && dem.biomeType.includes(SANDY_BEACH_BIOME_ID))
       ? sunAzimuthDeg
       : null,
   ]);
@@ -8456,6 +8671,14 @@ export function renderVegetationOverlay(
   const backgroundCacheHit = Boolean(background);
   profiler?.recordCache("vegetation flow background", backgroundCacheHit);
   const backgroundStop = profiler?.begin("vegetation flow background");
+  // Dunes paint over the wash on the CPU.
+  const hasAnyDunes =
+    (options.desertDunes.enabled && dem.biomeType.includes(DESERT_DUNE_BIOME_ID)) ||
+    (options.desertDunes.coastalDunes && dem.biomeType.includes(SANDY_BEACH_BIOME_ID));
+  const washFrame = hasAnyDunes ? undefined : frame;
+  if (!background && washFrame) {
+    background = drawFlowBackground(washFrame, dem, clip, options, profiler);
+  }
   if (!background) {
     background = buildFlowBackgroundTone(
       dem,
@@ -8464,27 +8687,48 @@ export function renderVegetationOverlay(
       profiler,
       geometry.flowCache,
     );
-    if (options.desertDunes.enabled) {
-      // Sand desert takes its wash from the dunes: lit windward slopes and
-      // shaded slip faces that line up with the dune ink.
+    if (options.desertDunes.enabled || options.desertDunes.coastalDunes) {
+      // Sand desert and coastal dune beaches take their wash from the dunes:
+      // lit windward slopes and shaded slip faces that line up with the dune ink.
       const duneSampling = createVegetationFlowSampling(dem, options);
-      paintDesertDunes(
-        undefined,
-        clip,
-        dem,
-        options.desertDunes,
-        {
-          sourceXByPixel: duneSampling.sourceXByPixel,
-          sourceYByPixel: duneSampling.sourceYByPixel,
-          sourcePerPixel:
-            duneSampling.sourceXRange / duneSampling.outputXDenominator,
-        },
-        options.seed,
-        options.strokeThickness,
-        background.tone,
-        background.noise,
-        sunAzimuthDeg,
-      );
+      const duneRaster = {
+        sourceXByPixel: duneSampling.sourceXByPixel,
+        sourceYByPixel: duneSampling.sourceYByPixel,
+        sourcePerPixel:
+          duneSampling.sourceXRange / duneSampling.outputXDenominator,
+      };
+      if (options.desertDunes.enabled) {
+        paintDesertDunes(
+          undefined,
+          clip,
+          dem,
+          options.desertDunes,
+          duneRaster,
+          options.seed,
+          options.strokeThickness,
+          background.tone,
+          background.noise,
+          sunAzimuthDeg,
+          1,
+          DESERT_DUNE_BIOME_ID,
+        );
+      }
+      if (options.desertDunes.coastalDunes) {
+        paintDesertDunes(
+          undefined,
+          clip,
+          dem,
+          resolveCoastalDuneOptions(options.desertDunes),
+          duneRaster,
+          options.seed + 7919,
+          options.strokeThickness * 0.78,
+          background.tone,
+          background.noise,
+          sunAzimuthDeg,
+          1,
+          SANDY_BEACH_BIOME_ID,
+        );
+      }
     }
     if (stageCache) {
       stageCache.backgroundKey = backgroundKey;
@@ -8528,6 +8772,13 @@ export function renderVegetationOverlay(
       options.washShadowDistance + options.washShadowGap <= 0
     ) {
       washShadowAlpha = new Uint8Array(dem.width * dem.height);
+    } else if (washFrame) {
+      const input = washShadowGlInput(dem, background.tone, clip, options, sunAzimuthDeg);
+      if (!renderVegetationWashShadowGl(input, vegetationFrameLayers(washFrame), options.washShadowStrength)) {
+        throw new CompositeFrameError();
+      }
+      markFrameLayers(washFrame, "washShadow");
+      washShadowAlpha = new Uint8Array(0);
     } else {
       let coverage =
         stageCache?.washShadowCoverageKey === washShadowCoverageKey &&
@@ -8604,6 +8855,13 @@ export function renderVegetationOverlay(
   if (!shadowAlpha) {
     if (options.motifShadowStrength <= 0 || options.motifShadowDistance <= 0) {
       shadowAlpha = new Uint8Array(dem.width * dem.height);
+    } else if (frame) {
+      const input = motifShadowGlInput(dem, alpha, clip, options, sunAzimuthDeg);
+      if (!renderVegetationMotifShadowGl(input, vegetationFrameLayers(frame), options.motifShadowStrength)) {
+        throw new CompositeFrameError();
+      }
+      markFrameLayers(frame, "vegetationShadow");
+      shadowAlpha = new Uint8Array(0);
     } else {
       let coverage =
         stageCache?.shadowCoverageKey === shadowCoverageKey &&
@@ -8653,7 +8911,7 @@ export function renderVegetationOverlay(
 
   const propLayers = part === "flow"
     ? emptyRasterPropLayers()
-    : renderRasterPropLayers(dem, geometry, options, sunAzimuthDeg, stageCache, geometryKey, profiler);
+    : renderRasterPropLayers(dem, geometry, options, sunAzimuthDeg, stageCache, geometryKey, profiler, frame);
 
   const guideKey = JSON.stringify([
     geometryKey,
@@ -8669,6 +8927,7 @@ export function renderVegetationOverlay(
   const guideCacheHit = Boolean(flowGuideAlpha);
   profiler?.recordCache("vegetation flow guides", guideCacheHit);
   const guideStop = profiler?.begin("vegetation flow guides");
+  if (!flowGuideAlpha && frame && !options.showFlowGuides) flowGuideAlpha = new Uint8Array(0);
   if (!flowGuideAlpha) {
     flowGuideAlpha = buildFlowGuideAlpha(
       geometry.paths,

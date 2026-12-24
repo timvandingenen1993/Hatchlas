@@ -27,6 +27,7 @@ import {
   saveStoredStructures,
   type StoredStructures,
 } from "./structureStore";
+import { withDefaultRegionStructures } from "./defaultStructures";
 import {
   createStructureId,
   DEFAULT_TOWN_SIZE,
@@ -43,6 +44,9 @@ import {
   type TownStyle,
   type Waypoint,
 } from "./types";
+
+/** Each road's last route; `route` is missing when routing it failed. */
+type RoutedRoads = Record<string, { route?: RoadRoute; signature: string }>;
 
 /** "select" only picks and drags existing structures; it never creates. */
 export type StructureTool = "road" | "town" | "select";
@@ -85,6 +89,9 @@ function distanceToSegment(
 function routeSignature(road: Road, routing: RoutingSettings, terrainRevision: number): string {
   return JSON.stringify([terrainRevision, road.kind, road.waypoints.map((point) => [point.u, point.v]), routing]);
 }
+
+/** Numbers every terrain sent to the router, so a route names the one it was made on. */
+let lastTerrainRevision = 0;
 
 const EMPTY_STRUCTURES: MapStructures = { roads: [], towns: [] };
 
@@ -145,7 +152,7 @@ export function useStructuresEditor({
   waterSurface,
   vegetationCover,
 }: StructuresEditorOptions) {
-  const [initialStored] = useState(loadStoredStructures);
+  const [initialStored] = useState(() => withDefaultRegionStructures(loadStoredStructures()));
   // Every heightmap keeps its own structures; switching sources swaps them.
   const [maps, setMaps] = useState<Record<string, MapStructures>>(initialStored.maps);
   const [routing, setRouting] = useState<RoutingSettings>(initialStored.routing);
@@ -157,10 +164,13 @@ export function useStructuresEditor({
     setMaps((previous) => ({ ...previous, [mapKey]: update(previous[mapKey] ?? EMPTY_STRUCTURES) }));
   }, [mapKey]);
   const [selection, setSelection] = useState<StructureSelection | null>(null);
-  const [routes, setRoutes] = useState<Record<string, { route: RoadRoute; signature: string }>>({});
+  const [routes, setRoutes] = useState<RoutedRoads>({});
+  // The routes the map draws: `routes` once every road is up to date.
+  const [drawnRoutes, setDrawnRoutes] = useState<RoutedRoads>(routes);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [uploadedIcons, setUploadedIcons] = useState<IconAsset[]>([]);
   const [dragging, setDragging] = useState<DragState | null>(null);
+  // The terrain revision the worker has ready.
   const [terrainRevision, setTerrainRevision] = useState(-1);
 
   // Debounced persistence; empty maps are dropped from storage.
@@ -223,7 +233,9 @@ export function useStructuresEditor({
   // Routing worker.
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
-  const inFlightRef = useRef(new Map<string, { requestId: number; signature: string }>());
+  // The worker routes one road at a time, so a new terrain never waits behind
+  // a queue of roads for the old one.
+  const inFlightRef = useRef<{ requestId: number; roadId: string; signature: string } | null>(null);
   useEffect(() => {
     const worker = new Worker(new URL("./roadRouting.worker.ts", import.meta.url), { type: "module" });
     workerRef.current = worker;
@@ -233,17 +245,15 @@ export function useStructuresEditor({
         setTerrainRevision(response.revision);
         return;
       }
-      const roadId = response.roadId;
-      if (!roadId) return;
-      const request = inFlightRef.current.get(roadId);
+      const request = inFlightRef.current;
       if (!request || request.requestId !== response.requestId) return;
-      inFlightRef.current.delete(roadId);
-      if (response.type === "route") {
-        setRoutes((previous) => ({
-          ...previous,
-          [roadId]: { route: response.route, signature: request.signature },
-        }));
-      }
+      inFlightRef.current = null;
+      if (response.type === "error") console.warn("Road routing failed:", response.message);
+      const route = response.type === "route" ? response.route : undefined;
+      setRoutes((previous) => ({
+        ...previous,
+        [request.roadId]: { route: route ?? previous[request.roadId]?.route, signature: request.signature },
+      }));
     };
     return () => {
       worker.terminate();
@@ -251,12 +261,19 @@ export function useStructuresEditor({
     };
   }, []);
 
+  // Water and forest stands arrive after the terrain analysis. Each gives the
+  // terrain a new revision, which re-routes every road.
+  const terrainInput = useMemo(() => ({
+    revision: ++lastTerrainRevision, analysisRevision, dem, riverThresholdKm2, waterSurface, vegetationCover,
+  }), [dem, analysisRevision, riverThresholdKm2, waterSurface, vegetationCover]);
+
   useEffect(() => {
     const worker = workerRef.current;
+    const { revision, dem, riverThresholdKm2, waterSurface, vegetationCover } = terrainInput;
     if (!worker || !dem) return;
     const message: RoadRoutingRequest = {
       type: "setTerrain",
-      revision: analysisRevision,
+      revision,
       dem: {
         width: dem.width,
         height: dem.height,
@@ -275,18 +292,18 @@ export function useStructuresEditor({
       },
     };
     worker.postMessage(message);
-    inFlightRef.current.clear();
-  }, [dem, analysisRevision, riverThresholdKm2, waterSurface, vegetationCover]);
+    inFlightRef.current = null;
+  }, [terrainInput]);
 
   // A route is current when it was computed for this terrain, these waypoints
   // and these settings; anything else is re-routed.
   const signatures = useMemo(() => {
     const result = new Map<string, string>();
     for (const road of structures.roads) {
-      if (road.waypoints.length >= 2) result.set(road.id, routeSignature(road, routing, analysisRevision));
+      if (road.waypoints.length >= 2) result.set(road.id, routeSignature(road, routing, terrainInput.revision));
     }
     return result;
-  }, [structures.roads, routing, analysisRevision]);
+  }, [structures.roads, routing, terrainInput]);
 
   const routingRoadIds = useMemo(() => {
     const pending = new Set<string>();
@@ -298,13 +315,12 @@ export function useStructuresEditor({
 
   useEffect(() => {
     const worker = workerRef.current;
-    if (!worker || terrainRevision !== analysisRevision) return;
+    if (!worker || terrainRevision !== terrainInput.revision || inFlightRef.current) return;
     for (const road of structures.roads) {
       const signature = signatures.get(road.id);
       if (!signature || !routingRoadIds.has(road.id) || dragging?.roadId === road.id) continue;
-      if (inFlightRef.current.get(road.id)?.signature === signature) continue;
       const requestId = ++requestIdRef.current;
-      inFlightRef.current.set(road.id, { requestId, signature });
+      inFlightRef.current = { requestId, roadId: road.id, signature };
       const message: RoadRoutingRequest = {
         type: "route",
         requestId,
@@ -315,34 +331,52 @@ export function useStructuresEditor({
         settings: routing,
       };
       worker.postMessage(message);
+      return;
     }
-  }, [structures.roads, signatures, routingRoadIds, routing, terrainRevision, analysisRevision, dragging]);
+  }, [structures.roads, signatures, routingRoadIds, routing, terrainRevision, terrainInput, dragging]);
+
+  // Draw a set of new routes at once: every change restarts the preview render.
+  useEffect(() => {
+    if (routingRoadIds.size === 0) setDrawnRoutes(routes);
+  }, [routingRoadIds, routes]);
+  const roadsPending = routingRoadIds.size > 0 || drawnRoutes !== routes;
 
   // The last route stays on the map while a road is being re-routed.
   const liveRoutes = useMemo(() => {
     const result: Record<string, RoadRoute> = {};
     for (const roadId of signatures.keys()) {
-      if (routes[roadId]) result[roadId] = routes[roadId].route;
+      const route = routes[roadId]?.route;
+      if (route) result[roadId] = route;
     }
     return result;
   }, [signatures, routes]);
 
-  // Only route results and road styles change the rendered map, so dragging
-  // a waypoint does not restart the preview render on every mouse move.
+  // Only route results, road styles, and settlement locations/sizes change the
+  // rendered map, so dragging a waypoint or renaming a town does not restart
+  // the preview render on every mouse move.
   const roadStyleKey = JSON.stringify(structures.roads.map((road) =>
     [road.id, road.visible, road.kind]));
-  const renderOptions = useMemo<StructureRenderOptions | undefined>(() => {
+  const townFarmKey = JSON.stringify(structures.towns.map((town) =>
+    [town.u, town.v, town.size]));
+  // Kept as text, so routes that come out the same do not either.
+  const renderKey = useMemo(() => {
     const styles = JSON.parse(roadStyleKey) as
       [string, boolean, Road["kind"]][];
     const roads = styles
-      .filter(([id, visible]) => visible && liveRoutes[id])
-      .map(([id, , kind]) => ({
-        points: liveRoutes[id].points,
-        bridges: liveRoutes[id].bridges,
-        kind,
-      }));
-    return roads.length > 0 ? { roads, style: roadStyle } : undefined;
-  }, [roadStyleKey, liveRoutes, roadStyle]);
+      .flatMap(([id, visible, kind]) => {
+        const route = visible ? drawnRoutes[id]?.route : undefined;
+        return route ? [{ points: route.points, bridges: route.bridges, kind }] : [];
+      });
+    const towns = (JSON.parse(townFarmKey) as [number, number, number][])
+      .map(([u, v, size]) => ({ u, v, size }));
+    return roads.length > 0 || towns.length > 0
+      ? JSON.stringify({ roads, style: roadStyle, towns })
+      : "";
+  }, [roadStyleKey, townFarmKey, drawnRoutes, roadStyle]);
+  const renderOptions = useMemo(
+    () => renderKey ? JSON.parse(renderKey) as StructureRenderOptions : undefined,
+    [renderKey],
+  );
 
   /** Towns pre-rendered for an export whose long edge is `longEdge` pixels. */
   const buildTownStamps = useCallback(async (longEdge: number): Promise<TownStampRaster[]> => {
@@ -625,6 +659,8 @@ export function useStructuresEditor({
     structures,
     routes: liveRoutes,
     routingRoadIds,
+    /** True until `renderOptions` holds every road's route on the current terrain. */
+    roadsPending,
     routing,
     setRouting,
     roadStyle,

@@ -89,14 +89,6 @@ export type MountainPreviewRequest =
       source: MountainPreviewSource;
     }
   | {
-      /**
-       * An export is starting: drop everything a render can rebuild (layer
-       * workers, GPU backends, render caches) and keep the analysis, so the
-       * export's tile helpers get that memory.
-       */
-      type: "releaseForExport";
-    }
-  | {
       type: "assets";
       vegetationMotifs?: VegetationMotifAsset[] | null;
       rasterProps?: VegetationRasterPropAsset[] | null;
@@ -120,6 +112,16 @@ export type MountainPreviewRequest =
       options: MountainRenderOptions;
       quality?: "draft" | "final";
       profile?: boolean;
+    }
+  | {
+      /**
+       * Show these settings now if the cached stages allow it. Always answered
+       * with a liveFrame; the full render of the same settings still follows.
+       */
+      type: "live";
+      settingsRevision: number;
+      analysisRevision: number;
+      options: MountainRenderOptions;
     }
   | {
       type: "inspect";
@@ -208,6 +210,15 @@ export type MountainPreviewResponse =
       stats: MountainRenderStageStats;
       elapsedMs: number;
       profile?: MountainProfileReport;
+    }
+  | {
+      type: "liveFrame";
+      settingsRevision: number;
+      analysisRevision: number;
+      /** Absent when only a full render can show these settings. */
+      bitmap?: ImageBitmap;
+      /** Sent when the camera moved. */
+      cameraGrid?: CameraGrid;
     }
   | {
       type: "inspectResult";

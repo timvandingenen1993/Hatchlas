@@ -299,7 +299,7 @@ export function formatMountainProfileSummary(report: MountainProfileReport, limi
   }
   // Scheduling and memory events explain wall time the stages alone do not.
   const keyMetrics = report.metrics.filter(metric =>
-    /helper count|helper idle|memory budget|memory pressure|helper failed|budget recoveries|tile sampling|on GPU|plans reused|tile halo|tile expanded pixels|tile interior pixels/i.test(metric.metric));
+    /helper count|helper idle|memory budget|memory pressure|helper failed|budget recoveries|tile sampling|gpu (?:mountain|water|terrain) layer|on GPU|plans reused|tile halo|tile expanded pixels|tile interior pixels/i.test(metric.metric));
   for (const metric of keyMetrics) {
     lines.push(`  ${metric.metric}: total ${Number(metric.total.toFixed(2))} ${metric.unit} (${metric.samples}x)`);
   }

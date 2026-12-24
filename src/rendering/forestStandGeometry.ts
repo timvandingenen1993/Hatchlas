@@ -57,22 +57,44 @@ export function boxBlur(source: Float32Array, width: number, height: number, rad
   const temp = new Float32Array(source.length);
   const out = new Float32Array(source.length);
   const span = radius * 2 + 1;
+  // Up to `head` the window still touches the left border; from `tail` on it
+  // touches the right one. Between them no index needs clamping.
+  const head = Math.min(width, radius);
+  const tail = Math.max(head, width - radius - 1);
   for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const last = row + width - 1;
     let sum = 0;
-    for (let x = -radius; x <= radius; x++) sum += source[y * width + Math.max(0, Math.min(width - 1, x))];
-    for (let x = 0; x < width; x++) {
-      temp[y * width + x] = sum / span;
-      sum += source[y * width + Math.min(width - 1, x + radius + 1)] -
-        source[y * width + Math.max(0, x - radius)];
+    for (let x = -radius; x <= radius; x++) sum += source[row + Math.max(0, Math.min(width - 1, x))];
+    let x = 0;
+    for (; x < head; x++) {
+      temp[row + x] = sum / span;
+      sum += source[Math.min(last, row + x + radius + 1)] - source[row];
+    }
+    for (; x < tail; x++) {
+      temp[row + x] = sum / span;
+      sum += source[row + x + radius + 1] - source[row + x - radius];
+    }
+    for (; x < width; x++) {
+      temp[row + x] = sum / span;
+      sum += source[last] - source[row + x - radius];
     }
   }
-  for (let x = 0; x < width; x++) {
-    let sum = 0;
-    for (let y = -radius; y <= radius; y++) sum += temp[Math.max(0, Math.min(height - 1, y)) * width + x];
-    for (let y = 0; y < height; y++) {
-      out[y * width + x] = sum / span;
-      sum += temp[Math.min(height - 1, y + radius + 1) * width + x] -
-        temp[Math.max(0, y - radius) * width + x];
+  // Every column keeps its own running sum, so the rows are read in memory
+  // order instead of jumping a whole row per cell.
+  const sums = new Float64Array(width);
+  for (let y = -radius; y <= radius; y++) {
+    const row = Math.max(0, Math.min(height - 1, y)) * width;
+    for (let x = 0; x < width; x++) sums[x] += temp[row + x];
+  }
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    const entering = Math.min(height - 1, y + radius + 1) * width;
+    const leaving = Math.max(0, y - radius) * width;
+    for (let x = 0; x < width; x++) {
+      const sum = sums[x];
+      out[row + x] = sum / span;
+      sums[x] = sum + (temp[entering + x] - temp[leaving + x]);
     }
   }
   return out;
@@ -133,11 +155,47 @@ export interface ForestStandItem {
   strokes: ForestStandStroke[];
 }
 
-export interface ForestStandGeometry {
-  /** Soft stand mask in its own domain; the wash edge sits at 0.5. */
-  mask: Float32Array;
+/** A rectangle of mask cells. */
+export interface ForestMaskWindow {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** A stand mask, whole or only the part an export tile needs. */
+interface ForestMask {
   maskWidth: number;
   maskHeight: number;
+  /** The cells `mask` and `shade` hold; the whole mask when unset. */
+  maskWindow?: ForestMaskWindow;
+}
+
+/** Cells [x0, x1) × [y0, y1) of a stand's `mask` or `shade`; 0 where the array holds none. */
+export function forestMaskCells(
+  field: Float32Array,
+  { maskWidth, maskHeight, maskWindow }: ForestMask,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+): Float32Array {
+  const held = maskWindow ?? { x: 0, y: 0, width: maskWidth, height: maskHeight };
+  const width = Math.max(0, x1 - x0);
+  const cells = new Float32Array(width * Math.max(0, y1 - y0));
+  const from = Math.max(x0, held.x);
+  const to = Math.min(x1, held.x + held.width);
+  if (to <= from) return cells;
+  for (let y = Math.max(y0, held.y); y < Math.min(y1, held.y + held.height); y++) {
+    const row = (y - held.y) * held.width - held.x;
+    cells.set(field.subarray(row + from, row + to), (y - y0) * width + from - x0);
+  }
+  return cells;
+}
+
+export interface ForestStandGeometry extends ForestMask {
+  /** Soft stand mask in its own domain; the wash edge sits at 0.5. */
+  mask: Float32Array;
   /**
    * Wash light per mask cell, one tone per light cluster: 0.2 for a cluster
    * on the shadow side, 0.8 for a lit one (0.5 outside stands).
