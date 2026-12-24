@@ -11,13 +11,13 @@
 
 [**Try it live**](https://hatchlas.pages.dev) · [Features](#features) · [Getting started](#getting-started) · [Support](#support-the-project)
 
-![Snow-capped range above forested foothills and a coastline](screenshots/range-overview.jpg)
+![Illustrated regional fantasy map with snow-capped mountains, forested valleys, farmland, settlements, sandy coastlines and ocean waves](screenshots/range-overview.jpg)
 
 </div>
 
 ## About
 
-Load a heightmap (PNG or GeoTIFF) and Hatchlas works out rivers, lakes, snow lines and biomes (including deserts and dry steppe) from the terrain. It then paints the result as an illustrated map, with inked mountain faces, charcoal-style river and shore lines, forest stands, wetlands and wash colors.
+Load a heightmap (PNG or GeoTIFF) and Hatchlas works out rivers, lakes, snow lines and biomes (including deserts, dry steppe and sandy coasts) from the terrain. It then paints the result as an illustrated map, with inked mountain faces, watercolor rivers and shorelines, forest stands, wetlands, coastal dunes, settlements, roads, farmland and wash colors.
 
 Everything runs client-side. There is nothing to install, and your heightmaps never leave your machine. A desktop browser works best.
 
@@ -28,38 +28,56 @@ Everything runs client-side. There is nothing to install, and your heightmaps ne
 
 <table>
   <tr>
-    <td width="25%"><img src="screenshots/mountain-valley.jpg" alt="A mountain valley with snow, forest and river junctions"></td>
-    <td width="25%"><img src="screenshots/river-plain.jpg" alt="Rivers and lakes across a wide coastal plain"></td>
-    <td width="25%"><img src="screenshots/coast-closeup.jpg" alt="Close-up of a coast with ocean waves, rivers and forest stands"></td>
+    <td width="25%"><img src="screenshots/mountain-valley.jpg" alt="Snow-capped mountain valleys, glacial lake, pine forests and road junctions"></td>
+    <td width="25%"><img src="screenshots/river-plain.jpg" alt="Watercolor rivers, bocage farmland, pastures, hedgerows and coastal settlements"></td>
+    <td width="25%"><img src="screenshots/coast-closeup.jpg" alt="Sandy dune spit, stepped bathymetry, hand-inked coastal ripples and ocean waves"></td>
     <td width="25%"><img src="screenshots/desert-dunes.jpg" alt="Procedural pen-and-ink dunes in a desert basin beside a green, rain-fed mountain range"></td>
   </tr>
   <tr>
     <td align="center"><sub>Mountain valley</sub></td>
-    <td align="center"><sub>River plain</sub></td>
-    <td align="center"><sub>Coast close-up</sub></td>
+    <td align="center"><sub>Rivers &amp; farmland</sub></td>
+    <td align="center"><sub>Coast &amp; ocean waves</sub></td>
     <td align="center"><sub>Desert dunes</sub></td>
   </tr>
 </table>
 
-**Full resolution:** [8K export (8117×8192, 12 MB WebP)](screenshots/export-8k.webp)
+**Full resolution:** [16K export (15836×16380, 20 MB WebP)](screenshots/export-16k.webp)
+
+### More example maps
+
+All rendered directly from real-world elevation data with no manual painting:
+
+<table>
+  <tr>
+    <td width="33%"><img src="screenshots/example-crater-lake.jpg" alt="Crater Lake and the Oregon Cascades rendered with a snowy volcanic spine and east-side rain shadow"></td>
+    <td width="33%"><img src="screenshots/example-fiordland.jpg" alt="Lake Hauroko and Fiordland South Coast with glacial mountains, rainforest and stepped bay bathymetry"></td>
+    <td width="33%"><img src="screenshots/example-ruapehu.jpg" alt="Central North Island and Mt. Ruapehu with snow-capped volcanic peaks, river valleys and sweeping coast"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Crater Lake &amp; Oregon Cascades</sub></td>
+    <td align="center"><sub>Lake Hauroko &amp; Fiordland</sub></td>
+    <td align="center"><sub>Central North Island &amp; Mt. Ruapehu</sub></td>
+  </tr>
+</table>
 
 ### The editor
 
-![The Hatchlas editor: map canvas in the middle, layer tabs at the top and vegetation settings on the right](screenshots/app-interface.jpg)
+![The Hatchlas editor: regional map canvas in the middle, layer tabs at the top and terrain settings on the right](screenshots/app-interface.jpg)
 
 ## Features
 
 | Feature | Details |
 |---|---|
-| **Heightmap in, map out** | 16-bit PNG, or single-band uncompressed TIFF/GeoTIFF. A sample New Zealand DEM is bundled. |
+| **Heightmap in, map out** | 16-bit PNG, or single-band uncompressed TIFF/GeoTIFF, plus built-in worldwide terrain fetching. A sample regional New Zealand DEM is bundled. |
 | **Terrain analysis** | Drainage, river order, floodplain silt, lakes, slope, snow line, orographic rainfall and biomes, all derived from the elevation data. Biomes follow Holdridge life zones. Each layer can be inspected. |
 | **Illustrated mountains** | Ridge-aware mountain faces with ink lines, hatching, snow and wash, plus a tilted full-terrain camera view. |
-| **Water** | Rivers, shorelines, wave marks and wetland pools drawn as ink strokes. |
-| **Vegetation** | Forest stands, shrubs and reeds placed by biome suitability, drawn from the SVG props in `src/assets/`. |
-| **Deserts** | Procedural dunes for sand deserts, with adjustable spacing, crest shape, shading and ripples. Rocky deserts use flow-line marks. |
+| **Water &amp; ocean** | Watercolor-shaded rivers and lakes with broken current ripples, sandy riverbanks, stepped coastal bathymetry, wetland pools and high-contrast inked ocean waves. |
+| **Vegetation &amp; farmland** | Forest stands, shrubs and reeds placed by biome suitability, plus settlement-driven bocage farmland with curved-furrow fields, sunlit pastures and hedgerow trees. |
+| **Deserts &amp; sandy coasts** | Procedural pen-and-ink dunes for sand deserts and sandy coastlines, with adjustable spacing, crest shape, shading and ripples. Rocky deserts use flow-line marks. |
+| **Settlements &amp; roads** | Place settlements and route terrain-aware roads across passes and valleys, with customizable map labels and road styles. |
 | **Contours and palettes** | Contour lines with index lines, and several relief palettes. |
-| **High-resolution export** | PNG up to 16K, optionally as 4 strips or a selected region. |
-| **Optional WebGPU** | Speeds up the preparation step when your browser supports it. Everything works without it. |
+| **High-resolution export** | PNG up to 16K, optionally as 4 parts or a selected region. |
+| **Optional WebGPU** | Speeds up terrain preparation and tile rendering when your browser supports it. Everything works without it. |
 
 ## Getting started
 
