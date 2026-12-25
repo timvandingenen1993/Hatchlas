@@ -49,7 +49,7 @@ One region at two scales: the regional map, and the towns on it opened as their 
   </tr>
 </table>
 
-**Full resolution:** [16K regional map (15349×15343, 28 MB WebP)](screenshots/export-16k.webp?raw=true) · [Silthaven town map (7.6 MB)](screenshots/silthaven-town.webp?raw=true) · [Kelderhold town map (8.7 MB)](screenshots/kelderhold-town.webp?raw=true)
+**Full resolution:** [16K regional map (15349×15343, 28 MB WebP)](screenshots/export-16k.webp) · [Silthaven town map (7.6 MB)](screenshots/silthaven-town.webp?raw=true) · [Kelderhold town map (8.7 MB)](screenshots/kelderhold-town.webp?raw=true)
 
 ### More example maps
 
