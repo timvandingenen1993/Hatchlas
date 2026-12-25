@@ -6,6 +6,7 @@
  * the map-wide TownStyle.
  */
 import { DEFAULT_TOWN_STYLE, TOWN_FONT_STACKS, type Town, type TownStyle } from "./types";
+import { TOWN_MAP_ICON_ID } from "../townmap/townSite";
 
 export const TOWN_REFERENCE_FRAME_WIDTH = 2048;
 
@@ -141,7 +142,9 @@ function layoutTownStamp(
   let iconHeight: number;
   let haloWidth = 0;
   let haloReach = 0;
-  if (style.symbol === "dot") {
+  if (town.iconId === TOWN_MAP_ICON_ID) {
+    iconWidth = iconHeight = 0;
+  } else if (style.symbol === "dot") {
     const dot = townDot(town, scale, style);
     iconWidth = iconHeight = dot.diameter + dot.outline * 2;
   } else {
@@ -221,7 +224,9 @@ export function drawTownStamp(
 ): StampBounds {
   const layout = layoutTownStamp(context, town, icon, scale, style);
   context.save();
-  if (style.symbol === "dot") {
+  if (town.iconId === TOWN_MAP_ICON_ID) {
+    // The town itself is drawn here (see townmap/townLayout.ts).
+  } else if (style.symbol === "dot") {
     const dot = townDot(town, scale, style);
     context.beginPath();
     context.arc(x, y, dot.diameter / 2 + dot.outline / 2, 0, Math.PI * 2);

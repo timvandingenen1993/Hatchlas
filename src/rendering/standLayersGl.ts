@@ -47,6 +47,8 @@ uniform sampler2D uCover;
 uniform sampler2D uArea;
 uniform usampler2D uProp;
 uniform int uHasProp;
+// Wash this faint or fainter is left out.
+uniform float uFaintWash;
 // The canvases hold the frame's pixels from uOrigin on.
 uniform ivec2 uOrigin;
 layout(location = 0) out uvec4 outProp;
@@ -76,11 +78,19 @@ void main() {
     share = floor(under / alpha * 255.0 + 0.5);
   }
   outProp = uvec4(prop);
-  outWash = drawn ? uvec4(straight(texelFetch(uWash, local, 0))) : uvec4(0u);
+  vec4 wash = drawn ? straight(texelFetch(uWash, local, 0)) : vec4(0.0);
+  outWash = wash.a > uFaintWash ? uvec4(wash) : uvec4(0u);
   outCover = drawn ? uint(floor(max(texelFetch(uCover, local, 0).a, texelFetch(uArea, local, 0).r) * 255.0 + 0.5)) : 0u;
   outShare = uint(share);
 }
 `;
+
+/**
+ * A canvas keeps premultiplied bytes, so the colour of its faintest pixels
+ * rounds to black or to a pure green, and the paint mix turns that into dark
+ * and green specks around a stand. Without them the wash simply ends sooner.
+ */
+export const FAINT_WASH_ALPHA = 5;
 
 /** The canvases cover the frame's window. */
 export interface StandLayersGlInput {
@@ -90,6 +100,8 @@ export interface StandLayersGlInput {
   geometries: readonly ForestInkGeometry[];
   /** The other props, painted over the stands; empty without any. */
   props: Uint8ClampedArray;
+  /** Leaves out wash of FAINT_WASH_ALPHA and fainter. */
+  dropFaintWash?: boolean;
 }
 
 function canvasTexture(gl: WebGL2RenderingContext, canvas: OffscreenCanvas): WebGLTexture {
@@ -188,7 +200,7 @@ export function joinStandLayersGl(frame: CompositeFrameGl, input: StandLayersGlI
         width,
         height,
         textures: { uStands: stands, uWash: wash, uCover: cover, uArea: area, uProp: prop },
-        uniforms: { uHasProp: { int: hasProp ? 1 : 0 }, uOrigin: { int: [frame.window.x0, frame.window.y0] } },
+        uniforms: { uHasProp: { int: hasProp ? 1 : 0 }, uFaintWash: input.dropFaintWash ? FAINT_WASH_ALPHA : 0, uOrigin: { int: [frame.window.x0, frame.window.y0] } },
         checkOnce: true,
         into: [frameLayer(frame, "prop"), frameLayer(frame, "standWash"), frameLayer(frame, "standCover"), frameLayer(frame, "standShare")],
       });

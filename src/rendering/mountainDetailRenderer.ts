@@ -11,6 +11,10 @@ import {
   shadeDuneSand,
 } from "./desertDunes";
 import {
+  blendFarmlandHedgerows,
+  farmGround,
+  farmHash,
+  rasterizeFarmlandHedgerows,
   resolveFarmlandOptions,
   type FarmlandOptions,
   type ResolvedFarmlandOptions,
@@ -34,6 +38,7 @@ import {
   type MountainFieldCacheSession,
   type MountainPatternOverlay,
 } from './mountainPatternRenderer';
+import type { RidgeBrush } from './brushedRidges';
 import {
   createMountainIllustrationFieldInputs,
   getMountainIllustrationFaceField,
@@ -72,10 +77,11 @@ import {
 import { drawLiveCameraGl, renderFullTerrainCameraGl } from './fullTerrainCameraGl';
 import { sampleScalarField } from './cartographicStrokeRenderer';
 import type { MountainProfiler } from './mountainProfiler';
+import { blendGroundArtwork, rasterizeGroundArtwork } from './groundArtwork';
 import { blendRoadPixel, rasterizeRoadLayer, roadPropClearanceAt, roadPropClearanceMask, type RoadLayer } from './roadRenderer';
 import type { StructureRenderOptions } from '../structures/types';
 import type { MountainGpuRenderMode } from './mountainGpuRenderer';
-import { forestRenderSettingsSignature } from './forestCanvasRenderer';
+import { DEFAULT_FOREST_RENDER_SETTINGS, forestRenderSettingsSignature } from './forestCanvasRenderer';
 import { mixPaintChannel } from './forestInkRenderer';
 import {
   beginCompositeFrameGl,
@@ -105,6 +111,7 @@ import {
   type WaveEpicenter,
 } from './waterRenderer';
 import {
+  forestMarkSize,
   buildVegetationGeometry,
   GRASS_GROUND_BIOME_IDS,
   propStandColorPartition,
@@ -174,6 +181,7 @@ export interface MountainRenderOptions {
   mountainLocalDetailDensityMax?: number;
   /** Multiplier for extra detail on lower-relief/foothill faces. */
   mountainFoothillDetailMultiplier?: number;
+  mountainBrushedRidges?: RidgeBrush;
   /** Multiplier for the soft biome-specific detail bias. */
   mountainBiomeDetailMultiplier?: number;
   /** Independent hatch pen multiplier. */
@@ -273,6 +281,10 @@ export interface MountainRenderOptions {
   deepOceanWaveLength?: number;
   /** Independent deep-ocean stroke thickness; falls back to waterOutlineThickness. */
   deepOceanStrokeThickness?: number;
+  /** Size multiplier of the lacy foam along the coast. */
+  coastalFoamScale?: number;
+  /** Multiplier on how white and how opaque the sea's foam is. */
+  foamStrength?: number;
   deepOceanWaveShadingScale?: number;
   deepOceanWaveShadingIntensity?: number;
   deepOceanTurbulenceScale?: number;
@@ -573,6 +585,7 @@ export function waterPaintStageKey(
     options.lakeFullDepthM,
     options.deepOceanWaveLength,
     options.deepOceanStrokeThickness,
+    options.coastalFoamScale,
     options.deepOceanWaveShadingScale,
     options.deepOceanWaveShadingIntensity,
     options.deepOceanTurbulenceScale,
@@ -643,6 +656,9 @@ function vegetationGeometryStageFields(options: MountainRenderOptions): Record<s
     rasterPropClustering: vegetation?.rasterPropClustering,
     rasterPropStandSize: vegetation?.rasterPropStandSize,
     rasterPropPlacementNoiseScale: vegetation?.rasterPropPlacementNoiseScale,
+    forestClearing: vegetation?.forestClearing,
+    treesFromAbove: vegetation?.treesFromAbove,
+    earthCliffs: vegetation?.earthCliffs,
     coordinateOffsetX: vegetation?.coordinateOffsetX,
     coordinateOffsetY: vegetation?.coordinateOffsetY,
     coordinateStride: vegetation?.coordinateStride,
@@ -684,6 +700,7 @@ const PROP_ONLY_GEOMETRY_FIELDS: ReadonlySet<string> = new Set([
   "propStandColorPartition", "rasterPropDensity", "mountainBoulderDensity",
   "mountainBoulderSize", "rasterPropCellSize", "rasterPropScale",
   "rasterPropClustering", "rasterPropStandSize", "rasterPropPlacementNoiseScale",
+  "forestClearing", "treesFromAbove", "earthCliffs",
   "forestSeed", "standAccentTrees", "standJoin", "biomeBlend", "inkFillDensity",
   "inkEdgeDensity", "inkEdgeRows", "inkEdgeDepth", "inkMeadowTrees", "inkGrass",
   "inkLight", "showStandDebug",
@@ -845,6 +862,7 @@ export function mountainWaterOptions(options: MountainRenderOptions): WaterRende
     lakeFullDepthM: options.lakeFullDepthM,
     deepOceanWaveLength: options.deepOceanWaveLength,
     deepOceanStrokeThickness: options.deepOceanStrokeThickness,
+    coastalFoamScale: options.coastalFoamScale,
     deepOceanWaveShadingScale: options.deepOceanWaveShadingScale,
     deepOceanWaveShadingIntensity: options.deepOceanWaveShadingIntensity,
     deepOceanTurbulenceScale: options.deepOceanTurbulenceScale,
@@ -1679,11 +1697,6 @@ function getAspectRGB(aspectDeg: number): [number, number, number] {
   return [r, g, b];
 }
 
-function farmHash(x: number, y: number): number {
-  const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453123;
-  return s - Math.floor(s);
-}
-
 function farmValueNoise(x: number, y: number): number {
   const ix = Math.floor(x);
   const iy = Math.floor(y);
@@ -1749,26 +1762,7 @@ function computeOceanClearCPU(
   return Math.max(0, Math.min(1, 1 - outerHits * 0.42));
 }
 
-function nearBisectorCPU(
-  qx: number,
-  qy: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-  tol: number,
-): boolean {
-  const abx = bx - ax;
-  const aby = by - ay;
-  const len2 = abx * abx + aby * aby;
-  if (len2 < 1e-4) return false;
-  const mx = 0.5 * (ax + bx);
-  const my = 0.5 * (ay + by);
-  const dist = Math.abs((qx - mx) * abx + (qy - my) * aby) / Math.sqrt(len2);
-  return dist <= tol;
-}
-
-/** Procedural Mike Schley-style small fields, pastures, and bocage hedgerows around settlements. */
+/** Procedural Mike Schley-style small fields and pastures around settlements. */
 function applyFarmlandRGB(
   r: number,
   g: number,
@@ -1788,15 +1782,11 @@ function applyFarmlandRGB(
   width: number,
   height: number,
   farmland: ResolvedFarmlandOptions,
-  roadKeep: number,
+  _roadKeep: number,
 ): [number, number, number, number] {
   if (farmTowns.length === 0) return [r, g, b, 0];
-  if (biome !== 3 && biome !== 4 && biome !== 5 && biome !== 7 && biome !== 9 && biome !== 18 && biome !== 20) {
-    return [r, g, b, 0];
-  }
-  const slopeMask = 1 - smoothStepJs(farmland.maxSlopeDeg * 0.55, farmland.maxSlopeDeg, slopeDeg);
   const elevMask = 1 - smoothStepJs(farmland.maxElevation * 0.52, farmland.maxElevation, normElev);
-  const topoMask = slopeMask * elevMask;
+  const topoMask = farmGround(biome, slopeDeg, farmland) * elevMask;
   if (topoMask <= 0.01) return [r, g, b, 0];
 
   const parcelPx = 17.5 * farmland.parcelScale * domainScale;
@@ -1819,15 +1809,10 @@ function applyFarmlandRGB(
   const iy = Math.floor(py);
   let d1 = 999;
   let d2 = 999;
-  let d3 = 999;
   let bestCx = ix;
   let bestCy = iy;
   let bestCenterX = ix;
   let bestCenterY = iy;
-  let secondCenterX = ix + 1;
-  let secondCenterY = iy;
-  let thirdCenterX = ix;
-  let thirdCenterY = iy + 1;
   let bestDx = 0;
   let bestDy = 0;
   for (let oy = -1; oy <= 1; oy++) {
@@ -1842,12 +1827,7 @@ function applyFarmlandRGB(
       const dy = py - centerY;
       const d = Math.hypot(dx, dy);
       if (d < d1) {
-        d3 = d2;
-        thirdCenterX = secondCenterX;
-        thirdCenterY = secondCenterY;
         d2 = d1;
-        secondCenterX = bestCenterX;
-        secondCenterY = bestCenterY;
         d1 = d;
         bestCx = cx;
         bestCy = cy;
@@ -1856,16 +1836,7 @@ function applyFarmlandRGB(
         bestDx = dx;
         bestDy = dy;
       } else if (d < d2) {
-        d3 = d2;
-        thirdCenterX = secondCenterX;
-        thirdCenterY = secondCenterY;
         d2 = d;
-        secondCenterX = centerX;
-        secondCenterY = centerY;
-      } else if (d < d3) {
-        d3 = d;
-        thirdCenterX = centerX;
-        thirdCenterY = centerY;
       }
     }
   }
@@ -1995,97 +1966,6 @@ function applyFarmlandRGB(
     outB = Math.round(outB * (1 - borderInk) + 42 * borderInk);
   }
 
-  // Living bocage hedgerow bushes & scattered trees along field borders & corners.
-  const hedgeScale = (0.72 + 0.28 * farmland.parcelScale) * domainScale;
-  if (farmland.hedgerowDensity > 0.01 && edgeDist < 3.5 * hedgeScale && roadKeep > 0.1) {
-    const c1x = bestCenterX * parcelPx;
-    const c1y = bestCenterY * parcelPx;
-    const c2x = secondCenterX * parcelPx;
-    const c2y = secondCenterY * parcelPx;
-    const c3x = thirdCenterX * parcelPx;
-    const c3y = thirdCenterY * parcelPx;
-    const gridPx = 3.8 * hedgeScale;
-    const gpx = Math.floor(worldX / gridPx);
-    const gpy = Math.floor(worldY / gridPx);
-    const tol = 1.15 * hedgeScale;
-    let bestShadow = 0;
-    let bestCrownAlpha = 0;
-    let bestOutlineAlpha = 0;
-    let cr = 86, cg = 122, cb = 64;
-    for (let hy = -1; hy <= 1; hy++) {
-      for (let hx = -1; hx <= 1; hx++) {
-        const hcx = gpx + hx;
-        const hcy = gpy + hy;
-        const hExist = farmHash(hcx + 19.3, hcy + 61.7);
-        if (hExist > farmland.hedgerowDensity) continue;
-        const hjx = 0.16 + 0.68 * farmHash(hcx + 37.1, hcy + 83.9);
-        const hjy = 0.16 + 0.68 * farmHash(hcx + 71.7, hcy + 13.3);
-        const treeX = (hcx + hjx) * gridPx;
-        const treeY = (hcy + hjy) * gridPx;
-        const hits =
-          (nearBisectorCPU(treeX, treeY, c1x, c1y, c2x, c2y, tol) ? 1 : 0) +
-          (nearBisectorCPU(treeX, treeY, c1x, c1y, c3x, c3y, tol) ? 1 : 0) +
-          (nearBisectorCPU(treeX, treeY, c2x, c2y, c3x, c3y, tol) ? 1 : 0);
-        if (hits === 0) continue;
-
-        const hKind = farmHash(hcx + 5.7, hcy + 97.1);
-        const hR = farmHash(hcx + 43.3, hcy + 29.1);
-        const hA = farmHash(hcx + 11.9, hcy + 53.7);
-        const hTone = farmHash(hcx + 89.1, hcy + 7.3);
-        const isTree = (hits >= 2 && hKind < 0.78) || hKind < 0.30;
-        const radius = (isTree ? (1.28 + 0.72 * hR) : (0.68 + 0.46 * hR)) * hedgeScale;
-
-        const relX = worldX - treeX;
-        const relY = worldY - treeY;
-        const dShad = Math.hypot(relX - 0.36 * radius, relY - 0.38 * radius);
-        const shad = (1 - smoothStepJs(radius * 0.55, radius * 1.15, dShad)) * (isTree ? 0.36 : 0.24);
-        if (shad > bestShadow) bestShadow = shad;
-
-        const dist = Math.hypot(relX, relY);
-        if (dist > radius * 1.45) continue;
-        const ang = Math.atan2(relY, relX);
-        const lobe = 1 + 0.13 * Math.sin(ang * 3 + hA * 6.2831853) + 0.07 * Math.cos(ang * 5 - hTone * 6.2831853);
-        const rEff = radius * lobe;
-        const soft = Math.max(0.35, 0.24 * hedgeScale);
-        const inside = 1 - smoothStepJs(rEff - soft, rEff + soft * 0.6, dist);
-        const outline = (1 - smoothStepJs(0.18 * hedgeScale, 0.46 * hedgeScale, Math.abs(dist - rEff))) * (isTree ? 0.86 : 0.74);
-        if (inside > bestCrownAlpha) {
-          bestCrownAlpha = inside;
-          const sunLit = Math.max(0, Math.min(1, 0.54 - (relX + relY) / (1.85 * Math.max(0.5, rEff))));
-          const hiR = isTree ? 114 + 18 * hTone : 106 + 20 * hTone;
-          const hiG = isTree ? 152 + 10 * hTone : 146 + 10 * hTone;
-          const hiB = isTree ? 80 + 6 * hTone : 76 + 8 * hTone;
-          const loR = isTree ? 52 : 62;
-          const loG = isTree ? 88 : 96;
-          const loB = isTree ? 46 : 50;
-          const shadeMul = 0.74 + 0.26 * washShade;
-          cr = Math.round((loR + (hiR - loR) * sunLit) * shadeMul);
-          cg = Math.round((loG + (hiG - loG) * sunLit) * shadeMul);
-          cb = Math.round((loB + (hiB - loB) * sunLit) * shadeMul);
-        }
-        if (outline > bestOutlineAlpha) bestOutlineAlpha = outline;
-      }
-    }
-    const hedgeGate = smoothStepJs(0.16, 0.44, farmMask) * roadKeep * Math.min(1, farmland.intensity);
-    if (bestShadow > 0.01) {
-      const a = bestShadow * hedgeGate;
-      outR = Math.round(outR * (1 - a) + 48 * a);
-      outG = Math.round(outG * (1 - a) + 58 * a);
-      outB = Math.round(outB * (1 - a) + 38 * a);
-    }
-    if (bestCrownAlpha > 0.01) {
-      const a = bestCrownAlpha * 0.94 * hedgeGate;
-      outR = Math.round(outR * (1 - a) + cr * a);
-      outG = Math.round(outG * (1 - a) + cg * a);
-      outB = Math.round(outB * (1 - a) + cb * a);
-    }
-    if (bestOutlineAlpha > 0.01) {
-      const a = bestOutlineAlpha * hedgeGate;
-      outR = Math.round(outR * (1 - a) + 36 * a);
-      outG = Math.round(outG * (1 - a) + 50 * a);
-      outB = Math.round(outB * (1 - a) + 34 * a);
-    }
-  }
   return [outR, outG, outB, farmMask];
 }
 
@@ -2254,6 +2134,7 @@ export function getMountainPatternOptions(
     hatchDensity: linework.hatchDensity,
     localDetailDensityMax: options.mountainLocalDetailDensityMax,
     foothillDetailMultiplier: options.mountainFoothillDetailMultiplier,
+    brushedRidges: options.mountainBrushedRidges,
     biomeDetailMultiplier: options.mountainBiomeDetailMultiplier,
     hatchOpacity: linework.hatchOpacity,
     horizontalHatchOpacity: linework.horizontalHatchOpacity,
@@ -2942,6 +2823,7 @@ function renderDetail(
     Math.round(waterOutlineColor[1] * 0.74),
     Math.round(waterOutlineColor[2] * 0.78),
   ];
+  const foamStrength = Math.max(0, options.foamStrength ?? 1);
   const oceanWaveInkOpacity = Math.max(
     0,
     Math.min(1, options.deepOceanWaveInkOpacity ?? OCEAN_WAVE_INK_OPACITY),
@@ -3144,7 +3026,7 @@ function renderDetail(
   if (dem.hillshade.length === 0) {
     const terrainStop = profiler?.begin('export tile local terrain');
     // Roads are painted on the CPU and take their shade from the terrain.
-    const shaded = frame && !options.structures?.roads.length && options.terrainFlatShadeOverride !== undefined
+    const shaded = frame && !options.structures?.roads.length && !options.structures?.ground && options.terrainFlatShadeOverride !== undefined
       && drawFrameTerrainGl(frame, {
         elevation: dem.elevation,
         dxMeters: dem.dxMeters,
@@ -3282,7 +3164,8 @@ function renderDetail(
   ));
   const needsPropShade = propTerrainShadeStrength > 0 && !!vegetationOverlay?.rasterPropRGBA;
   const hasRoads = !isPureHeightmapLayer && (options.structures?.roads.length ?? 0) > 0;
-  const needsTerrainDarkness = needsPropShade || waterTerrainShadeStrength > 0 || hasRoads;
+  const groundArtwork = isPureHeightmapLayer ? undefined : options.structures?.ground;
+  const needsTerrainDarkness = needsPropShade || waterTerrainShadeStrength > 0 || hasRoads || groundArtwork !== undefined;
   const flatShade = options.terrainFlatShadeOverride
     ?? (needsTerrainDarkness
       ? keepLiveInput(keepForLive ? cache : undefined, 'flatShade', live, [hillshadeStrength, aoStrength],
@@ -3342,12 +3225,70 @@ function renderDetail(
         [keepForLive ? JSON.stringify([roads.roads, roads.style, roadFrame]) : ''],
         () => rasterizeRoadLayer(roads.roads, roadFrame, roads.style))
     : null;
-  const roadsInForeground = options.fullTerrainCameraElevationDeg !== undefined;
+  const alpineStand = vegetationGeometry?.stands?.find((s) => s.group === 'alpine-forest');
+  const fallbackStand = vegetationGeometry?.stands?.[0];
+  const hedgerowMarkSize = alpineStand
+    ? alpineStand.geometry.markSize * alpineStand.geometry.scaleX
+    : fallbackStand
+      ? (fallbackStand.geometry.markSize * fallbackStand.geometry.scaleX) / (fallbackStand.group === 'wetland-shrubs' ? 0.75 : 1)
+      : forestMarkSize(options.vegetation?.rasterPropCellSize, options.vegetation?.rasterPropScale) * farmDomainScale;
+  const resolvedForestSettings = {
+    ...DEFAULT_FOREST_RENDER_SETTINGS,
+    ...(options.vegetation?.forestSettings ?? {}),
+  };
+  const hedgerowShrubColor =
+    options.vegetation?.rasterPropBiomeSettings?.[7]?.shrubColor ??
+    options.vegetation?.rasterPropBiomeSettings?.[7]?.treeColor ??
+    resolvedForestSettings.wetlandShrubColor;
+  const groundPixels = groundArtwork
+    ? keepLiveInput(keepForLive ? cache : undefined, 'groundArtwork', live,
+        [groundArtwork.key, JSON.stringify([roadFrame, hedgerowMarkSize, resolvedForestSettings])],
+        () => rasterizeGroundArtwork(groundArtwork, roadFrame,
+          { markSize: hedgerowMarkSize, settings: resolvedForestSettings, washColor: resolvedForestSettings.alpineCanopyColor }))
+    : null;
+  const hedgerowRaster = farmTowns.length > 0 && farmland.enabled && farmland.hedgerowDensity > 0.01
+    ? keepLiveInput(keepForLive ? cache : undefined, 'farmlandHedgerows', live,
+        [
+          keepForLive ? JSON.stringify([farmTowns, farmland, roadFrame, x0, y0, x1, y1, hedgerowMarkSize, hedgerowShrubColor, options.vegetation?.treesFromAbove,
+            resolvedForestSettings.outlineColor, resolvedForestSettings.inkWeight, resolvedForestSettings.inkTint,
+            resolvedForestSettings.inkWashVariation, resolvedForestSettings.inkWashSoftness, resolvedForestSettings.inkLight,
+            resolvedForestSettings.inkCharcoal, resolvedForestSettings.inkInterruptions]) : '',
+          roadLayer ? 'has-roads' : 'no-roads',
+          waterOverlay,
+        ],
+        () => rasterizeFarmlandHedgerows({
+          width,
+          height,
+          window: { x0, y0, x1, y1 },
+          offsetX: roadFrame.offsetX,
+          offsetY: roadFrame.offsetY,
+          domainScale: farmDomainScale,
+          farmland,
+          farmTowns,
+          biomeType: dem.biomeType,
+          isOcean: dem.isOcean,
+          isRiverChannel: dem.isRiverChannel,
+          lakeDepthM: dem.lakeDepthM,
+          waterAlpha: waterOverlay?.waterAlpha,
+          slopeDeg: dem.slopeDeg,
+          normalizedElevation: dem.normalizedElevation,
+          siltDepth: dem.siltDepth,
+          roadClearanceAt: roadLayer ? (index) => roadPropClearanceAt(roadLayer, index) : undefined,
+          markSize: hedgerowMarkSize,
+          seed: options.vegetation?.seed ?? 23817,
+          forestSettings: resolvedForestSettings,
+          shrubColor: hedgerowShrubColor,
+          treesFromAbove: options.vegetation?.treesFromAbove,
+          domainWidth: roadFrame.domainWidth,
+        }))
+    : null;
+  const paintsStructures = roadLayer !== null || groundPixels !== null || hedgerowRaster !== null;
+  const structuresInForeground = options.fullTerrainCameraElevationDeg !== undefined;
 
   // Null runs the CPU loop below. Roads clear their corridor of props in the
   // shader and are painted over the result afterwards (or, under the terrain
   // camera, into the foreground layer), as the CPU loop does.
-  const cropToWindow = Boolean(control?.cropToWindow && !roadLayer);
+  const cropToWindow = Boolean(control?.cropToWindow && !paintsStructures);
   const packedWater = waterOverlay?.packed;
   const compositeInput: VegetationCompositeGlInput | null = composesOnGpu && waterOverlay && vegetationWashField
     ? {
@@ -3476,6 +3417,7 @@ function renderDetail(
         biomeTransitionStrength: vegetationBiomeTransitionStrength,
         motifShadowStrength: options.vegetation?.motifShadowStrength ?? 0,
         oceanWaveInkOpacity,
+        foamStrength,
         waterRiverBankHalo,
         waterCenterSheen,
         farmTowns,
@@ -3488,14 +3430,15 @@ function renderDetail(
           pastureShare: farmland.pastureShare,
           hedgerowDensity: farmland.hedgerowDensity,
           clearForests: farmland.clearForests,
+          showThrough: farmland.showThrough,
         },
       }
     : null;
-  // Roads are painted on the CPU: into the camera's foreground, or the image.
+  // Roads and ground artwork are painted on the CPU: into the camera's foreground, or the image.
   const liveComposite = live
     ? drawLiveCompositeGl(compositeInput!, {
-        pixels: Boolean(roadLayer && !roadsInForeground),
-        foreground: Boolean(roadLayer && roadsInForeground),
+        pixels: paintsStructures && !structuresInForeground,
+        foreground: paintsStructures && structuresInForeground,
       })
     : null;
   if (live && !liveComposite) throw new LiveFrameUnavailable();
@@ -3530,7 +3473,7 @@ function renderDetail(
   }
   // Roads take the terrain's hillshade like the props standing beside them:
   // shadow-side slopes darken the ink, bridge decks and fills.
-  const roadShade = roadLayer && needsTerrainDarkness
+  const roadShade = paintsStructures && needsTerrainDarkness
     ? keepLiveInput(keepForLive ? cache : undefined, 'roadShade', live,
         [hillshadeStrength, aoStrength, flatShade, propTerrainShadeStrength], () => {
           const darkness = terrainDarkness ?? buildTerrainDarkness();
@@ -3546,8 +3489,18 @@ function renderDetail(
     ? new Float32Array(totalCells).fill(1)
     : undefined;
   if (composed) {
+    // Pen-and-ink farmland hedgerows sit above fields and below user roads.
+    if (hedgerowRaster && !structuresInForeground) {
+      blendFarmlandHedgerows(
+        pixels,
+        width,
+        hedgerowRaster,
+        width,
+        roadLayer ? (index) => roadPropClearanceAt(roadLayer, index) : undefined,
+      );
+    }
     // User roads sit above props (the last step of the CPU loop below).
-    if (roadLayer && !roadsInForeground) {
+    if (roadLayer && !structuresInForeground) {
       for (let y = y0; y < y1; y++) for (let i = y * width + x0; i < y * width + x1; i++) {
         if (roadPropClearanceAt(roadLayer, i) <= 0 && !(roadLayer.shadow?.alpha[i])) continue;
         const idx4 = i * 4;
@@ -4077,7 +4030,7 @@ function renderDetail(
       farmTowns.length > 0 &&
       dem.isOcean[i] === 0 &&
       dem.isRiverChannel[i] === 0 &&
-      !isAnyDunePixel(desertDuneOptions, dem.biomeType[i]) &&
+      (farmland.showThrough > 0 || !isAnyDunePixel(desertDuneOptions, dem.biomeType[i])) &&
       (farmland.clearForests || rawStandCover < 0.055)
     ) {
       const pxLocal = i - y * width;
@@ -4381,8 +4334,8 @@ function renderDetail(
         b = blendContourColor(b, oceanWaveInkColor[2], finalAlpha);
       }
       if (foamAlpha > 0) {
-        const foamColor = mixRGB(waterShallowColor, [246, 242, 224], 0.78);
-        const finalAlpha = Math.min(0.9, foamAlpha);
+        const foamColor = mixRGB(waterShallowColor, [238, 244, 238], Math.min(1, 0.56 * foamStrength));
+        const finalAlpha = Math.min(1, Math.min(0.62, foamAlpha * 0.64) * foamStrength);
         r = blendContourColor(r, Math.round(foamColor[0]), finalAlpha);
         g = blendContourColor(g, Math.round(foamColor[1]), finalAlpha);
         b = blendContourColor(b, Math.round(foamColor[2]), finalAlpha);
@@ -4536,7 +4489,7 @@ function renderDetail(
     // User roads sit above props, whose corridor was cleared above. Under
     // the terrain camera they are painted into the foreground layer instead,
     // which the camera draws after its ridge ink.
-    if (roadLayer && !roadsInForeground) {
+    if (roadLayer && !structuresInForeground) {
       roadRGB[0] = r;
       roadRGB[1] = g;
       roadRGB[2] = b;
@@ -4551,6 +4504,16 @@ function renderDetail(
     pixels[idx4 + 2] = b;
     pixels[idx4 + 3] = 255;
   }
+  if (!composed && hedgerowRaster && !structuresInForeground) {
+    blendFarmlandHedgerows(
+      pixels,
+      width,
+      hedgerowRaster,
+      width,
+      roadLayer ? (index) => roadPropClearanceAt(roadLayer, index) : undefined,
+    );
+  }
+  if (groundPixels && !structuresInForeground) blendGroundArtwork(pixels, groundPixels, roadShade);
 
   compositionStop?.();
 
@@ -4565,10 +4528,36 @@ function renderDetail(
     : typeof ImageData !== 'undefined'
     ? new ImageData(pixels, imageWidth, imageHeight)
     : { width: imageWidth, height: imageHeight, data: pixels } as unknown as ImageData;
+  if (composed?.foreground && hedgerowRaster) {
+    blendFarmlandHedgerows(
+      composed.foreground,
+      imageWidth,
+      hedgerowRaster,
+      width,
+      roadLayer ? (index) => roadPropClearanceAt(roadLayer, index) : undefined,
+      cropToWindow ? x0 : 0,
+      cropToWindow ? y0 : 0,
+    );
+  }
   if (composed?.foreground && roadLayer) paintRoadForeground(composed.foreground, roadLayer, roadShade);
-  const foregroundPropsRGBA = options.fullTerrainCameraElevationDeg !== undefined && !live
+  if (composed?.foreground && groundPixels) blendGroundArtwork(composed.foreground, groundPixels, roadShade);
+  let foregroundPropsRGBA = options.fullTerrainCameraElevationDeg !== undefined && !live
     ? composed?.foreground ?? createForegroundPropRGBA(vegetationOverlay, width, height, propOutlineColor, propTerrainShade, roadLayer, roadShade, farmClearMaskCPU)
     : undefined;
+  if (hedgerowRaster && structuresInForeground && !live && !composed?.foreground) {
+    foregroundPropsRGBA ??= new Uint8ClampedArray(totalCells * 4);
+    blendFarmlandHedgerows(
+      foregroundPropsRGBA,
+      width,
+      hedgerowRaster,
+      width,
+      roadLayer ? (index) => roadPropClearanceAt(roadLayer, index) : undefined,
+    );
+  }
+  if (groundPixels && structuresInForeground && !live && !composed?.foreground) {
+    foregroundPropsRGBA ??= new Uint8ClampedArray(totalCells * 4);
+    blendGroundArtwork(foregroundPropsRGBA, groundPixels, roadShade);
+  }
   if (foregroundPropsRGBA) {
     (image as MountainDetailImageData).foregroundPropsRGBA = foregroundPropsRGBA;
   }

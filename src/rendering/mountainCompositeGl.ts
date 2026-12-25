@@ -92,6 +92,8 @@ export interface VegetationCompositeGlInput {
   biomeTransitionStrength: number;
   motifShadowStrength: number;
   oceanWaveInkOpacity: number;
+  /** Multiplier on how white and how opaque the foam is. */
+  foamStrength?: number;
   waterRiverBankHalo?: number;
   waterCenterSheen?: number;
   /** Settlements `[worldX, worldY, radiusPx]` driving surrounding farmland. */
@@ -106,6 +108,7 @@ export interface VegetationCompositeGlInput {
     pastureShare: number;
     hedgerowDensity: number;
     clearForests: boolean;
+    showThrough: number;
   };
   /** Layers already on the GPU; those given above are added to them. */
   frame?: CompositeFrameGl;
@@ -206,6 +209,7 @@ uniform vec3 uWaterOutline;
 uniform vec3 uWaterFlow;
 uniform vec3 uOceanWaveInk;
 uniform float uOceanWaveInkOpacity;
+uniform float uFoamStrength;
 uniform float uWaterRiverBankHalo;
 uniform float uWaterCenterSheen;
 uniform vec3 uVegetationInk;
@@ -227,6 +231,7 @@ uniform float uFarmIntensity;
 uniform float uFarmPastureShare;
 uniform float uFarmHedgerowDensity;
 uniform int uFarmClearForests;
+uniform float uFarmShowThrough;
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outForeground;
@@ -395,8 +400,13 @@ float computeRiverBankHalo(ivec2 px, float domainScale, bool packedWater) {
   return clamp01(float(nearHits) * 0.42 + float(farHits) * 0.18);
 }
 
+// The same whole-number hash as farmHash in farmland.ts, bit for bit.
 float farmHash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  uvec2 q = uvec2(ivec2(floor(p * 10.0 + 0.5)));
+  uint h = (q.x * 0x27d4eb2du) ^ (q.y * 0x165667b1u);
+  h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+  h = (h ^ (h >> 12u)) * 0x297a2d39u;
+  return float((h ^ (h >> 15u)) >> 8u) / 16777216.0;
 }
 float farmValueNoise(vec2 p) {
   vec2 i = floor(p);
@@ -451,12 +461,18 @@ bool nearBisector(vec2 q, vec2 a, vec2 b, float tol) {
   float dist = abs(dot(q - mid, ab)) / sqrt(len2);
   return dist <= tol;
 }
+// How much of a field the ground carries; mirrors farmGround in farmland.ts.
+float farmGround(int biome, float slopeDeg) {
+  bool field = biome == 3 || biome == 4 || biome == 5 || biome == 7 || biome == 9 || biome == 18 || biome == 20;
+  bool thin = biome == 1 || biome == 2 || biome == 10 || biome == 11 || biome == 15 || biome == 17 || biome == 19;
+  return (field ? 1.0 : thin ? uFarmShowThrough : 0.0) * max(
+    1.0 - smoothstepJs(uFarmMaxSlope * 0.55, uFarmMaxSlope, slopeDeg),
+    uFarmShowThrough * (1.0 - smoothstepJs(uFarmMaxSlope, uFarmMaxSlope * 2.0, slopeDeg)));
+}
 vec4 applyFarmland(vec3 rgb, ivec2 px, vec2 worldPos, float domainScale, int biome, float slopeDeg, float normElev, float siltDepth, float washShade, float roadKeep) {
   if (uFarmTownCount <= 0) return vec4(rgb, 0.0);
-  if (biome != 3 && biome != 4 && biome != 5 && biome != 7 && biome != 9 && biome != 18 && biome != 20) return vec4(rgb, 0.0);
-  float slopeMask = 1.0 - smoothstepJs(uFarmMaxSlope * 0.55, uFarmMaxSlope, slopeDeg);
   float elevMask = 1.0 - smoothstepJs(uFarmMaxElev * 0.52, uFarmMaxElev, normElev);
-  float topoMask = slopeMask * elevMask;
+  float topoMask = farmGround(biome, slopeDeg) * elevMask;
   if (topoMask <= 0.01) return vec4(rgb, 0.0);
 
   float parcelPx = 17.5 * uFarmParcelScale * domainScale;
@@ -591,78 +607,12 @@ vec4 applyFarmland(vec3 rgb, ivec2 px, vec2 worldPos, float domainScale, int bio
   }
 
   // Subtle field boundary lane / ditch line.
+  // Living hedgerow shrubs & corner trees are rendered as genuine pen-and-ink
+  // ForestInkMark strokes (rasterizeFarmlandHedgerows) so they match forest stands.
   float borderInk = min(0.85, (1.0 - smoothstepJs(0.32 * domainScale, 0.82 * domainScale, edgeDist))
     * farmMask * 0.38 * uFarmIntensity);
   if (borderInk > 0.01) outRgb = blend(outRgb, vec3(70.0, 64.0, 42.0), borderInk);
 
-  // Living bocage hedgerow bushes & scattered trees along field borders & corners.
-  float hedgeScale = (0.72 + 0.28 * uFarmParcelScale) * domainScale;
-  if (uFarmHedgerowDensity > 0.01 && edgeDist < 3.5 * hedgeScale && roadKeep > 0.1) {
-    vec2 c1 = bestCenter * parcelPx;
-    vec2 c2 = secondCenter * parcelPx;
-    vec2 c3 = thirdCenter * parcelPx;
-    float gridPx = 3.8 * hedgeScale;
-    vec2 gp = floor(worldPos / gridPx);
-    float tol = 1.15 * hedgeScale;
-    float bestShadow = 0.0;
-    float bestCrownAlpha = 0.0;
-    float bestOutlineAlpha = 0.0;
-    vec3 bestCrownCol = vec3(86.0, 122.0, 64.0);
-    for (int hy = -1; hy <= 1; hy++) {
-      for (int hx = -1; hx <= 1; hx++) {
-        vec2 hc = gp + vec2(float(hx), float(hy));
-        float hExist = farmHash(hc + vec2(19.3, 61.7));
-        if (hExist > uFarmHedgerowDensity) continue;
-        vec2 hj = vec2(
-          0.16 + 0.68 * farmHash(hc + vec2(37.1, 83.9)),
-          0.16 + 0.68 * farmHash(hc + vec2(71.7, 13.3))
-        );
-        vec2 treePos = (hc + hj) * gridPx;
-        bool b12 = nearBisector(treePos, c1, c2, tol);
-        bool b13 = nearBisector(treePos, c1, c3, tol);
-        bool b23 = nearBisector(treePos, c2, c3, tol);
-        int hits = (b12 ? 1 : 0) + (b13 ? 1 : 0) + (b23 ? 1 : 0);
-        if (hits == 0) continue;
-
-        float hKind = farmHash(hc + vec2(5.7, 97.1));
-        float hR = farmHash(hc + vec2(43.3, 29.1));
-        float hA = farmHash(hc + vec2(11.9, 53.7));
-        float hTone = farmHash(hc + vec2(89.1, 7.3));
-        bool isTree = (hits >= 2 && hKind < 0.78) || hKind < 0.30;
-        float radius = (isTree ? (1.28 + 0.72 * hR) : (0.68 + 0.46 * hR)) * hedgeScale;
-
-        vec2 rel = worldPos - treePos;
-        float dShad = length(rel - vec2(0.36, 0.38) * radius);
-        float shad = (1.0 - smoothstepJs(radius * 0.55, radius * 1.15, dShad)) * (isTree ? 0.36 : 0.24);
-        bestShadow = max(bestShadow, shad);
-
-        float dist = length(rel);
-        if (dist > radius * 1.45) continue;
-        float ang = atan(rel.y, rel.x);
-        float lobe = 1.0 + 0.13 * sin(ang * 3.0 + hA * 6.2831853) + 0.07 * cos(ang * 5.0 - hTone * 6.2831853);
-        float rEff = radius * lobe;
-        float soft = max(0.35, 0.24 * hedgeScale);
-        float inside = 1.0 - smoothstepJs(rEff - soft, rEff + soft * 0.6, dist);
-        float outline = (1.0 - smoothstepJs(0.18 * hedgeScale, 0.46 * hedgeScale, abs(dist - rEff))) * (isTree ? 0.86 : 0.74);
-        if (inside > bestCrownAlpha) {
-          bestCrownAlpha = inside;
-          float sunLit = clamp01(0.54 - (rel.x + rel.y) / (1.85 * max(0.5, rEff)));
-          vec3 hiCol = isTree
-            ? mix(vec3(114.0, 152.0, 80.0), vec3(132.0, 162.0, 86.0), hTone)
-            : mix(vec3(106.0, 146.0, 76.0), vec3(126.0, 156.0, 84.0), hTone);
-          vec3 loCol = isTree
-            ? vec3(52.0, 88.0, 46.0)
-            : vec3(62.0, 96.0, 50.0);
-          bestCrownCol = jsRound3(mix(loCol, hiCol, sunLit) * (0.74 + 0.26 * washShade));
-        }
-        bestOutlineAlpha = max(bestOutlineAlpha, outline);
-      }
-    }
-    float hedgeGate = smoothstepJs(0.16, 0.44, farmMask) * roadKeep * min(1.0, uFarmIntensity);
-    if (bestShadow > 0.01) outRgb = blend(outRgb, vec3(48.0, 58.0, 38.0), bestShadow * hedgeGate);
-    if (bestCrownAlpha > 0.01) outRgb = blend(outRgb, bestCrownCol, bestCrownAlpha * 0.94 * hedgeGate);
-    if (bestOutlineAlpha > 0.01) outRgb = blend(outRgb, vec3(36.0, 50.0, 34.0), bestOutlineAlpha * hedgeGate);
-  }
   return vec4(outRgb, farmMask);
 }
 
@@ -784,7 +734,7 @@ void main() {
   float farmMask = 0.0;
   vec2 worldPos = vec2(float(uTextureOffset.x + pixel.x), float(uTextureOffset.y + pixel.y));
   float domainScale = max(0.5, float(uGrainStride) / 2048.0);
-  if (!hasWaterWash && !ocean && !river && !dune && (uFarmClearForests == 1 || rawStandCover < 0.055)) {
+  if (!hasWaterWash && !ocean && !river && (!dune || uFarmShowThrough > 0.0) && (uFarmClearForests == 1 || rawStandCover < 0.055)) {
     vec4 farm = applyFarmland(rgb, pixel, worldPos, domainScale, biome, floatLayer(F32_SLOPE, 0.0), normElev, siltDepth, washShade, roadKeepBase);
     rgb = farm.rgb;
     farmMask = farm.a;
@@ -858,8 +808,8 @@ void main() {
       rgb = blend(rgb, uOceanWaveInk, min(0.92, oceanWaveInk));
     }
     if (foam > 0.0) {
-      vec3 foamColor = mixRGB(uWaterShallow, vec3(246.0, 242.0, 224.0), 0.78);
-      rgb = blend(rgb, jsRound3(foamColor), min(0.9, foam));
+      vec3 foamColor = mixRGB(uWaterShallow, vec3(238.0, 244.0, 238.0), min(1.0, 0.56 * uFoamStrength));
+      rgb = blend(rgb, jsRound3(foamColor), min(1.0, min(0.62, foam * 0.64) * uFoamStrength));
     }
   }
 
@@ -1447,6 +1397,7 @@ function drawComposition(
     set("uWaterFlow", input.colors.waterFlow);
     set("uOceanWaveInk", input.colors.oceanWaveInk);
     set("uOceanWaveInkOpacity", input.oceanWaveInkOpacity);
+    set("uFoamStrength", input.foamStrength ?? 1);
     set("uWaterRiverBankHalo", input.waterRiverBankHalo ?? 0.50);
     set("uWaterCenterSheen", input.waterCenterSheen ?? 0.44);
     set("uVegetationInk", input.colors.vegetationInk);
@@ -1469,6 +1420,7 @@ function drawComposition(
     set("uFarmPastureShare", input.farmland?.pastureShare ?? 0.38);
     set("uFarmHedgerowDensity", input.farmland?.hedgerowDensity ?? 0.62);
     set("uFarmClearForests", input.farmland?.clearForests ?? true);
+    set("uFarmShowThrough", input.farmland?.showThrough ?? 0);
     if (farmTownCount > 0) {
       const farmTownLoc = gl.getUniformLocation(linked, "uFarmTowns") ?? gl.getUniformLocation(linked, "uFarmTowns[0]");
       if (farmTownLoc) {

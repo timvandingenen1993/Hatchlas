@@ -8,6 +8,7 @@ import {
   lazy,
   Suspense,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -53,12 +54,14 @@ import { StructuresPanel } from "./StructuresPanel";
 import { StructuresOverlay } from "./StructuresOverlay";
 import { useStructuresEditor, type RoutingWaterSurface, type ScreenProjector } from "../structures/useStructuresEditor";
 import { screenToSource, sourceToScreen, type CameraGrid } from "../structures/viewProjection";
+import type { StructureRenderOptions } from "../structures/types";
 import type { VegetationCoverGrid } from "../structures/roadRouting";
 import { TOWN_REFERENCE_FRAME_WIDTH } from "../structures/townStamp";
 import { PreviewStatus, type PreviewStatusValue } from "./PreviewStatus";
 import { InspectorColor, InspectorFold, InspectorNote, InspectorSection, InspectorSeed, InspectorSelect, InspectorToggle } from "./InspectorParts";
 import { Castle, Check, ChevronDown, Crop, Download, Hand, Minus, MousePointer2, PanelRightClose, PanelRightOpen, Plus, RotateCcw, Route, Ruler, X } from "lucide-react";
 import {
+  forestMarkSize,
   propStandStyleForBiome,
   rasterPropSettingsForBiome,
   type RasterPropBiomeSettings,
@@ -138,7 +141,15 @@ import { downloadGrayscale16BitPng } from "../utils/heightmapExport";
 import defaultHeightmapUrl from "../assets/default-region-dem.tif";
 import { DEFAULT_HEIGHTMAP_SOURCE_NAME } from "../structures/defaultStructures";
 import { STRUCTURES_STORAGE_KEY } from "../structures/structureStore";
-import currentSettingsText from "../../currentSettings?raw";
+import regionSettingsText from "../../currentSettings?raw";
+import {
+  hasRoomForTownMap, REGION_SETTINGS_STORAGE_KEY, startSettings, townMapKey, townMapUrl, forestClearing, treesFromAbove, FOREST_TREE_M, TOWN_FIELD_SHOW_THROUGH, TOWN_FOAM_SCALE, TOWN_FOAM_STRENGTH, type TownMapSource,
+} from "../townmap/townSite";
+import { isReturnToRegion, loadStoredRegion, storeRegion } from "../townmap/regionStore";
+import { townNameStamps } from "../townmap/townPainter";
+import { useTownLayer } from "../townmap/useTownLayer";
+import { TownMapPanel, TownNamesOverlay } from "./TownMapParts";
+const currentSettingsText = startSettings(regionSettingsText);
 const baselineSettings = JSON.parse(currentSettingsText) as Record<string, unknown>;
 /** Default tree, shrub and clustering values of one biome, for the inspector's reset. */
 function baselineRasterPropSettings(biome: number) {
@@ -259,8 +270,8 @@ const MOUNTAIN_DEFAULT_OUTPUT_LONG_EDGE = 8192;
 const MOUNTAIN_DEFAULT_SUN_AZIMUTH_DEG = 330;
 const MOUNTAIN_BOULDER_DENSITY = 0.42;
 const MOUNTAIN_BOULDER_SIZE = 1;
-const MOUNTAIN_SETTINGS_STORAGE_KEY =
-  "fantasy-map-builder:mountain-detail-settings:v1";
+// Town maps are tilted like the region map since version 3 of their settings.
+const MOUNTAIN_SETTINGS_STORAGE_KEY = townMapKey(REGION_SETTINGS_STORAGE_KEY, 4);
 const DIAGNOSTIC_VIEWS = [
   ["slope", "Slope"],
   ["aspect", "Aspect"],
@@ -285,6 +296,9 @@ const TOOLS = [
   { id: "road", label: "Draw road", key: "D", Icon: Route },
   { id: "town", label: "Place town", key: "T", Icon: Castle },
 ] as const;
+
+/** Towns are placed on the region map; a town map is one town. */
+const TOWN_MAP_TOOLS = TOOLS.filter(({ id }) => id !== "town");
 
 const PERSISTED_MOUNTAIN_LAYERS: readonly MountainDetailLayer[] = [
   "swiss_relief",
@@ -667,12 +681,15 @@ interface MountainDetailStudioProps {
     backend: MountainPreviewBackendStatus;
     reason?: string;
   }) => void;
+  /** Shows this town map instead of the bundled region. */
+  townMap?: TownMapSource;
 }
 
 export function MountainDetailStudio({
   isExportOpen = false,
   onCloseExport = () => undefined,
   onMountainBackendStatusChange,
+  townMap,
 }: MountainDetailStudioProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const particleCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -727,7 +744,9 @@ export function MountainDetailStudio({
   }, [onMountainBackendStatusChange]);
 
   // Active 2D Cartographic Layer & Palette
-  const [inspectorTab, setInspectorTab] = useState<"Terrain" | "Ink" | "Water" | "Lighting" | "Structures">("Terrain");
+  const [inspectorTab, setInspectorTab] = useState<"Terrain" | "Ink" | "Water" | "Lighting" | "Structures">(
+    townMap ? "Structures" : "Terrain",
+  );
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [activeLayer, setActiveLayer] =
@@ -809,6 +828,9 @@ export function MountainDetailStudio({
     useState<number>(0.55);
   const [vegetationRasterPropScale, setVegetationRasterPropScale] =
     useState<number>(FOREST_TREE_SCALE_DEFAULT);
+  /** On a town map the prop scale is a multiple of a real tree's size, whatever ground the map covers. */
+  const trueTreeScale = townMap
+    ? ((FOREST_TREE_M / (townMap.km * 1000)) * FOREST_REFERENCE_LONG_EDGE) / forestMarkSize(FOREST_TREE_REFERENCE_CELL_SIZE) : 1;
   const [vegetationRasterPropClustering, setVegetationRasterPropClustering] =
     useState<number>(VEGETATION_RASTER_PROP_CLUSTERING);
   const [vegetationRasterPropStandSize, setVegetationRasterPropStandSize] =
@@ -1035,7 +1057,7 @@ export function MountainDetailStudio({
     oceanMask?: Uint8Array;
   } | null>(null);
   const [heightmapSourceName, setHeightmapSourceName] = useState<string>(
-    DEFAULT_HEIGHTMAP_SOURCE_NAME,
+    townMap?.sourceName ?? DEFAULT_HEIGHTMAP_SOURCE_NAME,
   );
   /** Real-world scale of the current heightmap; null for plain images and the bundled map. */
   const [heightmapMetadata, setHeightmapMetadata] = useState<HeightmapGeoMetadata | null>(null);
@@ -1083,6 +1105,7 @@ export function MountainDetailStudio({
   const [activeTool, setActiveTool] = useState<
     "profile" | "epicenter" | "pan" | "region" | "road" | "town" | "select"
   >("pan");
+  const tools = townMap ? TOWN_MAP_TOOLS : TOOLS;
   // Structure tools bring up their tab so the selected road or town is editable.
   const selectTool = (tool: typeof activeTool) => {
     setActiveTool(tool);
@@ -1108,6 +1131,42 @@ export function MountainDetailStudio({
     waterSurface: routingWater,
     vegetationCover,
   });
+  const [routingWaterRevision, setRoutingWaterRevision] = useState(-1);
+  const townLayer = useTownLayer(townMap, {
+    dem: demData,
+    analysisRevision,
+    water: routingWater,
+    roads: structuresEditor.renderOptions?.roads,
+    ready: routingWaterRevision === analysisRevision && !structuresEditor.roadsPending,
+  });
+  const townGround = townLayer?.ground;
+  /** Roads, farmland and, on a town map, the town itself. */
+  const renderStructures = useMemo((): StructureRenderOptions | undefined => townGround
+    ? { ...(structuresEditor.renderOptions ?? { roads: [], style: structuresEditor.roadStyle }), ground: townGround }
+    : structuresEditor.renderOptions, [townGround, structuresEditor.renderOptions, structuresEditor.roadStyle]);
+  const [townMapOpening, setTownMapOpening] = useState(false);
+  /** Opens a town of this region map on its own page, from the land and roads shown here. */
+  const openTownMap = async (townId: string) => {
+    if (!rawLuminance) return;
+    setTownMapOpening(true);
+    try {
+      const { width, height, data, oceanMask } = rawLuminance;
+      await Promise.all([
+        storeRegion({
+          sourceName: heightmapSourceName,
+          raster: { width, height, rawLuminance: data, oceanMask, metadata: heightmapMetadata ?? undefined },
+          scale: { minElevM, maxElevM, domainWidthKm, oceanElevationM },
+        }),
+        // The newest roads and settings are saved after a short wait.
+        new Promise((resolve) => window.setTimeout(resolve, 600)),
+      ]);
+      window.location.assign(townMapUrl(townId));
+    } catch (error) {
+      console.error("Failed to open the town map:", error);
+      setPreviewError("The town map could not be opened: this browser did not store the region map.");
+      setTownMapOpening(false);
+    }
+  };
   const structureKeyDown = structuresEditor.keyDown;
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1123,7 +1182,7 @@ export function MountainDetailStudio({
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (event.ctrlKey || event.metaKey || event.altKey || target?.closest("input, select, textarea")) return;
-      const tool = TOOLS.find(({ key }) => key === event.key.toUpperCase());
+      const tool = tools.find(({ key }) => key === event.key.toUpperCase());
       if (!tool) return;
       setActiveTool(tool.id);
       if (tool.id === "road" || tool.id === "town" || tool.id === "select") setInspectorTab("Structures");
@@ -1485,7 +1544,7 @@ export function MountainDetailStudio({
       setVegetationDesertDuneSpacingKm(readStoredNumber(stored, "vegetationDesertDuneSpacingKm", DESERT_DUNE_DEFAULTS.spacingKm, 0.05, 50));
       setFarmlandEnabled(readStoredBoolean(stored, "farmlandEnabled", FARMLAND_DEFAULTS.enabled));
       setFarmlandReach(readStoredNumber(stored, "farmlandReach", FARMLAND_DEFAULTS.reach, 0.25, 2.5));
-      setFarmlandParcelScale(readStoredNumber(stored, "farmlandParcelScale", FARMLAND_DEFAULTS.parcelScale, 0.5, 2.2));
+      setFarmlandParcelScale(readStoredNumber(stored, "farmlandParcelScale", FARMLAND_DEFAULTS.parcelScale, 0.5, 4));
       setFarmlandOceanSetback(readStoredNumber(stored, "farmlandOceanSetback", FARMLAND_DEFAULTS.oceanSetback, 0, 2.5));
       setFarmlandMaxSlopeDeg(readStoredNumber(stored, "farmlandMaxSlopeDeg", FARMLAND_DEFAULTS.maxSlopeDeg, 2, 15));
       setFarmlandMaxElevation(readStoredNumber(stored, "farmlandMaxElevation", FARMLAND_DEFAULTS.maxElevation, 0.08, 0.65));
@@ -2431,12 +2490,26 @@ export function MountainDetailStudio({
     const requestId = ++sourceLoadIdRef.current;
     setIsLoading(true);
     setLoadError(null);
+    if (townMap) {
+      applyLoadedHeightmap(townMap.raster, townMap.sourceName);
+      return;
+    }
 
-    loadHeightmapImage(defaultHeightmapUrl)
-      .then(({ width, height, rawLuminance: data, oceanMask, metadata }) => {
+    const load = async () => {
+      // Back from a town map: show the heightmap the user had loaded.
+      const kept = isReturnToRegion() ? await loadStoredRegion() : null;
+      if (kept && kept.sourceName !== DEFAULT_HEIGHTMAP_SOURCE_NAME) return kept;
+      const raster = await loadHeightmapImage(defaultHeightmapUrl);
+      return {
+        sourceName: DEFAULT_HEIGHTMAP_SOURCE_NAME,
+        raster: { ...raster, rawLuminance: calibrateBundledMountainHeightmap(raster.rawLuminance) },
+      };
+    };
+    load()
+      .then(({ sourceName, raster: { width, height, rawLuminance: data, oceanMask, metadata } }) => {
         if (requestId !== sourceLoadIdRef.current) return;
-        setRawLuminance({ width, height, data: calibrateBundledMountainHeightmap(data), oceanMask });
-        setHeightmapSourceName(DEFAULT_HEIGHTMAP_SOURCE_NAME);
+        setRawLuminance({ width, height, data, oceanMask });
+        setHeightmapSourceName(sourceName);
         setHeightmapMetadata(metadata ?? null);
       })
       .catch((err) => {
@@ -2633,6 +2706,7 @@ export function MountainDetailStudio({
         erosionStrength: waterLandscapeImpact,
         erosionIterations: waterEvolutionStep,
         erosionTimeScale: 1,
+        riverCourses: townMap?.rivers,
       },
     };
     previewWorkerRef.current.postMessage(request);
@@ -2690,7 +2764,7 @@ export function MountainDetailStudio({
 
     const renderOpts: MountainRenderOptions = {
       layer: activeLayer,
-      structures: structuresEditor.renderOptions,
+      structures: renderStructures,
       palette: activePalette,
       gpuRenderMode: MOUNTAIN_GPU_RENDER_MODE,
       sunAzimuthDeg,
@@ -2709,6 +2783,9 @@ export function MountainDetailStudio({
       mountainHatchDensity,
       mountainLocalDetailDensityMax,
       mountainFoothillDetailMultiplier,
+      mountainBrushedRidges: townMap ? "dabs" : "strokes",
+      coastalFoamScale: townMap ? TOWN_FOAM_SCALE : 1,
+      foamStrength: townMap ? TOWN_FOAM_STRENGTH : 1,
       mountainBiomeDetailMultiplier,
       mountainHatchThickness,
       mountainRidgeDensity,
@@ -2807,6 +2884,7 @@ export function MountainDetailStudio({
         pastureShare: farmlandPastureShare,
         hedgerowDensity: farmlandHedgerowDensity,
         clearForests: farmlandClearForests,
+        showThrough: townMap ? TOWN_FIELD_SHOW_THROUGH : 0,
       },
       vegetation: {
         preset: "adaptive",
@@ -2849,9 +2927,12 @@ export function MountainDetailStudio({
       mountainBoulderSize: vegetationMountainBoulderSize,
       wetlandShrubDensity: vegetationWetlandShrubDensity,
       rasterPropCellSize: FOREST_TREE_REFERENCE_CELL_SIZE,
-      rasterPropScale: vegetationRasterPropScale,
+      rasterPropScale: vegetationRasterPropScale * trueTreeScale,
       rasterPropClustering: vegetationRasterPropClustering,
       rasterPropStandSize: vegetationRasterPropStandSize,
+      forestClearing: townMap ? forestClearing(townMap) : undefined,
+      treesFromAbove: townMap ? treesFromAbove(townMap) : undefined,
+      earthCliffs: townMap ? "town" : { riverThresholdKm2: previewRiverThreshold, outlineThickness: waterFlowThickness, fillSmoothing: waterFillSmoothing },
       rasterPropPlacementNoiseScale: vegetationRasterPropPlacementNoiseScale,
       forestSettings: {
         ...forestSettings,
@@ -3243,7 +3324,7 @@ export function MountainDetailStudio({
     vegetationWashShadowDistance,
     vegetationWashShadowGap,
     vegetationWashShadowGrain,
-    structuresEditor.renderOptions,
+    renderStructures,
     analysisRevision,
   ]);
 
@@ -3616,7 +3697,8 @@ export function MountainDetailStudio({
     });
   }
 
-  const hasStructureRoads = structuresEditor.structures.roads.length > 0;
+  // A town map also needs the water its buildings have to keep clear of.
+  const hasStructureRoads = townMap !== undefined || structuresEditor.structures.roads.length > 0;
   useEffect(() => {
     if (!hasStructureRoads || isLoading) return;
     let cancelled = false;
@@ -3624,6 +3706,7 @@ export function MountainDetailStudio({
     void requestPreviewWaterSnapshot().then((snapshot) => {
       if (cancelled) return;
       routingWaterRevisionRef.current = analysisRevision;
+      setRoutingWaterRevision(analysisRevision);
       const water = snapshot?.water;
       if (!water) return;
       setRoutingWater((previous) =>
@@ -3979,11 +4062,12 @@ export function MountainDetailStudio({
         erosionStrength: waterLandscapeImpact,
         erosionIterations: waterEvolutionStep,
         erosionTimeScale: 1,
+        riverCourses: townMap?.rivers,
       },
       heightmapSmoothingPasses,
       render: {
         layer: activeLayer,
-        structures: structuresEditor.renderOptions,
+        structures: renderStructures,
         palette: activePalette,
         gpuRenderMode: MOUNTAIN_GPU_RENDER_MODE,
         sunAzimuthDeg,
@@ -4002,6 +4086,9 @@ export function MountainDetailStudio({
         mountainHatchDensity,
         mountainLocalDetailDensityMax,
         mountainFoothillDetailMultiplier,
+        mountainBrushedRidges: townMap ? "dabs" : "strokes",
+        coastalFoamScale: townMap ? TOWN_FOAM_SCALE : 1,
+        foamStrength: townMap ? TOWN_FOAM_STRENGTH : 1,
         mountainBiomeDetailMultiplier,
          mountainHatchThickness,
          mountainRidgeDensity,
@@ -4096,6 +4183,7 @@ export function MountainDetailStudio({
           pastureShare: farmlandPastureShare,
           hedgerowDensity: farmlandHedgerowDensity,
           clearForests: farmlandClearForests,
+          showThrough: townMap ? TOWN_FIELD_SHOW_THROUGH : 0,
         },
         vegetation: {
           preset: "adaptive",
@@ -4138,9 +4226,12 @@ export function MountainDetailStudio({
           mountainBoulderSize: vegetationMountainBoulderSize,
           wetlandShrubDensity: vegetationWetlandShrubDensity,
           rasterPropCellSize: FOREST_TREE_REFERENCE_CELL_SIZE,
-          rasterPropScale: vegetationRasterPropScale,
+          rasterPropScale: vegetationRasterPropScale * trueTreeScale,
           rasterPropClustering: vegetationRasterPropClustering,
           rasterPropStandSize: vegetationRasterPropStandSize,
+      forestClearing: townMap ? forestClearing(townMap) : undefined,
+      treesFromAbove: townMap ? treesFromAbove(townMap) : undefined,
+      earthCliffs: townMap ? "town" : { riverThresholdKm2: riverThresholdKm2, outlineThickness: waterFlowThickness, fillSmoothing: waterFillSmoothing },
           rasterPropPlacementNoiseScale: vegetationRasterPropPlacementNoiseScale,
           forestSettings: {
              ...forestSettings,
@@ -4181,9 +4272,14 @@ export function MountainDetailStudio({
       profile: MOUNTAIN_PROFILE_ENABLED,
       townStamps: activeLayer === "raw_heightmap" || activeLayer === "eroded_heightmap"
         ? undefined
-        : await structuresEditor.buildTownStamps(Math.max(size.width, size.height)),
+        : [
+            ...(townLayer
+              ? townNameStamps(townLayer.names, townLayer.source.km * 1000, size.width, structuresEditor.townStyle)
+              : []),
+            ...await structuresEditor.buildTownStamps(Math.max(size.width, size.height)),
+          ],
       helperMemoryGb: EXPORT_HELPER_MEMORY_GB,
-      filename: `mountain_detail_${activeLayer}_${activePalette}_${size.width}x${size.height}.png`,
+      filename: `${exportName}_${size.width}x${size.height}.png`,
     };
   }
 
@@ -4216,6 +4312,10 @@ export function MountainDetailStudio({
     }
   }
 
+  const exportName = townMap
+    ? `${townMap.town.name.trim().replace(/[^\p{L}\p{N}]+/gu, "_") || "town"}_map`
+    : `mountain_detail_${activeLayer}_${activePalette}`;
+
   // What a waiting export reads: the state of the newest render.
   const exportStateRef = useRef<{ run: typeof runExportImage; roadsReady: () => boolean } | null>(null);
   useEffect(() => {
@@ -4224,6 +4324,7 @@ export function MountainDetailStudio({
       roadsReady: () => !hasStructureRoads || (
         !isLoading
         && !structuresEditor.roadsPending
+        && !townLayer?.pending
         && routingWaterRevisionRef.current === analysisRevisionRef.current
         && (!previewWorkerRef.current || finishedRenderIdRef.current === renderRequestIdRef.current)
       ),
@@ -4333,7 +4434,7 @@ export function MountainDetailStudio({
       ...baseRequest,
       ...(regionPixels && {
         ...regionPixels,
-        filename: `mountain_detail_${activeLayer}_${activePalette}_${outputSize.width}x${outputSize.height}_region_x${regionPixels.colStart}-${regionPixels.colEnd}_y${regionPixels.rowStart}-${regionPixels.rowEnd}.png`,
+        filename: `${exportName}_${outputSize.width}x${outputSize.height}_region_x${regionPixels.colStart}-${regionPixels.colEnd}_y${regionPixels.rowStart}-${regionPixels.rowEnd}.png`,
       }),
     };
 
@@ -4672,7 +4773,7 @@ export function MountainDetailStudio({
         </div>
         <div className="relative flex min-h-0 flex-1">
           <nav aria-label="Tools" className="flex w-10 shrink-0 flex-col items-center gap-1 border-r border-white/5 bg-[#1b1f26] py-2">
-            {TOOLS.map(({ id, label, key, Icon }) =>
+            {tools.map(({ id, label, key, Icon }) =>
               <button type="button" key={id} onClick={() => selectTool(id)} aria-pressed={activeTool === id}
                 aria-label={label} title={`${label} (${key})`}
                 className={`rounded-md p-1.5 ${activeTool === id ? "bg-sky-600 text-white" : "text-slate-400 hover:bg-white/5 hover:text-slate-100"}`}>
@@ -4844,6 +4945,8 @@ export function MountainDetailStudio({
                 ref={particleCanvasRef}
                 className="absolute inset-0 pointer-events-none w-full h-full object-contain"
               />
+              {townLayer && frameVersion > 0 && <TownNamesOverlay layer={townLayer} style={structuresEditor.townStyle} cameraGrid={cameraGrid}
+                sourceCanvasRef={canvasRef} frameVersion={frameVersion} />}
               <StructuresOverlay
                 editor={structuresEditor}
                 cameraGrid={cameraGrid}
@@ -5081,9 +5184,11 @@ export function MountainDetailStudio({
       <aside aria-label="Inspector" className={`map-inspector ${inspectorOpen ? "lg:flex" : "lg:hidden"} ${mobileInspectorOpen ? "fixed inset-y-0 right-0 flex" : "hidden"} lg:static z-40 w-[min(360px,100vw)] shrink-0 flex-col border-l border-white/5 bg-[#1f232b] text-slate-200 shadow-2xl lg:w-[360px] lg:shadow-none`}>
         <div className="flex h-10 shrink-0 items-stretch gap-4 border-b border-white/5 px-4">
           <div role="tablist" aria-label="Inspector category" className="flex items-stretch gap-4">
-            {(["Terrain", "Ink", "Water", "Lighting", "Structures"] as const).map((tab) =>
+            {(townMap
+              ? (["Structures", "Terrain", "Ink", "Water", "Lighting"] as const)
+              : (["Terrain", "Ink", "Water", "Lighting", "Structures"] as const)).map((tab) =>
               <button type="button" role="tab" key={tab} aria-selected={inspectorTab === tab} onClick={() => setInspectorTab(tab)}
-                className={`-mb-px border-b-2 text-[12px] ${inspectorTab === tab ? "border-sky-500 text-white" : "border-transparent text-slate-400 hover:text-slate-200"}`}>{tab}</button>)}
+                className={`-mb-px border-b-2 text-[12px] ${inspectorTab === tab ? "border-sky-500 text-white" : "border-transparent text-slate-400 hover:text-slate-200"}`}>{townMap && tab === "Structures" ? "Town" : tab}</button>)}
           </div>
           <button type="button" onClick={() => { setInspectorOpen(false); setMobileInspectorOpen(false); }} aria-label="Close inspector"
             className="ml-auto self-center rounded p-1 text-slate-400 hover:bg-white/5 hover:text-slate-100 lg:hidden"><PanelRightClose size={16} /></button>
@@ -5234,7 +5339,7 @@ export function MountainDetailStudio({
             {farmlandEnabled ? <>
               <InspectorNote>Plowed patchwork fields, pastures, and hedgerows grow organically around placed towns on flat fertile land.</InspectorNote>
               {num("Hinterland reach", farmlandReach, setFarmlandReach, 0.3, 2.5, 0.05, { unit: "×", key: "farmlandReach", defaultValue: FARMLAND_DEFAULTS.reach, log: false, title: "How far farmland extends around each settlement (scaled by town size)" })}
-              {num("Parcel scale", farmlandParcelScale, setFarmlandParcelScale, 0.5, 2.2, 0.05, { unit: "×", key: "farmlandParcelScale", defaultValue: FARMLAND_DEFAULTS.parcelScale, log: false, title: "Size of individual plowed field polygons" })}
+              {num("Parcel scale", farmlandParcelScale, setFarmlandParcelScale, 0.5, 4, 0.05, { unit: "×", key: "farmlandParcelScale", defaultValue: FARMLAND_DEFAULTS.parcelScale, log: false, title: "Size of individual plowed field polygons" })}
               {num("Pasture share", farmlandPastureShare, setFarmlandPastureShare, 0, 1, 0.02, { unit: "%", key: "farmlandPastureShare", defaultValue: FARMLAND_DEFAULTS.pastureShare, title: "Share of fields kept as open green pastures & hay meadows instead of plowed crops" })}
               {num("Hedgerow trees", farmlandHedgerowDensity, setFarmlandHedgerowDensity, 0, 1, 0.02, { unit: "%", key: "farmlandHedgerowDensity", defaultValue: FARMLAND_DEFAULTS.hedgerowDensity, title: "Density of living bushes and corner trees along field borders" })}
               {num("Ocean setback", farmlandOceanSetback, setFarmlandOceanSetback, 0, 2.5, 0.05, { unit: "×", key: "farmlandOceanSetback", defaultValue: FARMLAND_DEFAULTS.oceanSetback, log: false, title: "Saltwater coastal buffer keeping fields off beaches and spits (rivers remain arable)" })}
@@ -5446,10 +5551,17 @@ export function MountainDetailStudio({
             </>}
           </InspectorSection>
         </>}
+        {inspectorTab === "Structures" && townLayer && <TownMapPanel layer={townLayer} />}
         {inspectorTab === "Structures" && <StructuresPanel
           editor={structuresEditor}
           onStartRoad={() => { selectTool("road"); structuresEditor.createRoad(); }}
-          onStartTown={() => selectTool("town")} />}
+          onStartTown={() => selectTool("town")}
+          onTownMap={townMap !== undefined}
+          townMap={townMap ? undefined : {
+            open: (town) => void openTownMap(town.id),
+            opening: townMapOpening || !rawLuminance,
+            hasRoom: (town) => hasRoomForTownMap(town, domainWidthKm),
+          }} />}
         </div>
 
         <div className="shrink-0 border-t border-white/5 px-4 py-2">
