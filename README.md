@@ -9,7 +9,7 @@
 [![GitHub Sponsors](https://img.shields.io/badge/sponsor-GitHub-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/timvandingenen1993)
 [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/timvandingenen1993)
 
-[**Try it live**](https://hatchlas.pages.dev) · [Features](#features) · [Getting started](#getting-started) · [Support](#support-the-project)
+[**Try it live**](https://hatchlas.pages.dev) · [Features](#features) · [Town maps](#town-maps) · [Getting started](#getting-started) · [Support](#support-the-project)
 
 ![Illustrated regional fantasy map with snow-capped mountains, forested valleys, farmland, settlements, sandy coastlines and ocean waves](screenshots/range-overview.jpg)
 
@@ -19,6 +19,8 @@
 
 Load a heightmap (PNG or GeoTIFF) and Hatchlas works out rivers, lakes, snow lines and biomes (including deserts, dry steppe and sandy coasts) from the terrain. It then paints the result as an illustrated map, with inked mountain faces, watercolor rivers and shorelines, forest stands, wetlands, coastal dunes, settlements, roads, farmland and wash colors.
 
+Every settlement can also be opened as its own town map, with streets, houses, walls and harbours laid out on the same terrain.
+
 Everything runs client-side. There is nothing to install, and your heightmaps never leave your machine. A desktop browser works best.
 
 > [!NOTE]
@@ -26,22 +28,28 @@ Everything runs client-side. There is nothing to install, and your heightmaps ne
 
 ## Gallery
 
+One region at two scales: the regional map, and the towns on it opened as their own town maps. Click an image for the full-size version.
+
 <table>
   <tr>
-    <td width="25%"><img src="screenshots/mountain-valley.jpg" alt="Snow-capped mountain valleys, glacial lake, pine forests and road junctions"></td>
-    <td width="25%"><img src="screenshots/river-plain.jpg" alt="Watercolor rivers, bocage farmland, pastures, hedgerows and coastal settlements"></td>
-    <td width="25%"><img src="screenshots/coast-closeup.jpg" alt="Sandy dune spit, stepped bathymetry, hand-inked coastal ripples and ocean waves"></td>
-    <td width="25%"><img src="screenshots/desert-dunes.jpg" alt="Procedural pen-and-ink dunes in a desert basin beside a green, rain-fed mountain range"></td>
+    <td width="50%"><a href="screenshots/silthaven-region.webp?raw=true"><img src="screenshots/silthaven-region-preview.jpg" alt="Regional map around Silthaven: a river delta, farmland, forests and a highway along a shallow bay"></a></td>
+    <td width="50%"><a href="screenshots/silthaven-town.webp?raw=true"><img src="screenshots/silthaven-town-preview.jpg" alt="Town map of Silthaven: a walled port city with red-roofed blocks, piers, a keep and named districts around a harbour"></a></td>
   </tr>
   <tr>
-    <td align="center"><sub>Mountain valley</sub></td>
-    <td align="center"><sub>Rivers &amp; farmland</sub></td>
-    <td align="center"><sub>Coast &amp; ocean waves</sub></td>
-    <td align="center"><sub>Desert dunes</sub></td>
+    <td align="center"><sub>Silthaven on the regional map</sub></td>
+    <td align="center"><sub>Silthaven town map: port city</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><a href="screenshots/kelderhold-region.webp?raw=true"><img src="screenshots/kelderhold-region-preview.jpg" alt="Regional map around Kelderhold: a highway junction below snow-capped mountain ranges"></a></td>
+    <td width="50%"><a href="screenshots/kelderhold-town.webp?raw=true"><img src="screenshots/kelderhold-town-preview.jpg" alt="Town map of Kelderhold: a walled town where two rivers meet, with bridges, a keep and fields between wooded hills"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Kelderhold on the regional map</sub></td>
+    <td align="center"><sub>Kelderhold town map: mountain river town</sub></td>
   </tr>
 </table>
 
-**Full resolution:** [16K export (15836×16380, 20 MB WebP)](screenshots/export-16k.webp)
+**Full resolution:** [16K regional map (15349×15343, 28 MB WebP)](screenshots/export-16k.webp?raw=true) · [Silthaven town map (7.6 MB)](screenshots/silthaven-town.webp?raw=true) · [Kelderhold town map (8.7 MB)](screenshots/kelderhold-town.webp?raw=true)
 
 ### More example maps
 
@@ -49,14 +57,16 @@ All rendered directly from real-world elevation data with no manual painting:
 
 <table>
   <tr>
-    <td width="33%"><img src="screenshots/example-crater-lake.jpg" alt="Crater Lake and the Oregon Cascades rendered with a snowy volcanic spine and east-side rain shadow"></td>
-    <td width="33%"><img src="screenshots/example-fiordland.jpg" alt="Lake Hauroko and Fiordland South Coast with glacial mountains, rainforest and stepped bay bathymetry"></td>
-    <td width="33%"><img src="screenshots/example-ruapehu.jpg" alt="Central North Island and Mt. Ruapehu with snow-capped volcanic peaks, river valleys and sweeping coast"></td>
+    <td width="25%"><img src="screenshots/example-crater-lake.jpg" alt="Crater Lake and the Oregon Cascades rendered with a snowy volcanic spine and east-side rain shadow"></td>
+    <td width="25%"><img src="screenshots/example-fiordland.jpg" alt="Lake Hauroko and Fiordland South Coast with glacial mountains, rainforest and stepped bay bathymetry"></td>
+    <td width="25%"><img src="screenshots/example-ruapehu.jpg" alt="Central North Island and Mt. Ruapehu with snow-capped volcanic peaks, river valleys and sweeping coast"></td>
+    <td width="25%"><img src="screenshots/desert-dunes.jpg" alt="Procedural pen-and-ink dunes in a desert basin beside a green, rain-fed mountain range"></td>
   </tr>
   <tr>
     <td align="center"><sub>Crater Lake &amp; Oregon Cascades</sub></td>
     <td align="center"><sub>Lake Hauroko &amp; Fiordland</sub></td>
     <td align="center"><sub>Central North Island &amp; Mt. Ruapehu</sub></td>
+    <td align="center"><sub>Desert dunes</sub></td>
   </tr>
 </table>
 
@@ -75,9 +85,26 @@ All rendered directly from real-world elevation data with no manual painting:
 | **Vegetation &amp; farmland** | Forest stands, shrubs and reeds placed by biome suitability, plus settlement-driven bocage farmland with curved-furrow fields, sunlit pastures and hedgerow trees. |
 | **Deserts &amp; sandy coasts** | Procedural pen-and-ink dunes for sand deserts and sandy coastlines, with adjustable spacing, crest shape, shading and ripples. Rocky deserts use flow-line marks. |
 | **Settlements &amp; roads** | Place settlements and route terrain-aware roads across passes and valleys, with customizable map labels and road styles. |
+| **Town maps** | Open any settlement, from hamlet to walled city, as a detailed map of its own. See [Town maps](#town-maps). |
 | **Contours and palettes** | Contour lines with index lines, and several relief palettes. |
 | **High-resolution export** | PNG up to 16K, optionally as 4 parts or a selected region. |
 | **Optional WebGPU** | Speeds up terrain preparation and tile rendering when your browser supports it. Everything works without it. |
+
+## Town maps
+
+A town map zooms in on one settlement of the regional map, showing an area of 2 to 4.2 km across, depending on its type.
+
+1. Select a town on the regional map with **Select and move** (`V`), or place a new one with **Place town** (`T`).
+2. In the **Structures** tab, choose **Open town map**.
+3. Adjust the town, then export it like any other map, up to 16K. **Region map** in the top bar takes you back.
+
+How the town is made:
+
+- **Terrain:** the land around the town is cut from your heightmap and refined with smaller hills, gullies and streams. Larger rivers and the coast follow the regional map.
+- **Layout:** the town grows over the easiest ground. The roads on your regional map become its main streets, with gates where they pass through the wall, bridges over rivers and piers along the harbour.
+- **Buildings:** cities, walled towns and castles get blocks of houses, parks, and landmarks such as churches, guildhalls and granaries. Cities and walled towns also have named districts. Villages and hamlets get separate houses along their roads.
+
+You can change the layout seed, town size, block size, street width, walls, keep, landmarks, greenery, colors and names. Town maps keep their own settings, so nothing you do there changes the regional map.
 
 ## Getting started
 
@@ -124,6 +151,8 @@ src/
 ├── components/   UI, including MountainDetailStudio (the app) and the dev lab pages
 ├── rendering/    Mountain, water and vegetation renderers, workers and the export pipeline
 ├── terrain/      Heightmap processing: DEM loading, drainage, biomes
+├── structures/   Settlements, roads and road routing on the regional map
+├── townmap/      Town maps: refined terrain, town layout, landmarks and names
 └── assets/       SVG props and the bundled sample heightmaps
 tests/            Vitest suite
 ```
