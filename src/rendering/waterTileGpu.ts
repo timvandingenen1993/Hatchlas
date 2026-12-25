@@ -83,10 +83,10 @@ const INTEGERS = [
   "width", "height", "cells", "cropX", "cropY", "cropWidth", "cropHeight", "cropCells",
   "offsetX", "offsetY", "segments", "segmentBase", "minOceanCells",
   "bankStride", "contourOffsetX", "contourOffsetY", "contourStride", "seed", "contourSeed",
-  "ring", "contours", "turbulence", "waves", "ridgeRadius", "coastRippleCount",
+  "ring", "contours", "turbulence", "waves", "ridgeRadius", "coastRippleCount", "coastalFoam",
 ] as const;
 const FLOATS = [
-  "threshold", "bridgeGap", "band", "inlandScale", "lakeFullDepth", "flowClearance",
+  "threshold", "bridgeGap", "band", "inlandScale", "foamScale", "lakeFullDepth", "flowClearance",
   "ringHalf", "ringOpacity", "ringNoise", "washPixels",
   "bathyTerraces", "bathyContours", "oceanGrain",
   "cScale", "halfWidth", "thinInk", "targetDepth", "mouthClearance", "poolSegment", "riverSegment",
@@ -792,8 +792,8 @@ fn contourInk(x: i32, y: i32) -> f32 {
     let dotStep = max(2.0, 2.8 * P.cScale);
     let dcx = i32(floor(globalX / dotStep));
     let dcy = i32(floor(globalY / dotStep));
-    let dotKey = bitcast<u32>((dcx * 73856093) ^ (dcy * 19349663) + i32(band) * 97);
-    if (hash01(dotKey, 481u) > 0.76) {
+    let dotKey = bitcast<u32>(((dcx * 73856093) ^ (dcy * 19349663)) + i32(band) * 97);
+    if (hash01(dotKey, 481) > 0.76) {
       let dfx = (globalX / dotStep - f32(dcx) - 0.5) * dotStep;
       let dfy = (globalY / dotStep - f32(dcy) - 0.5) * dotStep;
       let dotR = max(0.45, P.halfWidth * 0.62);
@@ -861,6 +861,151 @@ fn turbulenceInk(x: i32, y: i32) -> f32 {
   let fine = (valueNoise(gx * 2.6 + wx * 1.3, gy * 2.6 + wy * 1.3, P.seed + 2671, 613) - 0.5) * 2.0;
   let darken = (0.03 + 0.045 * (broad * 0.72 + fine * 0.28 + 1.0) * 0.5) * P.turbulenceStrength;
   return jsRound(clamp01(darken) * 255.0);
+}
+
+fn sminFoam(a: f32, b: f32, k: f32) -> f32 {
+  let h = max(k - abs(a - b), 0.0) / k;
+  return min(a, b) - h * h * k * 0.25;
+}
+fn foamHash2(ix: i32, iy: i32, seed: i32) -> f32 {
+  var h = (bitcast<u32>(ix) * 374761393u) ^ (bitcast<u32>(iy) * 668265263u) ^ (bitcast<u32>(seed) * 1442695041u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32(h ^ (h >> 16u)) / 4294967296.0;
+}
+fn foamFbm2(x: f32, y: f32, seed: i32, octaves: i32) -> f32 {
+  var val = 0.0;
+  var amp = 0.5;
+  var freq = 1.0;
+  var norm = 0.0;
+  for (var o = 0; o < octaves; o++) {
+    let px = x * freq;
+    let py = y * freq;
+    let fx0 = floor(px);
+    let fy0 = floor(py);
+    let ix = i32(fx0);
+    let iy = i32(fy0);
+    let fx = px - fx0;
+    let fy = py - fy0;
+    let ux = fx * fx * (3.0 - 2.0 * fx);
+    let uy = fy * fy * (3.0 - 2.0 * fy);
+    let s = seed + o * 101;
+    let a = foamHash2(ix, iy, s);
+    let b = foamHash2(ix + 1, iy, s);
+    let c = foamHash2(ix, iy + 1, s);
+    let d = foamHash2(ix + 1, iy + 1, s);
+    val += amp * ((a + (b - a) * ux) * (1.0 - uy) + (c + (d - c) * ux) * uy);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.03;
+  }
+  return val / norm;
+}
+fn roundedVoronoiEdge(x: f32, y: f32, seed: i32, roundness: f32) -> f32 {
+  let fx0 = floor(x);
+  let fy0 = floor(y);
+  let ix = i32(fx0);
+  let iy = i32(fy0);
+  let fx = x - fx0;
+  let fy = y - fy0;
+  var minD2 = 99.0;
+  var mrX = 0.0;
+  var mrY = 0.0;
+  var bestOx = 0;
+  var bestOy = 0;
+  for (var oy = -1; oy <= 1; oy++) {
+    for (var ox = -1; ox <= 1; ox++) {
+      let cx = ix + ox;
+      let cy = iy + oy;
+      let rx = f32(ox) + (0.14 + 0.72 * foamHash2(cx, cy, seed)) - fx;
+      let ry = f32(oy) + (0.14 + 0.72 * foamHash2(cx, cy, seed + 53)) - fy;
+      let d2 = rx * rx + ry * ry;
+      if (d2 < minD2) {
+        minD2 = d2;
+        mrX = rx;
+        mrY = ry;
+        bestOx = ox;
+        bestOy = oy;
+      }
+    }
+  }
+  var md = 8.0;
+  for (var oy = -1; oy <= 1; oy++) {
+    for (var ox = -1; ox <= 1; ox++) {
+      if (ox == bestOx && oy == bestOy) { continue; }
+      let cx = ix + ox;
+      let cy = iy + oy;
+      let rx = f32(ox) + (0.14 + 0.72 * foamHash2(cx, cy, seed)) - fx;
+      let ry = f32(oy) + (0.14 + 0.72 * foamHash2(cx, cy, seed + 53)) - fy;
+      let dx = rx - mrX;
+      let dy = ry - mrY;
+      let len = sqrt(dx * dx + dy * dy);
+      if (len > 1e-4) {
+        let edgeDist = (0.5 * (mrX + rx) * dx + 0.5 * (mrY + ry) * dy) / len;
+        md = sminFoam(md, edgeDist, roundness);
+      }
+    }
+  }
+  return md;
+}
+fn coastalSpongyFoam(x: i32, y: i32, d: f32, ms: f32) -> f32 {
+  let maxReachPx = 28.0 * ms;
+  if (!(d >= 0.0 && d < maxReachPx)) { return 0.0; }
+  let gx = (atClamped(coast_, x + 1, y) - atClamped(coast_, x - 1, y)) * 0.5;
+  let gy = (atClamped(coast_, x, y + 1) - atClamped(coast_, x, y - 1)) * 0.5;
+  let gLen = max(1e-5, sqrt(gx * gx + gy * gy));
+  let windward = clamp01(0.5 + 0.5 * ((gx / gLen) * -0.82 + (gy / gLen) * 0.57));
+
+  let invScale = 1.0 / ms;
+  let sWx = f32(x + P.offsetX) * invScale;
+  let sWy = f32(y + P.offsetY) * invScale;
+  let breakupMacro = foamFbm2(sWx / 36.0, sWy / 36.0, P.seed + 911, 3);
+  let breakupDetail = foamFbm2(sWx / 13.0, sWy / 13.0, P.seed + 977, 2);
+  let exposure = smoothStep(0.24, 0.72, breakupMacro * 0.58 + breakupDetail * 0.22 + windward * 0.42);
+  if (exposure <= 0.04) { return 0.0; }
+
+  let bandVar = foamFbm2(sWx / 38.0, sWy / 38.0, P.seed + 223, 2);
+  let waveUndulate = sin(sWx * 0.056 + sWy * 0.044 + bandVar * 4.2) * 0.5 + 0.5;
+  let innerBandW = (1.5 + (bandVar * 0.65 + waveUndulate * 0.35) * 8.2) * (0.25 + 0.85 * exposure) * ms;
+  let outerOpenW = innerBandW + (5.2 + bandVar * 5.8) * (0.35 + 0.75 * exposure) * ms;
+  if (d >= outerOpenW + 2.0 * ms) { return 0.0; }
+
+  let warpX = (foamFbm2(sWx / 16.0, sWy / 16.0, P.seed + 307, 2) - 0.5) * 4.1;
+  let warpY = (foamFbm2(sWx / 16.0, sWy / 16.0, P.seed + 353, 2) - 0.5) * 4.1;
+  let px = sWx + warpX;
+  let py = sWy + warpY;
+
+  let scallop = (foamFbm2(sWx / 5.5, sWy / 5.5, P.seed + 619, 2) - 0.5) * 0.95 * ms;
+  let shoreLip = (1.0 - smoothStep(0.7 * ms + scallop, 1.2 * ms + scallop, d))
+    * smoothStep(0.08, 0.42, exposure);
+
+  let cellInner = 4.8;
+  let edgeInner = roundedVoronoiEdge(px / cellInner, py / cellInner, P.seed + 503, 0.30);
+  let totalNorm = clamp01(d / max(1e-4, outerOpenW));
+  let innerFade = (1.0 - smoothStep(innerBandW * 0.72, innerBandW * 1.12, d)) * smoothStep(0.20, 0.60, exposure);
+  let innerWebW = (0.25 * pow(1.0 - clamp01(d / max(1e-4, innerBandW * 1.15)), 1.75)) * (0.35 + 0.65 * exposure);
+  var fullHoles = 0.0;
+  if (innerWebW > 0.008 && innerFade > 0.02) {
+    fullHoles = (1.0 - smoothStep(max(0.0, innerWebW - 0.017), innerWebW + 0.017, edgeInner)) * smoothStep(0.02, 0.25, innerFade);
+  }
+
+  let cellOuter = 6.6;
+  let edgeOuter = roundedVoronoiEdge((px + 3.4) / cellOuter, (py - 2.4) / cellOuter, P.seed + 719, 0.36);
+  let outerStart = innerBandW * (0.40 + 0.25 * exposure);
+  let outerDistFrac = clamp01((d - outerStart) / max(1e-4, outerOpenW - outerStart));
+  let outerEnv = smoothStep(outerStart, innerBandW * 0.92 + 0.7 * ms, d)
+    * (1.0 - smoothStep(0.55, 1.0, outerDistFrac))
+    * smoothStep(0.10, 0.48, exposure);
+  let ringBreak = foamFbm2(px / 6.6, py / 6.6, P.seed + 829, 2);
+  let openArcMask = smoothStep(0.26 + outerDistFrac * 0.30, 0.40 + outerDistFrac * 0.30, ringBreak);
+  let narrowW = (0.072 * pow(1.0 - outerDistFrac, 1.45) + 0.014) * (1.0 - 0.35 * totalNorm);
+  var openCircles = 0.0;
+  if (outerEnv > 0.02 && openArcMask > 0.02) {
+    openCircles = (1.0 - smoothStep(max(0.0, narrowW - 0.013), narrowW + 0.013, edgeOuter)) * openArcMask * smoothStep(0.02, 0.22, outerEnv);
+  }
+
+  let coastFoam = max(shoreLip * 0.92, max(fullHoles * 0.90, openCircles * 0.85));
+  if (coastFoam <= 0.015) { return 0.0; }
+  return jsRound(clamp01(coastFoam) * 255.0);
 }
 
 /** Tones, outline and the readback layout. */
@@ -983,9 +1128,13 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
   }
   var turbulence = 0.0;
   if (P.turbulence == 1 && openSea) { turbulence = turbulenceInk(x, y); }
+  var coastalFoam = 0.0;
+  if (P.coastalFoam == 1 && detail && channel <= 28.0) {
+    coastalFoam = coastalSpongyFoam(x, y, cell(coast_, i), max(0.25, P.foamScale));
+  }
   let o = cy * P.cropWidth + cx;
   result[o] = u32(water) | (u32(jsRound(clamp01(cell(pool_, i)) * 255.0)) << 8u) | (u32(tone) << 16u) | (u32(ring) << 24u);
-  result[P.cropCells + o] = u32(turbulence) | (u32(flowVal) << 8u);
+  result[P.cropCells + o] = u32(turbulence) | (u32(flowVal) << 8u) | (u32(coastalFoam) << 24u);
 }
 `;
 
@@ -1125,6 +1274,12 @@ export class WaterTileGpu extends TileComputeChain<EntryPoint> {
       waves: input.skipWaves ? 0 : 1,
       ridgeRadius: contour.ridgeRadius,
       coastRippleCount: settings.oceanRippleCount,
+      coastalFoam:
+        options.showWaterDetails !== false &&
+        options.showOceanDetails !== false &&
+        options.deepOceanSwells !== false
+          ? 1
+          : 0,
     };
     const { turbulence } = settings;
     const floats: Record<(typeof FLOATS)[number], number> = {
@@ -1132,6 +1287,7 @@ export class WaterTileGpu extends TileComputeChain<EntryPoint> {
       bridgeGap: settings.poolRiverBridgeGap,
       band: settings.shoreBand,
       inlandScale: settings.inlandToneScale,
+      foamScale: settings.inlandToneScale * settings.coastalFoamScale,
       lakeFullDepth: settings.lakeFullDepthM,
       flowClearance: settings.poolFlowClearance,
       ringHalf: settings.outlineThickness * 0.5,

@@ -26,8 +26,11 @@ import {
   type TownStyle,
   type Waypoint,
 } from "./types";
+import { townMapKey } from "../townmap/townSite";
 
-export const STRUCTURES_STORAGE_KEY = "hatchlas.structures.v1";
+export const REGION_STRUCTURES_STORAGE_KEY = "hatchlas.structures.v1";
+/** The town map page keeps its own structures; everything else shares the region key. */
+export const STRUCTURES_STORAGE_KEY = townMapKey(REGION_STRUCTURES_STORAGE_KEY);
 
 export interface StoredStructures {
   version: 1;
@@ -256,9 +259,12 @@ export function parseStoredStructures(raw: string | null): StoredStructures {
   };
 }
 
-export function loadStoredStructures(storage?: Pick<Storage, "getItem">): StoredStructures {
+export function loadStoredStructures(
+  storage?: Pick<Storage, "getItem">,
+  key = STRUCTURES_STORAGE_KEY,
+): StoredStructures {
   try {
-    return parseStoredStructures((storage ?? window.localStorage).getItem(STRUCTURES_STORAGE_KEY));
+    return parseStoredStructures((storage ?? window.localStorage).getItem(key));
   } catch {
     return parseStoredStructures(null);
   }

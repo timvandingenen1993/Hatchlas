@@ -1,14 +1,18 @@
 /**
  * Top-level app shell. Renders Mountain Studio, and routes the dev-only lab pages
- * (/forest-lab, /forest-props, /pool-lab, /structure-lab).
+ * (/forest-lab, /forest-props, /pool-lab, /structure-lab) and town maps
+ * (/?town=<id>).
  */
 import { useState } from 'react';
-import { Coffee, Download, Heart, Mountain } from 'lucide-react';
+import { ArrowLeft, Coffee, Download, Heart, Mountain } from 'lucide-react';
 import { MountainDetailStudio } from './components/MountainDetailStudio';
 import { ForestPropTestRoute } from './components/ForestPropTestRoute';
 import { PoolLabRoute } from './components/PoolLabRoute';
 import { ForestLabRoute } from './components/ForestLabRoute';
 import { StructureLabRoute } from './components/StructureLabRoute';
+import { TownMapStudio } from './components/TownMapStudio';
+import { REGION_MAP_URL } from './townmap/regionStore';
+import { TOWN_MAP_OPEN } from './townmap/townSite';
 import type { MountainPreviewBackendStatus } from './rendering/mountainPreviewTypes';
 
 // Fun fact: there is a whole planet-scale world generator in this repo (plate
@@ -34,6 +38,7 @@ function GitHubIcon({ size = 14 }: { size?: number }) {
 }
 
 export function App() {
+  const Workspace = TOWN_MAP_OPEN ? TownMapStudio : MountainDetailStudio;
   const [isExportOpen, setIsExportOpen] = useState<boolean>(false);
   const [mountainBackend, setMountainBackend] =
     useState<MountainBackendState>({ backend: 'checking' });
@@ -89,6 +94,10 @@ export function App() {
       <header className="z-30 flex h-10 shrink-0 items-center gap-3 border-b border-white/5 bg-[#16191f] px-3">
         <Mountain size={16} className="text-slate-300" aria-hidden="true" />
         <h1 className="text-[13px] font-semibold text-slate-100">Hatchlas</h1>
+        {TOWN_MAP_OPEN && <a href={REGION_MAP_URL}
+          className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[12px] text-slate-300 hover:bg-white/5 hover:text-slate-100">
+          <ArrowLeft size={13} aria-hidden="true" /> Region map
+        </a>}
 
         <div className="ml-auto hidden items-center gap-1.5 text-[11px] text-slate-400 sm:flex"
           role="status" aria-live="polite" title={backendTitle}>
@@ -122,7 +131,7 @@ export function App() {
 
       {/* Main Workspace */}
       <main className="flex flex-1 relative overflow-hidden">
-        <MountainDetailStudio
+        <Workspace
           isExportOpen={isExportOpen}
           onCloseExport={() => setIsExportOpen(false)}
           onMountainBackendStatusChange={setMountainBackend}

@@ -1342,7 +1342,8 @@ function planMountainExportTileSampling(
     // crisp at the tile's resolution.
     siltDepth: global.siltDepth ? add(global.siltDepth, tileRect) : undefined,
     siltCreaseDepth: global.siltCreaseDepth ? add(global.siltCreaseDepth, tileRect) : undefined,
-    lakeDepthM: global.lakeDepthM && !waterOnGpu ? add(global.lakeDepthM, tileRect) : undefined,
+    // Also with the water on the GPU: hedgerow trees keep off the lakes.
+    lakeDepthM: global.lakeDepthM ? add(global.lakeDepthM, tileRect) : undefined,
   };
   const plan: MountainExportTileSamplingPlan = { dimensions, requests, terrain };
   if (!illustrated) {
@@ -2767,8 +2768,17 @@ function assembleTileWaterOverlay(
   unpacked(marks, 0, "oceanTurbulenceAlpha");
   unpacked(marks, 1, "flowAlpha");
   unpacked(marks, 2, "flowTone");
+  const coastalFoam = channel(marks, 3);
   unpackStop?.();
-  if (!waveDistance) return overlay;
+  if (!waveDistance) {
+    for (let index = 0; index < total; index++) {
+      if (coastalFoam[index] > 0) {
+        overlay.crestAlpha = coastalFoam;
+        break;
+      }
+    }
+    return overlay;
+  }
   const wavePathStop = profiler?.begin("water ocean wave path rasterization");
   const clip = new Uint8Array(waveDistance.length);
   for (let index = 0; index < waveDistance.length; index++) {
@@ -2782,8 +2792,23 @@ function assembleTileWaterOverlay(
   overlay.oceanFlowTone = crop(waves.tone);
   overlay.oceanWaveLightAlpha = crop(waves.lightAlpha);
   overlay.oceanWaveShadowAlpha = crop(waves.shadowAlpha);
-  overlay.oceanWaveInkAlpha = crop(waves.inkAlpha);
-  overlay.crestAlpha = crop(waves.foamAlpha);
+  const waveInk = crop(waves.inkAlpha);
+  const waveFoam = crop(waves.foamAlpha);
+  if (waveFoam) {
+    for (let index = 0; index < total; index++) {
+      const cf = coastalFoam[index];
+      if (cf > waveFoam[index]) waveFoam[index] = cf;
+      if (waveInk && cf > 36) {
+        const t = Math.min(1, Math.max(0, (cf - 36) / (107 - 36)));
+        const s = t * t * (3 - 2 * t);
+        waveInk[index] = Math.round(waveInk[index] * (1 - s));
+      }
+    }
+    overlay.crestAlpha = waveFoam;
+  } else {
+    overlay.crestAlpha = coastalFoam;
+  }
+  overlay.oceanWaveInkAlpha = waveInk;
   wavePathStop?.();
   return overlay;
 }

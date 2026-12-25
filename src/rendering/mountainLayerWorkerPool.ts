@@ -293,6 +293,7 @@ export function cloneLayerDEM(
     isRiverChannel: cloneArray(dem.isRiverChannel),
     riverChannelRadius: dem.riverChannelRadius ? cloneArray(dem.riverChannelRadius) : undefined,
     riverMouthMask: dem.riverMouthMask ? cloneArray(dem.riverMouthMask) : undefined,
+    riverCourses: dem.riverCourses,
     riverMouthAreaKm2: dem.riverMouthAreaKm2 ? cloneArray(dem.riverMouthAreaKm2) : undefined,
     waterDepthM: emptyFloat(),
     flowDirection: cloneArray(dem.flowDirection),

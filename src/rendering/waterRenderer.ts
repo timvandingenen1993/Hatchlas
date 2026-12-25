@@ -2,12 +2,13 @@
  * Water rendering: rivers, lakes and shorelines as ink strokes, with wave marks and splines.
  */
 import { INSPECTOR_BOUNDS, MIN_POSITIVE_SCALE } from "../config/inspectorBounds";
-import type { MountainDEMData } from "../terrain/mountainBaseDEM";
+import type { MountainDEMData, RiverCourse } from "../terrain/mountainBaseDEM";
 import {
   DEFAULT_RIVER_THRESHOLD_KM2,
   extractDeepOpenOceanMask,
   filterSmallOceanComponents,
   RIVER_RADIUS_SUBCELLS,
+  riverCourseOrder,
   waterWidthCellScale,
 } from "../terrain/mountainBaseDEM";
 import { buildRiverSiltCreaseField, buildRiverSiltDepth } from "./riverSilt";
@@ -73,6 +74,8 @@ export interface WaterRendererOptions {
   riverSplinesOverride?: readonly RiverSpline[];
   /** Pixel scale used for high-resolution wave mark spacing and geometry. */
   oceanPixelScale?: number;
+  /** Size multiplier of the lacy foam along the coast. */
+  coastalFoamScale?: number;
   /** Global output-pixel origin/stride for deterministic tiled wave marks. */
   oceanCoordinateOffsetX?: number;
   oceanCoordinateOffsetY?: number;
@@ -850,6 +853,34 @@ function sampleSpline(
   return samples;
 }
 
+/** Given river lines need no routing: each is drawn as it is, largest first. */
+function splinesOfCourses(
+  dem: MountainDEMData,
+  courses: readonly RiverCourse[],
+  minimumRadius: number,
+  smoothing: number,
+): RiverSpline[] {
+  const cellM = Math.min(dem.dxMeters, dem.dyMeters);
+  return [...courses].sort((a, b) => b.areaKm2 - a.areaKm2).map((course, key) => {
+    const order = riverCourseOrder(course.areaKm2);
+    return {
+      key,
+      samples: sampleSpline(course.points.map(({ u, v, radiusM }) => {
+        const x = u * dem.width - 0.5;
+        const y = v * dem.height - 0.5;
+        const column = Math.max(0, Math.min(dem.width - 1, Math.round(x)));
+        const row = Math.max(0, Math.min(dem.height - 1, Math.round(y)));
+        return {
+          x, y, order,
+          radius: Math.max(minimumRadius, radiusM / cellM),
+          area: course.areaKm2,
+          sourceIndex: row * dem.width + column,
+        };
+      }), smoothing),
+    };
+  });
+}
+
 /** Build a spline segment between every source, confluence, and outlet. */
 function buildRiverSplines(
   dem: MountainDEMData,
@@ -858,6 +889,7 @@ function buildRiverSplines(
   minimumRadius: number,
   smoothing: number,
 ): RiverSpline[] {
+  if (dem.riverCourses) return splinesOfCourses(dem, dem.riverCourses, minimumRadius, smoothing);
   const totalCells = dem.width * dem.height;
   const active = new Uint8Array(totalCells);
   const distanceToBank = buildDistanceToBank(guide, dem.width, dem.height);
@@ -4003,9 +4035,10 @@ function prepareOceanWavePath(
     previousNormal = { x: nx, y: ny };
     const endpointDistance = Math.min(i, samples.length - 1 - i) * 0.45;
     const endpointFade = smoothstep(0, 5 * markScale, endpointDistance);
-    const broad = sampleSmoothWaveNoise(seed + 401, current.along / (8 * markScale));
-    const fine = sampleSmoothWaveNoise(seed + 733, current.along / (2.3 * markScale));
-    const offset = (2.2 * broad + 0.55 * fine * fineStrength) * markScale * endpointFade;
+    // Gentle, graceful swell curvature — no jagged high-frequency jitter that
+    // creates elbows or pinched diamond kinks on crisp pen-and-ink wave lines.
+    const broad = sampleSmoothWaveNoise(seed + 401, current.along / (18 * markScale));
+    const offset = 0.65 * broad * fineStrength * markScale * endpointFade;
     const x = current.x + nx * offset;
     const y = current.y + ny * offset;
     const ix = Math.max(0, Math.min(width - 1, Math.round(x)));
@@ -4017,7 +4050,57 @@ function prepareOceanWavePath(
       coastDistance: distanceToCoast[iy * width + ix],
     });
   }
+  // Smooth the displaced polyline so curves flow like a steady drafting pen,
+  // then recompute normals perpendicular to the smoothed curve (keeping side orientation).
+  for (let pass = 0; pass < 3; pass++) {
+    const prevX = path.map((p) => p.x);
+    const prevY = path.map((p) => p.y);
+    for (let i = 1; i < path.length - 1; i++) {
+      path[i].x = prevX[i - 1] * 0.25 + prevX[i] * 0.5 + prevX[i + 1] * 0.25;
+      path[i].y = prevY[i - 1] * 0.25 + prevY[i] * 0.5 + prevY[i + 1] * 0.25;
+    }
+  }
+  for (let i = 0; i < path.length; i++) {
+    const p0 = path[Math.max(0, i - 1)];
+    const p1 = path[Math.min(path.length - 1, i + 1)];
+    const tdx = p1.x - p0.x;
+    const tdy = p1.y - p0.y;
+    const tLen = Math.hypot(tdx, tdy);
+    if (tLen > 1e-4) {
+      let cnx = -tdy / tLen;
+      let cny = tdx / tLen;
+      if (cnx * path[i].shoreNormalX + cny * path[i].shoreNormalY < 0) {
+        cnx = -cnx;
+        cny = -cny;
+      }
+      path[i].shoreNormalX = cnx;
+      path[i].shoreNormalY = cny;
+    }
+  }
   return path;
+}
+
+function oceanWaveCoastTier(
+  path: readonly OceanWavePathPoint[],
+  markScale: number,
+): number {
+  const midCoastDist = path.length > 0 ? path[path.length >> 1].coastDistance : 999 * markScale;
+  if (midCoastDist < 16 * markScale) return 3;
+  if (midCoastDist < 32 * markScale) return 2;
+  if (midCoastDist < 54 * markScale) return 1;
+  return 0;
+}
+
+function isInkOceanWave(
+  path: readonly OceanWavePathPoint[],
+  seed: number,
+  markScale: number,
+): boolean {
+  const midCoastDist = path.length > 0 ? path[path.length >> 1].coastDistance : 999 * markScale;
+  // Near shore favor shoaling calligraphic white swells (~62% white / 38% ink);
+  // offshore balance crisp dark pen swells (~56% ink / 44% white).
+  const inkChance = midCoastDist < 42 * markScale ? 0.38 : 0.56;
+  return hash01(seed >>> 0, 3313) < inkChance;
 }
 
 function makeOceanWaveFork(
@@ -4028,101 +4111,204 @@ function makeOceanWaveFork(
   height: number,
   markScale: number,
 ): OceanWavePathPoint[] | undefined {
-  if (path.length < 20 || hash01(seed, 271) > 0.16) return undefined;
-  const start = Math.floor(path.length * (0.18 + hash01(seed, 281) * 0.48));
-  const end = Math.min(
-    path.length - 1,
-    start + Math.max(10, Math.floor(path.length * (0.24 + hash01(seed, 283) * 0.2))),
-  );
-  if (end - start < 8) return undefined;
-  const side = hash01(seed, 293) < 0.5 ? -1 : 1;
-  const amplitude = (2.6 + hash01(seed, 307) * 2.2) * markScale;
-  const samples: Array<{ x: number; y: number; along: number }> = [];
-  for (let i = start; i <= end; i++) {
-    const parent = path[i];
-    const t = (i - start) / (end - start);
-    const envelope = Math.sin(Math.PI * t) ** 2;
-    const depthFade = smoothstep(12 * markScale, 34 * markScale, parent.coastDistance);
-    const offset = side * amplitude * envelope * depthFade;
-    samples.push({
-      x: parent.x + parent.shoreNormalX * offset,
-      y: parent.y + parent.shoreNormalY * offset,
-      along: parent.along,
-    });
+  // Keep offshore calligraphic wave strokes clean and non-colliding.
+  void path; void seed; void distanceToCoast; void width; void height; void markScale;
+  return undefined;
+}
+
+function sminFoam(a: number, b: number, k: number): number {
+  const h = Math.max(k - Math.abs(a - b), 0) / k;
+  return Math.min(a, b) - h * h * k * 0.25;
+}
+
+function foamHash2(ix: number, iy: number, seed: number): number {
+  let h = (Math.imul(ix | 0, 374761393) ^ Math.imul(iy | 0, 668265263) ^ Math.imul(seed | 0, 1442695041)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function foamFbm2(x: number, y: number, seed: number, octaves = 2): number {
+  let val = 0;
+  let amp = 0.5;
+  let freq = 1;
+  let norm = 0;
+  for (let o = 0; o < octaves; o++) {
+    const px = x * freq;
+    const py = y * freq;
+    const ix = Math.floor(px);
+    const iy = Math.floor(py);
+    const fx = px - ix;
+    const fy = py - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const s = seed + o * 101;
+    const a = foamHash2(ix, iy, s);
+    const b = foamHash2(ix + 1, iy, s);
+    const c = foamHash2(ix, iy + 1, s);
+    const d = foamHash2(ix + 1, iy + 1, s);
+    val += amp * ((a + (b - a) * ux) * (1 - uy) + (c + (d - c) * ux) * uy);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2.03;
   }
-  return prepareOceanWavePath(
-    samples, distanceToCoast, width, height, seed + 1709, markScale, 0,
-    { x: path[start].shoreNormalX, y: path[start].shoreNormalY },
-  );
+  return val / norm;
 }
 
-function waveFoamCoverage(seed: number, along: number, markScale: number): number {
-  const clusters = sampleSmoothWaveNoise(seed + 991, along / (9 * markScale));
-  const fragments = sampleSmoothWaveNoise(seed + 1297, along / (2.4 * markScale));
-  return smoothstep(0.12, 0.55, clusters) *
-    (0.48 + 0.52 * smoothstep(-0.4, 0.4, fragments));
-}
+/** Smooth-cornered rounded Voronoi bisector distance for organic spongy coastal seafoam. */
+function roundedVoronoiEdge(x: number, y: number, seed: number, roundness = 0.30): number {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
 
-function waveInkCoverage(seed: number, along: number, markScale: number): number {
-  const interruptions = sampleSmoothWaveNoise(seed + 2857, along / (16 * markScale));
-  const texture = sampleSmoothWaveNoise(seed + 2903, along / (3.8 * markScale));
-  return smoothstep(-0.45, 0.2, interruptions) *
-    (0.5 + 0.5 * smoothstep(-0.35, 0.45, texture));
-}
-
-function findOceanWavePointAt(
-  path: OceanWavePathPoint[],
-  along: number,
-): OceanWavePathPoint {
-  let low = 0;
-  let high = path.length - 1;
-  while (high - low > 1) {
-    const middle = (low + high) >> 1;
-    if (path[middle].along < along) low = middle;
-    else high = middle;
+  let minD2 = 99;
+  let mrX = 0;
+  let mrY = 0;
+  let bestOx = 0;
+  let bestOy = 0;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      const cx = ix + ox;
+      const cy = iy + oy;
+      const rx = ox + (0.14 + 0.72 * foamHash2(cx, cy, seed)) - fx;
+      const ry = oy + (0.14 + 0.72 * foamHash2(cx, cy, seed + 53)) - fy;
+      const d2 = rx * rx + ry * ry;
+      if (d2 < minD2) {
+        minD2 = d2;
+        mrX = rx;
+        mrY = ry;
+        bestOx = ox;
+        bestOy = oy;
+      }
+    }
   }
-  return Math.abs(path[low].along - along) <= Math.abs(path[high].along - along)
-    ? path[low]
-    : path[high];
+
+  let md = 8.0;
+  for (let oy = -1; oy <= 1; oy++) {
+    for (let ox = -1; ox <= 1; ox++) {
+      if (ox === bestOx && oy === bestOy) continue;
+      const cx = ix + ox;
+      const cy = iy + oy;
+      const rx = ox + (0.14 + 0.72 * foamHash2(cx, cy, seed)) - fx;
+      const ry = oy + (0.14 + 0.72 * foamHash2(cx, cy, seed + 53)) - fy;
+      const dx = rx - mrX;
+      const dy = ry - mrY;
+      const len = Math.sqrt(dx * dx + dy * dy);
+      if (len > 1e-4) {
+        const edgeDist = (0.5 * (mrX + rx) * dx + 0.5 * (mrY + ry) * dy) / len;
+        md = sminFoam(md, edgeDist, roundness);
+      }
+    }
+  }
+  return md;
 }
 
-function paintTaperedOceanFoam(
-  alpha: Uint8Array,
+/**
+ * Two-zone progressive coastal spongy foam right along ocean shorelines:
+ *  - Scalloped beach lip -> full closed rounded-Voronoi holes whose foam walls narrow
+ *    strongly away from shore -> delicate hair-thin open circles / broken C-arcs seaward.
+ *  - Windward exposure + multi-scale noise breakup prevents uniform donut rings around
+ *    small islands and lets sheltered coves stay calm.
+ */
+function paintCoastalSpongyFoam(
+  foamAlpha: Uint8Array,
+  inkAlpha: Uint8Array | undefined,
   oceanClip: Uint8Array,
+  distanceToCoast: Float32Array,
   width: number,
   height: number,
-  x0: number,
-  y0: number,
-  x1: number,
-  y1: number,
-  radius: number,
-  strength: number,
-  seed: number,
   markScale: number,
   offsetX: number,
   offsetY: number,
-  coordinateStride: number,
+  seed: number,
+  window?: WaterPaintWindow,
 ): void {
-  const dx = x1 - x0;
-  const dy = y1 - y0;
-  const lengthSquared = dx * dx + dy * dy || 1;
-  const reach = radius + 1.5 * markScale;
-  for (let y = Math.max(0, Math.floor(Math.min(y0, y1) - reach));
-    y <= Math.min(height - 1, Math.ceil(Math.max(y0, y1) + reach)); y++) {
-    for (let x = Math.max(0, Math.floor(Math.min(x0, x1) - reach));
-      x <= Math.min(width - 1, Math.ceil(Math.max(x0, x1) + reach)); x++) {
-      const index = y * width + x;
-      if (oceanClip[index] === 0) continue;
-      const t = clamp01(((x - x0) * dx + (y - y0) * dy) / lengthSquared);
-      const cross = Math.hypot(x - (x0 + dx * t), y - (y0 + dy * t));
-      const globalIndex =
-        Math.floor(y + offsetY) * coordinateStride + Math.floor(x + offsetX);
-      const rough = (hash01(Math.imul(globalIndex, 13) + seed, 541) - 0.5) * 0.5;
-      const localRadius = radius * (0.82 + rough);
-      if (cross >= localRadius) continue;
-      const taper = smoothstep(0, 0.24, t) * smoothstep(0, 0.24, 1 - t);
-      const edge = clamp01((localRadius - cross) / Math.max(0.4, markScale));
-      alpha[index] = Math.max(alpha[index], Math.round(strength * taper * edge * 255));
+  const x0 = Math.max(0, Math.floor(window?.x0 ?? 0));
+  const y0 = Math.max(0, Math.floor(window?.y0 ?? 0));
+  const x1 = Math.min(width, Math.ceil(window?.x1 ?? width));
+  const y1 = Math.min(height, Math.ceil(window?.y1 ?? height));
+  const maxReachPx = 28 * markScale;
+  const invScale = 1 / markScale;
+
+  for (let y = y0; y < y1; y++) {
+    const row = y * width;
+    const wy = y + offsetY;
+    const yUp = Math.max(0, y - 1) * width;
+    const yDn = Math.min(height - 1, y + 1) * width;
+    for (let x = x0; x < x1; x++) {
+      const idx = row + x;
+      if (oceanClip[idx] === 0) continue;
+      const d = distanceToCoast[idx];
+      if (!(d >= 0 && d < maxReachPx)) continue;
+
+      const wx = x + offsetX;
+      // Local coast normal from distance-to-coast gradient for windward vs leeward exposure
+      const xL = Math.max(0, x - 1);
+      const xR = Math.min(width - 1, x + 1);
+      const gx = (distanceToCoast[row + xR] - distanceToCoast[row + xL]) * 0.5;
+      const gy = (distanceToCoast[yDn + x] - distanceToCoast[yUp + x]) * 0.5;
+      const gLen = Math.hypot(gx, gy) || 1;
+      const shoreNx = gx / gLen;
+      const shoreNy = gy / gLen;
+      const windward = clamp01(0.5 + 0.5 * (shoreNx * -0.82 + shoreNy * 0.57));
+
+      const sWx = wx * invScale;
+      const sWy = wy * invScale;
+      const breakupMacro = foamFbm2(sWx / 36, sWy / 36, seed + 911, 3);
+      const breakupDetail = foamFbm2(sWx / 13, sWy / 13, seed + 977, 2);
+      const exposure = smoothstep(0.24, 0.72, breakupMacro * 0.58 + breakupDetail * 0.22 + windward * 0.42);
+      if (exposure <= 0.04) continue;
+
+      const bandVar = foamFbm2(sWx / 38, sWy / 38, seed + 223, 2);
+      const waveUndulate = Math.sin(sWx * 0.056 + sWy * 0.044 + bandVar * 4.2) * 0.5 + 0.5;
+      const innerBandW = (1.5 + (bandVar * 0.65 + waveUndulate * 0.35) * 8.2) * (0.25 + 0.85 * exposure) * markScale;
+      const outerOpenW = innerBandW + (5.2 + bandVar * 5.8) * (0.35 + 0.75 * exposure) * markScale;
+      if (d >= outerOpenW + 2.0 * markScale) continue;
+
+      const warpX = (foamFbm2(sWx / 16, sWy / 16, seed + 307, 2) - 0.5) * 4.1;
+      const warpY = (foamFbm2(sWx / 16, sWy / 16, seed + 353, 2) - 0.5) * 4.1;
+      const px = sWx + warpX;
+      const py = sWy + warpY;
+
+      // Scalloped shore-hugging foam lip (broken on sheltered shores)
+      const scallop = (foamFbm2(sWx / 5.5, sWy / 5.5, seed + 619, 2) - 0.5) * 0.95 * markScale;
+      const shoreLip = (1 - smoothstep(0.7 * markScale + scallop, 1.2 * markScale + scallop, d))
+        * smoothstep(0.08, 0.42, exposure);
+
+      // INNER ZONE: full closed rounded-Voronoi holes whose bridges narrow strongly away from shore
+      const cellInner = 4.8;
+      const edgeInner = roundedVoronoiEdge(px / cellInner, py / cellInner, seed + 503, 0.30);
+      const totalNorm = clamp01(d / Math.max(1e-4, outerOpenW));
+      const innerFade = (1 - smoothstep(innerBandW * 0.72, innerBandW * 1.12, d)) * smoothstep(0.20, 0.60, exposure);
+      const innerWebW = (0.25 * Math.pow(1 - clamp01(d / Math.max(1e-4, innerBandW * 1.15)), 1.75)) * (0.35 + 0.65 * exposure);
+      const fullHoles = innerWebW > 0.008 && innerFade > 0.02
+        ? (1 - smoothstep(Math.max(0, innerWebW - 0.017), innerWebW + 0.017, edgeInner)) * smoothstep(0.02, 0.25, innerFade)
+        : 0;
+
+      // OUTER ZONE: open circles / broken C-rings continuing to narrow down to hair-thin arcs seaward
+      const cellOuter = 6.6;
+      const edgeOuter = roundedVoronoiEdge((px + 3.4) / cellOuter, (py - 2.4) / cellOuter, seed + 719, 0.36);
+      const outerStart = innerBandW * (0.40 + 0.25 * exposure);
+      const outerDistFrac = clamp01((d - outerStart) / Math.max(1e-4, outerOpenW - outerStart));
+      const outerEnv = smoothstep(outerStart, innerBandW * 0.92 + 0.7 * markScale, d)
+        * (1 - smoothstep(0.55, 1.0, outerDistFrac))
+        * smoothstep(0.10, 0.48, exposure);
+      const ringBreak = foamFbm2(px / 6.6, py / 6.6, seed + 829, 2);
+      const openArcMask = smoothstep(0.26 + outerDistFrac * 0.30, 0.40 + outerDistFrac * 0.30, ringBreak);
+      const narrowW = (0.072 * Math.pow(1 - outerDistFrac, 1.45) + 0.014) * (1 - 0.35 * totalNorm);
+      const openCircles = outerEnv > 0.02 && openArcMask > 0.02
+        ? (1 - smoothstep(Math.max(0, narrowW - 0.013), narrowW + 0.013, edgeOuter)) * openArcMask * smoothstep(0.02, 0.22, outerEnv)
+        : 0;
+
+      const coastFoam = Math.max(shoreLip * 0.92, fullHoles * 0.90, openCircles * 0.85);
+      if (coastFoam > 0.015) {
+        const b = Math.round(clamp01(coastFoam) * 255);
+        if (b > foamAlpha[idx]) foamAlpha[idx] = b;
+        // Keep dark ink waves cleanly off the coastal spongy foam
+        if (inkAlpha && coastFoam > 0.14) {
+          inkAlpha[idx] = Math.round(inkAlpha[idx] * (1 - smoothstep(0.14, 0.42, coastFoam)));
+        }
+      }
     }
   }
 }
@@ -4155,9 +4341,9 @@ export function oceanWavePaint(
   const lightBase = Math.max(2.2 * markScale, waveThickness * 2.2);
   const bandScale = Math.max(0.25, shadingScale * 1.9);
   const ridgeWidth = Math.max(0.45 * markScale, waveThickness * 0.52);
-  // Keep offshore wave ink razor-fine so close-ups read as pen lines, not blurry worms.
-  const inkWidth = Math.max(0.28 * markScale, waveThickness * 0.24);
-  const inkOffset = Math.max(2.1 * markScale, waveThickness * 1.65);
+  // Keep offshore wave ink as a crisp fine drafting pen line at every zoom/export scale.
+  const inkWidth = Math.max(0.50, Math.max(0.22 * markScale, waveThickness * 0.34));
+  const maxCrestW = Math.max(0.60, Math.max(0.38 * markScale, waveThickness * 0.62)) * 1.2;
   return {
     softScale: 1 / (1 + Math.max(0, smoothing) * 0.2),
     pathStart: path[0].along,
@@ -4181,7 +4367,7 @@ export function oceanWavePaint(
       shadowBase * bandScale + 3.3 * markScale * bandScale,
       lightBase * bandScale + 2.7 * markScale * bandScale,
     ) + 1.15 * markScale * bandScale,
-    marksReach: Math.max(ridgeWidth, inkOffset + inkWidth + 0.65 * markScale, 0.5 * markScale, waveThickness * 1.02),
+    marksReach: Math.max(ridgeWidth, inkWidth + 1.5, maxCrestW + 1.5, 1.8 * markScale),
   };
 }
 
@@ -4287,15 +4473,17 @@ export function paintOceanWavePath(
   coordinateOffsetY: number,
   coordinateStride: number,
   window?: WaterPaintWindow,
+  forceInkWave?: boolean,
 ): void {
   if (path.length < 2) return;
   paintOceanWaveSegments(
     path, alpha, tone, lightAlpha, shadowAlpha, foamAlpha, inkAlpha, oceanClip, width, height, seed,
     markScale, waveThickness, shadingScale, shadingIntensity, smoothing, coordinateOffsetX, coordinateOffsetY, window,
+    forceInkWave,
   );
   paintOceanWaveAccents(
     path, foamAlpha, inkAlpha, oceanClip, width, height, seed, markScale,
-    coordinateOffsetX, coordinateOffsetY, coordinateStride,
+    coordinateOffsetX, coordinateOffsetY, coordinateStride, forceInkWave,
   );
 }
 
@@ -4320,11 +4508,14 @@ function paintOceanWaveSegments(
   coordinateOffsetX: number,
   coordinateOffsetY: number,
   window?: WaterPaintWindow,
+  forceInkWave?: boolean,
 ): void {
   const paint = oceanWavePaint(path, markScale, waveThickness, shadingScale, smoothing);
   const {
     softScale, shadingFadeLength, ridgeWidth, inkWidth, shadowBase, lightBase, bandScale, marksReach,
   } = paint;
+  const isInkWave = forceInkWave ?? isInkOceanWave(path, seed, markScale);
+  const coastBoost = oceanWaveCoastTier(path, markScale) / 3;
   forEachOceanWaveSegment(path, paint, markScale, width, height, window, (pass) => {
     const { a, b, minX, maxX } = pass;
     const dx = b.x - a.x;
@@ -4459,34 +4650,57 @@ function paintOceanWaveSegments(
             lightAlpha[index] = Math.max(lightAlpha[index], Math.round(clamp01(coverage) * 255));
           }
         }
-        if (!pass.marks || acrossMagnitude >= marksReach) continue;
+        if (!pass.marks || acrossMagnitude >= marksReach || endpointFade <= 0) continue;
 
-        const ripple = sampleSmoothWaveNoise(seed + 2017, along / (2.8 * markScale));
-        const ridgeEdge = 1 - smoothstep(ridgeWidth * 0.45, ridgeWidth, acrossMagnitude);
-        const ridge = ridgeEdge * endpointFade * (0.18 + 0.08 * (ripple + 1) * 0.5);
+        // True perpendicular distance to the actual segment (oriented with normal)
+        // prevents tilted normals from pinching or bulging wave marks.
+        const orientSign = alignment < 0 ? -1 : 1;
+        const perpX = segmentNormalX * orientSign;
+        const perpY = segmentNormalY * orientSign;
+        const penAcross = (x - centerX) * perpX + (y - centerY) * perpY;
+        const absPenAcross = Math.abs(penAcross);
+
+        // Whisper-light swell seam (no muddy grey halo).
+        const ridgeEdge = 1 - smoothstep(0, Math.max(0.55, ridgeWidth * 0.45), absPenAcross);
+        const ridge = ridgeEdge * endpointFade * 0.05;
         if (ridge > 0.01) {
           alpha[index] = Math.max(alpha[index], Math.round(ridge * 255));
-          tone[index] = Math.max(tone[index], Math.round(82 + 38 * (ripple + 1) * 0.5));
+          tone[index] = Math.max(tone[index], 100);
         }
 
-        const cluster = waveFoamCoverage(seed, along, markScale);
-        const foamWidth = Math.max(0.32 * markScale, waveThickness * (0.34 + 0.18 * (ripple + 1)));
-        const foamEdge = 1 - smoothstep(foamWidth * 0.55, foamWidth, acrossMagnitude);
-        const foam = cluster * foamEdge * endpointFade * 0.85;
-        if (foam > 0.015) foamAlpha[index] = Math.max(foamAlpha[index], Math.round(foam * 255));
+        // Calligraphic tapered profile: fuller in the middle of the arc, tapering
+        // smoothly to razor-narrow pointed tips at both ends.
+        const pathSpan = Math.max(1e-4, paint.pathEnd - paint.pathStart);
+        const pathT = clamp01((along - paint.pathStart) / pathSpan);
+        const peakT = 0.34 + 0.32 * hash01(seed >>> 0, 501);
+        const ramp = pathT < peakT ? pathT / peakT : (1 - pathT) / (1 - peakT);
+        const calligTaper = Math.pow(Math.sin(clamp01(ramp) * Math.PI * 0.5), 1.45);
 
-        // Keep dark ink strokes mutually exclusive with white foam stretches and
-        // displaced into the shadowed trough so white & dark lines never braid side-by-side.
-        const foamClearance = 1 - smoothstep(0.05, 0.24, cluster);
-        if (foamClearance > 0.01 && endpointFade > 0) {
-          const inkDrift = sampleSmoothWaveNoise(seed + 3109, along / (11 * markScale)) * 0.55 * markScale;
-          const inkOffset = Math.max(2.1 * markScale, waveThickness * 1.65) + inkDrift;
-          const inkAcross = Math.abs(across - inkOffset);
-          if (inkAcross < inkWidth) {
-            const inkEdge = 1 - smoothstep(inkWidth * 0.58, inkWidth, inkAcross);
-            const ink = inkEdge * endpointFade * foamClearance * waveInkCoverage(seed, along, markScale) * 0.85;
-            if (ink > 0.012) {
-              inkAlpha[index] = Math.max(inkAlpha[index], Math.round(clamp01(ink) * 255));
+        // Keep each offshore wave purely EITHER a crisp calligraphic dark pen line
+        // OR a crisp calligraphic tapered white wave stroke (spongy foam lives on the coast).
+        if (isInkWave) {
+          const nibPressure = 0.86 + 0.14 * sampleSmoothWaveNoise(seed + 2857, along / (11 * markScale));
+          const nibTaper = calligTaper * nibPressure;
+          if (nibTaper > 0.01) {
+            const localInkWidth = inkWidth * (0.20 + 0.80 * nibTaper);
+            const inkAA = 0.48;
+            if (absPenAcross < localInkWidth + inkAA) {
+              const inkEdge = 1 - smoothstep(Math.max(0, localInkWidth - inkAA), localInkWidth + inkAA * 0.65, absPenAcross);
+              const ink = inkEdge * smoothstep(0, 0.18, calligTaper) * 0.92;
+              if (ink > 0.012) {
+                inkAlpha[index] = Math.max(inkAlpha[index], Math.round(clamp01(ink) * 255));
+              }
+            }
+          }
+        } else {
+          const crestMaxW = Math.max(0.60, Math.max(0.38 * markScale, waveThickness * 0.62)) * (0.88 + 0.26 * coastBoost);
+          const localW = crestMaxW * calligTaper;
+          const foamAA = 0.55;
+          if (calligTaper > 0.01 && absPenAcross < localW + foamAA) {
+            const edge = 1 - smoothstep(Math.max(0, localW - foamAA), localW + foamAA * 0.75, absPenAcross);
+            const foam = edge * smoothstep(0, 0.14, calligTaper) * 0.86;
+            if (foam > 0.015) {
+              foamAlpha[index] = Math.max(foamAlpha[index], Math.round(clamp01(foam) * 255));
             }
           }
         }
@@ -4500,7 +4714,7 @@ function paintOceanWaveSegments(
  * with max, as the CPU painter composites. False when the GPU is unavailable.
  */
 function paintOceanWavesGl(
-  waves: readonly { path: OceanWavePathPoint[]; seed: number }[],
+  waves: readonly { path: OceanWavePathPoint[]; seed: number; isInkWave?: boolean }[],
   alpha: Uint8Array,
   tone: Uint8Array,
   lightAlpha: Uint8Array,
@@ -4527,6 +4741,8 @@ function paintOceanWavesGl(
   let shared: OceanWavePaint | undefined;
   for (const wave of waves) {
     const paint = oceanWavePaint(wave.path, markScale, waveThickness, shadingScale, smoothing);
+    const waveInkBit = (wave.isInkWave ?? isInkOceanWave(wave.path, wave.seed, markScale)) ? 4 : 0;
+    const coastTierBits = (oceanWaveCoastTier(wave.path, markScale) & 3) << 3;
     shared ??= paint;
     forEachOceanWaveSegment(wave.path, paint, markScale, width, height, window, (segment) => {
       const { a, b } = segment;
@@ -4549,7 +4765,7 @@ function paintOceanWavesGl(
       floats[offset + 15] = segment.maxY;
       floats[offset + 16] = segment.limit;
       floats[offset + 17] = paint.shadingFadeLength;
-      floats[offset + 18] = (segment.shading ? 1 : 0) + (segment.marks ? 2 : 0);
+      floats[offset + 18] = (segment.shading ? 1 : 0) + (segment.marks ? 2 : 0) + waveInkBit + coastTierBits;
       // The rectangle's reach around the segment, for the quad's extent.
       floats[offset + 19] = Math.max(
         Math.min(a.x, b.x) - segment.minX,
@@ -4595,7 +4811,7 @@ function paintOceanWavesGl(
   return true;
 }
 
-/** Sparse foam fragments and ink dots beside a wave path's ridge. */
+/** No extra scatter blotches on calligraphic offshore waves. */
 function paintOceanWaveAccents(
   path: OceanWavePathPoint[],
   foamAlpha: Uint8Array,
@@ -4608,35 +4824,11 @@ function paintOceanWaveAccents(
   coordinateOffsetX: number,
   coordinateOffsetY: number,
   coordinateStride: number,
+  forceInkWave?: boolean,
 ): void {
-  // Sparse, nearby fragments share the ridge direction and global slot seed.
-  const spacing = 5.5 * markScale;
-  for (let slot = Math.ceil(path[0].along / spacing);
-    slot <= Math.floor(path[path.length - 1].along / spacing); slot++) {
-    const along = slot * spacing;
-    const closest = findOceanWavePointAt(path, along);
-    const cluster = waveFoamCoverage(seed, along, markScale);
-    const slotSeed = seed + slot * 17431;
-    if (cluster < 0.48 || hash01(slotSeed, 2029) > 0.22) continue;
-    const side = hash01(slotSeed, 2039) < 0.5 ? -1 : 1;
-    const offset = side * (0.9 + hash01(slotSeed, 2053) * 1.5) * markScale;
-    const length = (1.4 + hash01(slotSeed, 2063) * 2.8) * markScale;
-    const tx = closest.shoreNormalY;
-    const ty = -closest.shoreNormalX;
-    const cx = closest.x + closest.shoreNormalX * offset;
-    const cy = closest.y + closest.shoreNormalY * offset;
-    paintTaperedOceanFoam(
-      foamAlpha, oceanClip, width, height,
-      cx - tx * length * 0.5, cy - ty * length * 0.5,
-      cx + tx * length * 0.5, cy + ty * length * 0.5,
-      (0.38 + hash01(slotSeed, 2081) * 0.35) * markScale,
-      cluster * 0.48, slotSeed, markScale,
-      coordinateOffsetX, coordinateOffsetY, coordinateStride,
-    );
-  }
-
-  // Skip clunky round polka-dot ink blobs alongside ocean waves so close-ups stay crisp.
-  void inkAlpha;
+  void path; void foamAlpha; void inkAlpha; void oceanClip; void width; void height;
+  void seed; void markScale; void coordinateOffsetX; void coordinateOffsetY;
+  void coordinateStride; void forceInkWave;
 }
 
 function softenOceanWaveBand(
@@ -5376,7 +5568,7 @@ function paintOceanLineMarks(
   // -------------------------------------------------------------------------
   // With the GPU, wave segments are collected and painted together after
   // the placement pass (max-compositing does not depend on order).
-  const gpuWaves: Array<{ path: OceanWavePathPoint[]; seed: number }> | undefined =
+  const gpuWaves: Array<{ path: OceanWavePathPoint[]; seed: number; isInkWave: boolean }> | undefined =
     params.gpuWaves && deepOceanEnabled ? [] : undefined;
   if (deepOceanEnabled && deepOceanDensity > 0) {
     const wavelength = 28.0 * Math.max(0.6 * markScale, coastalLength);
@@ -5389,7 +5581,7 @@ function paintOceanLineMarks(
     // enough run to read as a deliberate cartographic stroke at preview scale.
     // The deep-ocean length control changes only the offshore family, leaving
     // the near-coast contour spacing and mark lengths independent.
-    const markLength = Math.max(12.0 * markScale, 40.0 * deepOceanLength);
+    const markLength = Math.max(9.0 * markScale, 11.25 * deepOceanLength);
     // Deep-ocean lines retain the outline ink treatment, while their stroke
     // width can be tuned independently of the coast outline thickness.
     const deepMultiplier = Math.max(0.1, waveThickness);
@@ -5458,17 +5650,22 @@ function paintOceanLineMarks(
         if (isOcean[idx] === 0) continue;
 
         const dist = distanceToCoast[idx];
-        if (dist < deepOceanMinDist) continue;
+        // Leave the immediate spongy coastal surf zone clear so approaching waves
+        // build right up to the open foam circles instead of overlapping the beach lip.
+        if (dist < Math.max(deepOceanMinDist, 7.5 * markScale)) continue;
 
         const normalizedDistance = hasFeatureDistance
           ? clamp01((dist - deepOceanMinDist) / featureDistanceSpan)
           : 0.5;
+        const nearCoast = normalizedDistance < 0.30;
         if (hasFeatureDistance) {
           const bandCoordinate =
             Math.pow(normalizedDistance, 0.72) * contourBandCount;
           const bandPhase = bandCoordinate - Math.floor(bandCoordinate);
           const distanceToBand = Math.min(bandPhase, 1.0 - bandPhase);
-          const bandHalfWidth = 0.11 + normalizedDistance * 0.045;
+          const bandHalfWidth = nearCoast
+            ? 0.24
+            : 0.11 + normalizedDistance * 0.045;
           if (distanceToBand > bandHalfWidth) continue;
         } else {
           // With no finite shoreline (an all-ocean tile), retain a sparse
@@ -5479,33 +5676,30 @@ function paintOceanLineMarks(
           }
         }
 
-        // The paper uses three hatching layers: dense/solid near shore,
-        // irregular in the middle, and shorter/looser near the medial axis.
+        // Shoaling compression: waves pack closer together and grow up to 2x longer
+        // the closer they get to the coast (both white swells and dark ink lines).
         const layerDensity =
           deepOceanDensity *
-          (normalizedDistance < 0.33
-            ? 1.15
-            : normalizedDistance < 0.72
-              ? 0.82
-              : 0.5);
-        if (hash01(cellSeed, 131) > Math.min(1.0, layerDensity * 3.4))
+          (nearCoast
+            ? 1.85
+            : normalizedDistance < 0.68
+              ? 0.95
+              : 0.55);
+        if (hash01(cellSeed, 131) > Math.min(1.0, layerDensity * 3.6))
           continue;
 
-        const layerLengthScale =
-          normalizedDistance < 0.33
-            ? 1.0
-            : normalizedDistance < 0.72
-              ? 0.78
-              : 0.52;
+        const coastLengthBoost = 1.0 + (1.0 - smoothstep(0.04, 0.44, normalizedDistance)) * 1.0;
         const effectiveMarkLength = Math.max(
-          8.0 * markScale,
+          7.0 * markScale,
           markLength *
-            layerLengthScale *
-            (0.82 + hash01(cellSeed, 149) * 0.28),
+            coastLengthBoost *
+            (0.78 + hash01(cellSeed, 149) * 0.40),
         );
 
-        // Poisson-disc non-overlap guarantee
-        if (!isPoissonClear(jx, jy, deepClearance)) continue;
+        const localClearance = nearCoast ? deepClearance * 0.68 : deepClearance * 0.94;
+
+        // Poisson-disc non-overlap guarantee (tighter clearance near shore for shoaling compression)
+        if (!isPoissonClear(jx, jy, localClearance)) continue;
 
         const { tx, ty, valid } = getPaperAlignedWaterTangent(
           jx,
@@ -5522,14 +5716,15 @@ function paintOceanLineMarks(
         );
         if (!valid) continue;
 
+        const footprintHalfLen = effectiveMarkLength * 0.44;
         if (
           !isPoissonClear(
             jx,
             jy,
-            deepClearance,
+            localClearance,
             tx,
             ty,
-            effectiveMarkLength * 0.5,
+            footprintHalfLen,
           )
         ) {
           continue;
@@ -5537,15 +5732,16 @@ function paintOceanLineMarks(
         registerPoissonSeed(
           jx,
           jy,
-          deepClearance,
+          localClearance,
           tx,
           ty,
-          effectiveMarkLength * 0.5,
+          footprintHalfLen,
         );
 
         if (!lightAlpha || !shadowAlpha || !foamAlpha) continue;
         const halfLen = effectiveMarkLength * 0.5;
-        const numSteps = Math.max(3, Math.round(halfLen / 0.45));
+        const rawSteps = Math.max(3, Math.round(halfLen / 0.45));
+        const numSteps = Math.min(260, rawSteps);
         const stepSize = halfLen / numSteps;
         const traceDirection = (
           direction: -1 | 1,
@@ -5609,28 +5805,31 @@ function paintOceanLineMarks(
         const ridgePath = prepareOceanWavePath(
           rawPath, distanceToCoast, width, height, cellSeed, markScale, smoothing,
         );
-        const paintWave = (wave: OceanWavePathPoint[], waveSeed: number): void => {
+        const paintWave = (wave: OceanWavePathPoint[], waveSeed: number, isInkWave: boolean): void => {
           if (!gpuWaves) {
             paintOceanWavePath(
               wave, alpha, tone, lightAlpha!, shadowAlpha!, foamAlpha!, inkAlpha!,
               oceanClip, width, height, waveSeed, markScale, inkRad,
               deepOceanWaveShadingScale, deepOceanWaveShadingIntensity, smoothing,
-              coordinateOffsetX, coordinateOffsetY, stride, waveWindow,
+              coordinateOffsetX, coordinateOffsetY, stride, waveWindow, isInkWave,
             );
             return;
           }
           if (wave.length < 2) return;
-          gpuWaves.push({ path: wave, seed: waveSeed });
+          gpuWaves.push({ path: wave, seed: waveSeed, isInkWave });
           paintOceanWaveAccents(
             wave, foamAlpha!, inkAlpha!, oceanClip, width, height, waveSeed, markScale,
-            coordinateOffsetX, coordinateOffsetY, stride,
+            coordinateOffsetX, coordinateOffsetY, stride, isInkWave,
           );
         };
-        paintWave(ridgePath, cellSeed);
-        const fork = makeOceanWaveFork(
-          ridgePath, cellSeed, distanceToCoast, width, height, markScale,
-        );
-        if (fork) paintWave(fork, cellSeed + 1709);
+        const primaryIsInk = isInkOceanWave(ridgePath, cellSeed, markScale);
+        paintWave(ridgePath, cellSeed, primaryIsInk);
+        if (!primaryIsInk) {
+          const fork = makeOceanWaveFork(
+            ridgePath, cellSeed, distanceToCoast, width, height, markScale,
+          );
+          if (fork) paintWave(fork, cellSeed + 1709, false);
+        }
       }
     }
   }
@@ -5646,7 +5845,7 @@ function paintOceanLineMarks(
         paintOceanWaveSegments(
           wave.path, alpha, tone, lightAlpha, shadowAlpha, foamAlpha, inkAlpha, isOcean, width, height,
           wave.seed, markScale, thickness, deepOceanWaveShadingScale, deepOceanWaveShadingIntensity,
-          smoothing, coordinateOffsetX, coordinateOffsetY, waveWindow,
+          smoothing, coordinateOffsetX, coordinateOffsetY, waveWindow, wave.isInkWave,
         );
       }
     }
@@ -6502,6 +6701,7 @@ export function resolveWaterTileSettings(options: WaterRendererOptions, width: n
     /** Reach of the traced shoreline's own distance field. */
     shoreBand: outlineThickness * 0.5 + 2.5 + 2 * cellPx,
     inlandToneScale,
+    coastalFoamScale: Math.max(0.25, options.coastalFoamScale ?? 1),
     lakeFullDepthM: Math.max(MIN_POSITIVE_SCALE, options.lakeFullDepthM ?? 15),
     poolFlowClearance: Math.max(2.5 * inlandToneScale, charcoalThickness * 1.5),
     /** 1-2-1 passes over the coast distance; box passes of this radius times the mark scale follow. */
@@ -7708,6 +7908,30 @@ function renderWaterOverlayInternal(
     if (oceanWaves.shadowAlpha) oceanWaveShadowAlpha.set(oceanWaves.shadowAlpha);
     if (oceanWaves.foamAlpha) crestAlpha.set(oceanWaves.foamAlpha);
     if (oceanWaves.inkAlpha) oceanWaveInkAlpha.set(oceanWaves.inkAlpha);
+    // Progressive two-zone coastal spongy foam runs on true unsmoothed distanceToCoast
+    // and full oceanDetailMask (excluding river mouths) so coves, headlands, and small
+    // islands receive seamless shore-hugging foam with zero open-sea clipping or tile seams.
+    if (options.deepOceanSwells !== false && options.showOceanDetails !== false) {
+      const coastFoamClip = new Uint8Array(totalCells);
+      for (let index = 0; index < totalCells; index++) {
+        if (oceanDetailMask[index] === 1 && riverCenterlineCoverage[index] <= 28) {
+          coastFoamClip[index] = 1;
+        }
+      }
+      paintCoastalSpongyFoam(
+        crestAlpha,
+        oceanWaveInkAlpha,
+        coastFoamClip,
+        distanceToCoast,
+        width,
+        height,
+        markScale * settings.coastalFoamScale,
+        options.oceanCoordinateOffsetX ?? 0,
+        options.oceanCoordinateOffsetY ?? 0,
+        seed,
+        options.paintWindow,
+      );
+    }
     for (let index = 0; index < totalCells; index++) {
       // Reserve routed river cells at an outlet. Ocean contour and wave
       // strokes can approach the mouth but never paint back over the channel.

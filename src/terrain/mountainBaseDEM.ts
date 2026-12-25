@@ -73,6 +73,7 @@ export interface MountainDEMData {
   isRiverChannel: Uint8Array; // 1 = river / submerged continuation / braided channel, 0 = dry land
   riverChannelRadius?: Uint8Array; // Bank-full raster radius in 1/RIVER_RADIUS_SUBCELLS cells, used by the water-stage calculation
   riverMouthMask?: Uint8Array; // 1 = ocean cell belonging to a routed river mouth
+  riverCourses?: readonly RiverCourse[]; // Given river lines, at their drawn width; they replace the routed ones
   riverMouthAreaKm2?: Float32Array; // Inherited terrestrial catchment carried into the mouth
   waterDepthM: Float32Array; // Estimated water depth in channels
   flowDirection: Int8Array; // D8 flow direction (0-7, -1=pit/edge)
@@ -161,7 +162,16 @@ export function getMountainBiomeLabel(biomeId: number): string {
   return `${MOUNTAIN_BIOME_LABELS[biomeId] ?? "Unknown biome"} (${biomeId})`;
 }
 
+/** A river drawn along a given line, whatever the terrain's own drainage does. */
+export interface RiverCourse {
+  /** From source to mouth, in map coordinates, with half the river's width there. */
+  points: { u: number; v: number; radiusM: number }[];
+  areaKm2: number;
+}
+
 export interface BaseDEMOptions {
+  /** Given courses (town maps): the only rivers drawn, instead of those routed over the terrain. */
+  riverCourses?: readonly RiverCourse[];
   domainWidthKm?: number;
   domainHeightKm?: number;
   minElevationM?: number;
@@ -3087,7 +3097,8 @@ export function processMountainBaseDEM(
   // (Holdridge PET) less the rain on it, and no longer yields its land
   // runoff, which routing has already counted.
   const lakeEvaporationScale = Math.max(0, options.lakeEvaporationScale ?? 1);
-  const minLakeWaterDepthM = 0.25;
+  // Beside given rivers a hollow in the ground is no lake.
+  const minLakeWaterDepthM = options.riverCourses ? Infinity : 0.25;
   const minLakeCells = Math.max(6, Math.ceil(0.02 / Math.max(1e-9, cellAreaKm2)));
   const lakeAbsorption = new Float32Array(totalCells);
   for (let i = 0; i < totalCells; i++) {
@@ -3393,7 +3404,7 @@ export function processMountainBaseDEM(
     // Every centerline is backed by accumulated routed flow. The former
     // elevation/TPI-only braided-bed shortcut painted whole lowland basins as
     // water, even when no upstream cell reached them.
-    if (isOcean[i] === 0 && area >= riverThresholdKm2) {
+    if (!options.riverCourses && isOcean[i] === 0 && area >= riverThresholdKm2) {
       let displayOrder = Math.max(1, Math.min(6, strahlerOrder[i]));
       let depth = 0.4 * effectiveWaterStageScale;
       // Bank-full radius in cells at stage 1.
@@ -3509,6 +3520,24 @@ export function processMountainBaseDEM(
     oceanElevationM,
     Math.min(dxMeters, dyMeters),
   );
+  const riverCourses = options.riverCourses
+    ?.filter((course) => course.areaKm2 >= riverThresholdKm2)
+    .map((course) => ({
+      ...course,
+      points: course.points.map((point) => ({ ...point, radiusM: point.radiusM * waterStageScale })),
+    }));
+  if (riverCourses) {
+    // Flow that strays from the given lines is not a river.
+    for (let i = 0; i < totalCells; i++) {
+      rainfallWeightedAreaKm2[i] = Math.min(rainfallWeightedAreaKm2[i], riverThresholdKm2 * 0.99);
+    }
+    for (const course of riverCourses) {
+      stampRiverCourse(course, {
+        width, height, dxMeters, dyMeters, isOcean, isRiverChannel, centerlineMask, waterDepthM,
+        strahlerOrder, radius: inheritedChannelRadius, areaKm2: rainfallWeightedAreaKm2,
+      });
+    }
+  }
   hydrologyStop?.();
 
   // 5. Regionalized microclimate and biomes
@@ -3758,6 +3787,7 @@ export function processMountainBaseDEM(
     riverChannelRadius: inheritedChannelRadius,
     riverMouthMask,
     riverMouthAreaKm2,
+    riverCourses,
     waterDepthM,
     flowDirection,
     erosionDepthM: new Float32Array(totalCells),
@@ -3864,6 +3894,54 @@ export function recomputeMountainLighting(
     }
   }
   lightingStop?.();
+}
+
+/** Marks the cells a given river covers, so everything that asks for water finds it there. */
+function stampRiverCourse(
+  course: RiverCourse,
+  map: {
+    width: number; height: number; dxMeters: number; dyMeters: number; isOcean: Uint8Array;
+    isRiverChannel: Uint8Array; centerlineMask: Uint8Array; waterDepthM: Float32Array;
+    strahlerOrder: Uint8Array; radius: Uint8Array; areaKm2: Float32Array;
+  },
+): void {
+  const { width, height } = map;
+  const order = riverCourseOrder(course.areaKm2);
+  const cellM = Math.min(map.dxMeters, map.dyMeters);
+  const { points } = course;
+  for (let k = 1; k < points.length; k++) {
+    const a = points[k - 1];
+    const b = points[k];
+    const steps = Math.max(1, Math.ceil(
+      (2 * Math.hypot((b.u - a.u) * width * map.dxMeters, (b.v - a.v) * height * map.dyMeters)) / cellM,
+    ));
+    for (let step = 0; step < steps; step++) {
+      const t = step / steps;
+      const x = (a.u + (b.u - a.u) * t) * width - 0.5;
+      const y = (a.v + (b.v - a.v) * t) * height - 0.5;
+      const reach = (a.radiusM + (b.radiusM - a.radiusM) * t) / cellM;
+      // Cells mostly under water; the line itself always counts.
+      const full = Math.max(0.71, reach - 0.2);
+      for (let j = Math.max(0, Math.ceil(y - full)); j <= Math.min(height - 1, Math.floor(y + full)); j++) {
+        for (let i = Math.max(0, Math.ceil(x - full)); i <= Math.min(width - 1, Math.floor(x + full)); i++) {
+          const d = Math.hypot(i - x, j - y);
+          const cell = j * width + i;
+          if (d > full || map.isOcean[cell] === 1) continue;
+          if (d <= 0.71) map.centerlineMask[cell] = 1;
+          map.isRiverChannel[cell] = 1;
+          map.radius[cell] = Math.max(map.radius[cell], Math.min(255, Math.round(reach * RIVER_RADIUS_SUBCELLS)));
+          map.strahlerOrder[cell] = Math.max(map.strahlerOrder[cell], order);
+          map.areaKm2[cell] = Math.max(map.areaKm2[cell], course.areaKm2);
+          map.waterDepthM[cell] = Math.max(map.waterDepthM[cell], 0.3 + 0.5 * order * (1 - (d / full) ** 2));
+        }
+      }
+    }
+  }
+}
+
+/** Display class of a given river, on the same steps as the routed ones. */
+export function riverCourseOrder(areaKm2: number): number {
+  return areaKm2 >= 40 ? 6 : areaKm2 >= 15 ? 5 : areaKm2 >= 6 ? 4 : 3;
 }
 
 /**

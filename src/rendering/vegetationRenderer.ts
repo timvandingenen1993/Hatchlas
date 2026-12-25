@@ -51,10 +51,14 @@ import {
   buildForestInkGeometry,
   INK_WASH_TREE_SIZE_PER_MARK,
   mapForestInkGeometry,
+  markFromAbove,
   type ForestInkGeometry,
   type ForestInkPens,
   type ForestInkType,
+  type TreesFromAbove,
 } from "./forestInkStands";
+import { buildRegionCliffs, type RegionCliffRivers } from "./regionCliffs";
+import { buildTerrainCliffs, mapTerrainCliffs, renderTerrainCliffs, type TerrainCliffs } from "./terrainCliffs";
 import {
   addForestStandArea,
   renderForestInkCanvas,
@@ -82,7 +86,7 @@ import {
   vegetationFrameLayers,
   type CompositeFrameGl,
 } from "./mountainCompositeGl";
-import { joinStandLayersGl } from "./standLayersGl";
+import { FAINT_WASH_ALPHA, joinStandLayersGl } from "./standLayersGl";
 import { isMountainTintBiome, mountainGrassAmount } from "./mountainTerrainTint";
 import { DEFAULT_SILT_LAYERS, riverSiltCoverage } from "./riverSilt";
 
@@ -234,6 +238,8 @@ export interface VegetationGeometry {
   rasterProps?: VegetationRasterPropPlacement[];
   /** Stand groups (alpine forest, wetland shrubs) drawn as hand-drawn stands instead of per-prop art. */
   stands?: VegetationPropStand[];
+  /** Earth cliffs on the ground under the stands. */
+  cliffs?: TerrainCliffs;
 }
 
 export interface VegetationPropStand {
@@ -386,6 +392,15 @@ export function propStandStyleForBiome(
   };
 }
 
+export interface ForestClearing { u: number; v: number; radius: number }
+
+/** The edge of a clearing winds in and out by a fifth of its radius. */
+function inForestClearing({ u, v, radius }: ForestClearing, x: number, y: number): boolean {
+  const angle = Math.atan2(y - v, x - u);
+  const winding = 1 + 0.12 * Math.sin(3 * angle + 1.3) + 0.08 * Math.sin(7 * angle + 4.1);
+  return Math.hypot(x - u, y - v) < radius * winding;
+}
+
 export interface VegetationPatternOptions extends DesertDuneOptions {
   preset?: VegetationPatternPreset;
   seed?: number;
@@ -427,6 +442,11 @@ export interface VegetationPatternOptions extends DesertDuneOptions {
   rasterPropClustering?: number;
   /** 0 keeps stands compact; 1 grows broad, populous vegetation stands. */
   rasterPropStandSize?: number;
+  /** Open ground round a settlement: middle and radius as shares of the map width and height. */
+  forestClearing?: ForestClearing;
+  treesFromAbove?: TreesFromAbove;
+  /** Draws small earth cliffs where the ground breaks off (see terrainCliffs); a region map's follow its drawn rivers (see regionCliffs). */
+  earthCliffs?: "town" | RegionCliffRivers;
   /** Spatial scale of the seeded forest clearing/placement noise. */
   rasterPropPlacementNoiseScale?: number;
   /** Canvas forest appearance. Placement density remains governed by the raster-prop biome controls. */
@@ -522,6 +542,10 @@ export interface ResolvedVegetationPatternOptions {
   rasterPropScale?: number;
   rasterPropClustering: number;
   rasterPropStandSize: number;
+  forestClearing?: ForestClearing;
+  treesFromAbove?: TreesFromAbove;
+  /** Draws small earth cliffs where the ground breaks off (see terrainCliffs); a region map's follow its drawn rivers (see regionCliffs). */
+  earthCliffs?: "town" | RegionCliffRivers;
   rasterPropPlacementNoiseScale: number;
   forestSettings: ForestRenderSettings;
   forestRenderScale: number;
@@ -753,6 +777,9 @@ export function resolveVegetationPatternOptions(
         : Math.max(MIN_POSITIVE_SCALE, options.rasterPropScale),
     rasterPropClustering: clamp01(options?.rasterPropClustering ?? 0.65),
     rasterPropStandSize: clamp01(options?.rasterPropStandSize ?? 0.5),
+    forestClearing: options?.forestClearing,
+    treesFromAbove: options?.treesFromAbove,
+    earthCliffs: options?.earthCliffs,
     rasterPropPlacementNoiseScale: Math.max(MIN_POSITIVE_SCALE, options?.rasterPropPlacementNoiseScale ?? 1),
     forestSettings: { ...DEFAULT_FOREST_RENDER_SETTINGS, ...options?.forestSettings },
     forestRenderScale: Math.max(0.25, Math.min(128, options?.forestRenderScale ?? 1)),
@@ -4450,6 +4477,9 @@ function placeRasterProps(
         ? standBiomeAt(candidate.x, candidate.y)
         : biomeAt(dem, candidate.x, candidate.y);
       if (candidateBiome !== targetBiome) return false;
+      if (options.forestClearing && inForestClearing(options.forestClearing, candidate.x / dem.width, candidate.y / dem.height)) {
+        return false;
+      }
       // River silt carries few plants (wetland plants excepted).
       if (
         asset.placementRole !== "wetland" &&
@@ -5032,7 +5062,7 @@ export function mergeVegetationGeometry(
   flow: VegetationGeometry,
   props: VegetationGeometry,
 ): VegetationGeometry {
-  return { ...flow, rasterProps: props.rasterProps, stands: props.stands };
+  return { ...flow, rasterProps: props.rasterProps, stands: props.stands, cliffs: props.cliffs };
 }
 
 export function buildVegetationGeometry(
@@ -5212,6 +5242,11 @@ export function propStandColorPartition(options: VegetationPatternOptions | unde
  * it through their profile, so the one prop scale drives all biomes alike.
  */
 const STAND_TREE_SIZE_CELLS = 1.65 * 0.8;
+
+/** Width of a drawn forest tree, in pixels of a map 2048 pixels wide. */
+export function forestMarkSize(cellSize = 16, scale = 1): number {
+  return Math.max(4, cellSize * scale * STAND_TREE_SIZE_CELLS) / INK_WASH_TREE_SIZE_PER_MARK;
+}
 
 /**
  * Where each biome's plants grew, blurred over `blend` pixels: the colour
@@ -5593,6 +5628,8 @@ function buildPropStand(
     // Trees among shrubs: the biome's share of shrub-stand plants drawn as trees.
     accentShare: style.accent?.share,
   });
+  const view = options.treesFromAbove;
+  if (view) inkGeometry.marks = inkGeometry.marks.map((mark) => markFromAbove(mark, view, mark.x / width, mark.y / width));
   inkStop?.();
   let debug: ForestInkStandDebug | undefined;
   if (settings.showStandDebug) {
@@ -5625,6 +5662,26 @@ function buildPropStand(
   };
 }
 
+/** Width of a bush along the water, in widths of a forest tree. */
+const SHORE_BUSH_SIZE = 0.62;
+
+/** The low stands along the water of a town map, from their coverage (see shoreGrowth). */
+function buildShoreStand(
+  forest: Float32Array, markSize: number, dem: Pick<MountainDEMData, "width" | "height" | "slopeDeg">, options: ResolvedVegetationPatternOptions,
+): ForestInkGeometry {
+  const { forestSettings: settings, treesFromAbove: view } = options;
+  const built = buildForestInkGeometry({
+    width: dem.width, height: dem.height, forest, seed: (options.seed ^ 0x3c6ef372) >>> 0,
+    settings: {
+      type: "shrub", markSize, density: settings.inkFillDensity * 1.15, edgeRows: 0,
+      edgeDensity: settings.inkEdgeDensity, edgeDepth: settings.inkEdgeDepth, meadowTrees: 0, grass: 0,
+    },
+    slope: dem.slopeDeg,
+  });
+  if (view) built.marks = built.marks.map((mark) => markFromAbove(mark, view, mark.x / dem.width, mark.y / dem.width));
+  return built;
+}
+
 /**
  * Placements of every stand group become hand-drawn stands: plants
  * standing in company mark the stand area, isolated ones stay lone (L1),
@@ -5641,7 +5698,31 @@ function buildPropStands(
   prebuilt?: ReadonlyMap<number, VegetationPropStand>,
 ): void {
   const { kept, buckets } = collectPropStandBuckets(geometry.rasterProps ?? [], options);
-  if (buckets.length === 0) return;
+  const addCliffs = () => {
+    if (!options.earthCliffs) return;
+    const cliffsStop = profiler?.begin("vegetation earth cliffs");
+    const stands = geometry.stands ?? [];
+    // Growth along the water takes after the woods around it, in low bushes.
+    const model = stands.reduce<VegetationPropStand | undefined>((largest, stand) =>
+      stand.group === "alpine-forest" && !(largest && largest.geometry.marks.length >= stand.geometry.marks.length) ? stand : largest, undefined);
+    const markSize = (model?.geometry.markSize ?? 0) * SHORE_BUSH_SIZE;
+    const woods = stands.map((stand) => stand.geometry);
+    const built = options.earthCliffs === "town"
+      ? buildTerrainCliffs(dem, woods, options.seed, options.treesFromAbove, Boolean(model))
+      : buildRegionCliffs(dem, woods, options.seed, options.earthCliffs);
+    geometry.cliffs = built?.cliffs;
+    // Last in the list lies underneath: the woods' own trees stand in front of it.
+    if (model && built?.shoreStands) stands.push({ ...model, forest: "shrub", debug: undefined, geometry: buildShoreStand(built.shoreStands, markSize, dem, options) });
+    // A lone tree in front of a cliff would only hide it.
+    if (built) geometry.stands = stands.map((stand) => ({
+      ...stand, geometry: { ...stand.geometry, marks: stand.geometry.marks.filter((mark) => !built.hides(mark)) },
+    }));
+    cliffsStop?.();
+  };
+  if (buckets.length === 0) {
+    addCliffs();
+    return;
+  }
   geometry.rasterProps = kept;
 
   const { width, height } = geometry;
@@ -5668,6 +5749,7 @@ function buildPropStands(
     ...(prebuilt?.get(index) ?? buildPropStand(bucket, indices[index], fields!, dem, options, width, height, profiler)),
     biomeShares: sharesPerGroup.get(bucket.group.id),
   }));
+  addCliffs();
 }
 
 /**
@@ -6174,6 +6256,7 @@ export function mapVegetationGeometryToTile(
       biomeShares: stand.biomeShares,
       debug: stand.debug,
     })),
+    cliffs: geometry.cliffs && mapTerrainCliffs(geometry.cliffs, scaleX, scaleY, tileX, tileY),
   };
 }
 
@@ -8231,7 +8314,7 @@ function renderRasterPropLayers(
     const standWindow = frame?.window ?? { x0: 0, y0: 0, x1: dem.width, y1: dem.height };
     const standCanvasWidth = standWindow.x1 - standWindow.x0;
     const standCanvasHeight = standWindow.y1 - standWindow.y0;
-    const standsCanvas = allStands.length > 0 && typeof OffscreenCanvas !== "undefined"
+    const standsCanvas = (allStands.length > 0 || geometry.cliffs) && typeof OffscreenCanvas !== "undefined"
       ? new OffscreenCanvas(standCanvasWidth, standCanvasHeight).getContext("2d")
       : null;
     if (standsCanvas) {
@@ -8277,6 +8360,7 @@ function renderRasterPropLayers(
           gpu: options.gpuFields,
         }, standsCanvas, { cover: coverCanvas ?? undefined, wash: washCanvas ?? undefined, window: standWindow }, profiler);
       }
+      if (geometry.cliffs && washCanvas && coverCanvas) renderTerrainCliffs(geometry.cliffs, washCanvas, coverCanvas, standWindow);
       standStop?.();
       if (frame && coverCanvas && washCanvas) {
         const joinStop = profiler?.begin("vegetation forest stand join on the GPU");
@@ -8286,6 +8370,7 @@ function renderRasterPropLayers(
           cover: coverCanvas.canvas,
           geometries: allStands.map((stand) => stand.geometry),
           props: rasterPropRGBA,
+          dropFaintWash: Boolean(geometry.cliffs),
         });
         joinStop?.();
         if (!joined) throw new CompositeFrameError();
@@ -8309,6 +8394,11 @@ function renderRasterPropLayers(
           rasterPropStandWash = new Uint8ClampedArray(
             washCanvas.getImageData(0, 0, dem.width, dem.height).data.buffer,
           );
+          if (geometry.cliffs) {
+            for (let alpha = 3; alpha < rasterPropStandWash.length; alpha += 4) {
+              if (rasterPropStandWash[alpha] <= FAINT_WASH_ALPHA) rasterPropStandWash[alpha] = 0;
+            }
+          }
         }
         readbackStop?.();
         rasterPropStandShare ??= new Uint8Array(dem.width * dem.height);

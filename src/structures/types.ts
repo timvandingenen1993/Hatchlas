@@ -328,10 +328,40 @@ export interface FarmlandSettlement {
   size: number;
 }
 
+/** One pen or brush stroke of ground artwork, in metres from the map's top-left corner. */
+export interface GroundShape {
+  /** SVG path data. */
+  path: string;
+  fill?: string;
+  stroke?: string;
+  width?: number;
+  alpha?: number;
+  cap?: "butt" | "square";
+  evenOdd?: boolean;
+}
+
+/** A tree of a town map, seen from above: its middle and the width of its crown, in metres. */
+export interface GroundTree {
+  x: number;
+  y: number;
+  width: number;
+}
+
+/** Vector artwork lying on the terrain, drawn above the roads: the buildings of a town map. */
+export interface GroundArtwork {
+  /** Changes whenever the shapes do. */
+  key: string;
+  mapWidthM: number;
+  shapes: readonly GroundShape[];
+  /** Drawn over the shapes, with the pen of the forests. */
+  trees?: readonly GroundTree[];
+}
+
 export interface StructureRenderOptions {
   roads: RoadRenderPath[];
   style: RoadStyle;
   towns?: readonly FarmlandSettlement[];
+  ground?: GroundArtwork;
 }
 
 export function createStructureId(prefix: string): string {

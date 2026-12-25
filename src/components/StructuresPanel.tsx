@@ -2,7 +2,7 @@
  * Structures inspector tab: roads (routed over the terrain) and towns.
  */
 import { useState, type ReactNode } from "react";
-import { Eye, EyeOff, Loader2, Plus, RotateCcw, Shuffle, Trash2, Upload, X } from "lucide-react";
+import { Eye, EyeOff, Loader2, Map as MapIcon, Plus, RotateCcw, Shuffle, Trash2, Upload, X } from "lucide-react";
 import { InspectorColor, InspectorFold, InspectorNote, InspectorSection, InspectorSelect, InspectorToggle } from "./InspectorParts";
 import { NumericControl } from "./NumericControl";
 import { RoadStylePreview } from "./RoadStylePreview";
@@ -37,6 +37,10 @@ interface StructuresPanelProps {
   editor: StructuresEditor;
   onStartRoad: () => void;
   onStartTown: () => void;
+  /** On a town map: only its roads and lettering, nothing about placing towns. */
+  onTownMap?: boolean;
+  /** Opens a town's own map; absent on a town map itself. */
+  townMap?: { open: (town: Town) => void; opening: boolean; hasRoom: (town: Town) => boolean };
 }
 
 function TextField({ label, value, placeholder, onChange }: {
@@ -143,7 +147,7 @@ function RoadTypeControls({ kind, value, style, onChange, onReset }: {
   </InspectorFold>;
 }
 
-export function StructuresPanel({ editor, onStartRoad, onStartTown }: StructuresPanelProps) {
+export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onTownMap = false }: StructuresPanelProps) {
   const {
     structures, routes, routingRoadIds, routing, setRouting, selection, setSelection, icons,
     roadStyle, setRoadStyle, townStyle, setTownStyle,
@@ -169,7 +173,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
       </div>
     )}
 
-    <InspectorSection title="Roads" aside={
+    <InspectorSection title={onTownMap ? "Roads into town" : "Roads"} aside={
       <button type="button" onClick={onStartRoad}
         className="flex items-center gap-1 rounded bg-sky-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-sky-500">
         <Plus size={12} /> New road
@@ -214,7 +218,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
       </div>}
     </InspectorSection>
 
-    <InspectorSection title="Road routing">
+    {!onTownMap && <InspectorSection title="Road routing">
       <InspectorFold title="Terrain avoidance" defaultOpen>
         <NumericControl label="Max grade" value={routing.maxGradePct / 100} min={0.03} max={0.25} step={0.005} unit="%"
           defaultValue={DEFAULT_ROUTING_SETTINGS.maxGradePct / 100} limits={[0.03, 0.3]}
@@ -255,7 +259,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
           title="On climbs: the shortest stretch between two turns. Shorter zigzags are rebuilt as longer switchbacks."
           onChange={(value) => setRouting((previous) => ({ ...previous, minLegLengthM: value }))} />
       </InspectorFold>
-    </InspectorSection>
+    </InspectorSection>}
 
     <InspectorSection title="Road style" aside={
       <button type="button" className={iconButton} title="Reset road style" aria-label="Reset road style"
@@ -287,7 +291,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
       </InspectorFold>
     </InspectorSection>
 
-    <InspectorSection title="Towns" aside={
+    {!onTownMap && <InspectorSection title="Towns" aside={
       <button type="button" onClick={onStartTown}
         className="flex items-center gap-1 rounded bg-sky-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-sky-500">
         <Plus size={12} /> Place town
@@ -314,6 +318,12 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
             <Shuffle size={12} />
           </button>
         </div>
+        {townMap && <button type="button" onClick={() => townMap.open(selectedTown)}
+          disabled={townMap.opening || !townMap.hasRoom(selectedTown)}
+          title={townMap.hasRoom(selectedTown) ? "Draws this town's streets and houses on its own map" : "This map is too narrow for a town map"}
+          className="flex items-center justify-center gap-1.5 rounded bg-sky-600 px-2 py-1 text-[12px] font-medium text-white hover:bg-sky-500 disabled:opacity-50">
+          {townMap.opening ? <Loader2 size={12} className="animate-spin" /> : <MapIcon size={12} />} Open town map
+        </button>}
         <InspectorFold title="Label" defaultOpen>
           <TextField label="Subtitle" value={selectedTown.subtitle ?? ""} placeholder="e.g. Market town"
             onChange={(subtitle) => editor.updateTown(selectedTown.id, { subtitle: subtitle || undefined })} />
@@ -358,12 +368,12 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
           </InspectorFold>
         </>}
       </div>}
-    </InspectorSection>
+    </InspectorSection>}
 
-    <InspectorSection title="Label style" aside={
+    <InspectorSection title={onTownMap ? "Lettering" : "Label style"} aside={
       <button type="button" className={iconButton} title="Reset label style" aria-label="Reset label style"
         onClick={() => setTownStyle({ ...DEFAULT_TOWN_STYLE })}><RotateCcw size={12} /></button>}>
-      <InspectorFold title="Symbol" defaultOpen>
+      {!onTownMap && <InspectorFold title="Symbol" defaultOpen>
         <InspectorSelect<TownSymbol> label="Town symbol" value={townStyle.symbol} onChange={setLabelField("symbol")}
           options={[["icon", "Settlement icon"], ["dot", "Dot"]]} />
         {townStyle.symbol === "icon" ? <>
@@ -382,21 +392,23 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
             defaultValue={DEFAULT_TOWN_STYLE.dotOutlineWidth} limits={[0, 12]} onChange={setLabelField("dotOutlineWidth")} />
           <InspectorNote>Dot draws every town as a white dot with a black outline, sized by its settlement.</InspectorNote>
         </>}
-      </InspectorFold>
+      </InspectorFold>}
       <InspectorFold title="Typography" defaultOpen>
         <InspectorSelect<TownFont> label="Font" value={townStyle.font} onChange={setLabelField("font")}
           options={(Object.keys(TOWN_FONT_STACKS) as TownFont[]).map((font) => [font, TOWN_FONT_STACKS[font].label] as const)} />
         <InspectorToggle label="Bold names" checked={townStyle.bold} onChange={setLabelField("bold")} />
         <InspectorToggle label="Uppercase" checked={townStyle.uppercase} onChange={setLabelField("uppercase")} />
-        <InspectorToggle label="Italic subtitle" checked={townStyle.subtitleItalic} onChange={setLabelField("subtitleItalic")} />
+        {!onTownMap && <InspectorToggle label="Italic subtitle" checked={townStyle.subtitleItalic} onChange={setLabelField("subtitleItalic")} />}
         <InspectorColor label="Text color" value={townStyle.textColor} onChange={setLabelField("textColor")} />
         <InspectorNote>Fonts come from this computer; a missing font falls back to a similar one.</InspectorNote>
       </InspectorFold>
       <InspectorFold title="Size and spacing" defaultOpen>
-        <NumericControl label="Name size" value={townStyle.labelScale} min={0.4} max={2.5} step={0.05} unit="×"
-          defaultValue={DEFAULT_TOWN_STYLE.labelScale} limits={[0.3, 4]} onChange={setLabelField("labelScale")} />
-        <NumericControl label="Subtitle size" value={townStyle.subtitleScale} min={0.4} max={1.2} step={0.02} unit="×"
-          defaultValue={DEFAULT_TOWN_STYLE.subtitleScale} limits={[0.3, 1.5]} onChange={setLabelField("subtitleScale")} />
+        {!onTownMap && <>
+          <NumericControl label="Name size" value={townStyle.labelScale} min={0.4} max={2.5} step={0.05} unit="×"
+            defaultValue={DEFAULT_TOWN_STYLE.labelScale} limits={[0.3, 4]} onChange={setLabelField("labelScale")} />
+          <NumericControl label="Subtitle size" value={townStyle.subtitleScale} min={0.4} max={1.2} step={0.02} unit="×"
+            defaultValue={DEFAULT_TOWN_STYLE.subtitleScale} limits={[0.3, 1.5]} onChange={setLabelField("subtitleScale")} />
+        </>}
         <NumericControl label="Letter spacing" value={townStyle.letterSpacing} min={0} max={0.5} step={0.01} unit="em"
           defaultValue={DEFAULT_TOWN_STYLE.letterSpacing} limits={[-0.1, 1]} onChange={setLabelField("letterSpacing")} />
       </InspectorFold>
@@ -409,7 +421,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
       </InspectorFold>
     </InspectorSection>
 
-    <InspectorSection title="Town icons">
+    {!onTownMap && <InspectorSection title="Town icons">
       <InspectorNote>Upload PNG icons to use for towns. They are kept in this browser.</InspectorNote>
       <label className="flex cursor-pointer items-center justify-center gap-1.5 rounded border border-dashed border-white/15 bg-white/5 px-2 py-1.5 text-[12px] text-slate-200 hover:bg-white/10">
         <Upload size={12} /> Upload PNG…
@@ -431,6 +443,6 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown }: Structures
           </button>
         </div>)}
       </div>}
-    </InspectorSection>
+    </InspectorSection>}
   </>;
 }

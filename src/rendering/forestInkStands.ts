@@ -95,6 +95,34 @@ export interface ForestInkMark {
   pen: number;
   /** Seed of the mark's hand-drawn shape (see inkMarkOutline). */
   shape: number;
+  /** How far the tree is seen from above: 0 or unset = standing up, 1 = only its round crown. */
+  above?: number;
+}
+
+/**
+ * Where trees are seen from above, as the houses of a town are: fully within
+ * `inner` of (u, v), standing up again past `outer`. Shares of the map's width.
+ */
+export interface TreesFromAbove { u: number; v: number; inner: number; outer: number }
+
+/** The mark as it looks at (u, v) on the map: the nearer the town, the rounder its crown. */
+export function markFromAbove(mark: ForestInkMark, view: TreesFromAbove, u: number, v: number): ForestInkMark {
+  if (mark.kind === "dot") return mark;
+  // Neighbours differ a little, so no ring shows where the shape changes.
+  const stray = ((mark.shape >>> 4) % 100 / 100 - 0.5) * 0.16 * (view.outer - view.inner);
+  const above = 1 - smoothStep(view.inner, view.outer, Math.hypot(u - view.u, v - view.v) + stray);
+  if (above <= 0) return mark;
+  const crown = mark.width / (1 + (Math.max(1, mark.count) - 1) * GROUP_STEP);
+  const full = mark.height / mark.cut;
+  const height = full + (crown * 1.04 - full) * above;
+  if (mark.cut >= 1) {
+    // Trees of the second row stay tucked in behind the first.
+    const drop = mark.role === "second" ? (full - height) * 0.3 : 0;
+    return { ...mark, y: mark.y + drop, height, above };
+  }
+  // A crown from above shows more of its circle; its top stays where it was.
+  const cut = mark.cut + (Math.max(mark.cut, 0.62) - mark.cut) * above;
+  return { ...mark, y: mark.y - mark.height + height * cut, height: height * cut, cut, above };
 }
 
 /**
@@ -333,9 +361,10 @@ interface TopTree {
   right: number;
   wobble: number;
   phase: number;
+  above: number;
 }
 
-function topTree(rng: () => number, centre: number, half: number, visible: number, tip: number, forest: ForestInkType): TopTree {
+function topTree(rng: () => number, centre: number, half: number, visible: number, tip: number, forest: ForestInkType, above = 0): TopTree {
   const peak = 1.35 + rng() * 0.4;
   return {
     forest,
@@ -348,19 +377,24 @@ function topTree(rng: () => number, centre: number, half: number, visible: numbe
     // sides bulging out below it. Much above 1 the sides cave in to a spike;
     // below 1 the sides meet in a rounded top.
     sharpness: tip * (0.85 + rng() * 0.25) / peak,
-    lean: (rng() - 0.5) * 0.35,
+    lean: (rng() - 0.5) * 0.35 * (1 - above),
     left: 1 + (rng() - 0.5) * 0.22,
     right: 1 + (rng() - 0.5) * 0.22,
     wobble: (rng() - 0.5) * 0.12,
     phase: rng() * Math.PI * 2,
+    above,
   };
 }
 
 /** A point on one side of a tree, `s` down from its tip (local: foot or cut at y = 0). */
 function treeSide(tree: TopTree, cut: number, s: number, side: number): Point {
-  const profile = tree.forest === "conifer" ? coneProfile(s, tree.tiers)
+  const upright = tree.forest === "conifer" ? coneProfile(s, tree.tiers)
     : tree.forest === "shrub" ? cloudProfile(s, tree.tiers, tree.phase + side * 0.7)
     : treeProfile(s, tree.peak, tree.sharpness);
+  // From above every tree is a round crown with a softly lobed rim.
+  const profile = tree.above > 0
+    ? upright + (Math.sqrt(Math.max(0, 1 - (2 * s - 1) ** 2)) * (1 + 0.07 * Math.sin(s * 15 + tree.phase + side)) - upright) * tree.above
+    : upright;
   const w = tree.half * profile * (side < 0 ? tree.left : tree.right) *
     (1 + tree.wobble * Math.sin(s * 9 + tree.phase + side));
   return {
@@ -408,7 +442,7 @@ export function inkMarkOutline(mark: ForestInkMark, steps = mark.forest === "dec
   };
 
   if (cut >= 1) {
-    const tree = topTree(rng, 0, mark.width / 2, mark.height, mark.tip, mark.forest);
+    const tree = topTree(rng, 0, mark.width / 2, mark.height, mark.tip, mark.forest, mark.above);
     add(tree, 1, 1, true, 0);
     add(tree, 1, -1, false, 1);
     // Some trees keep the small gap where the pen lifted before the tip.
@@ -421,7 +455,7 @@ export function inkMarkOutline(mark: ForestInkMark, steps = mark.forest === "dec
   const trees: TopTree[] = [];
   for (let index = 0; index < count; index++) {
     const visible = mark.height * (index === 0 ? 1 : 0.75 + rng() * 0.35);
-    const tree = topTree(rng, 0, treeWidth * (0.88 + rng() * 0.24) / 2, visible, mark.tip, mark.forest);
+    const tree = topTree(rng, 0, treeWidth * (0.88 + rng() * 0.24) / 2, visible, mark.tip, mark.forest, mark.above);
     const previous = trees[index - 1];
     if (previous) {
       // Overlap the neighbour's crown at the cut, so the two always meet in a

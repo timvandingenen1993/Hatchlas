@@ -4,6 +4,7 @@
 import { SimplexNoise } from '../core/noise';
 import type { MountainDEMData } from '../terrain/mountainBaseDEM';
 import { clamp01, hash01, paintInkSegment, sampleScalarField, createCharcoalInterruptionPattern, isCharcoalInkActiveAtDistance } from './cartographicStrokeRenderer';
+import { brushRidges, type RidgeBrush } from './brushedRidges';
 import { MIN_POSITIVE_SCALE } from '../config/inspectorBounds';
 import type { MountainProfiler } from './mountainProfiler';
 import {
@@ -299,6 +300,36 @@ export function chainMountainSegments<T extends { x: number; y: number }>(segmen
   return paths;
 }
 
+/** Numbers the connected patches of a mask from 1; 0 lies outside it. Diagonal neighbours connect. */
+function labelMaskPatches(mask: Uint8Array, width: number, height: number): Int32Array {
+  const labels = new Int32Array(width * height);
+  const queue = new Int32Array(width * height);
+  let patches = 0;
+  for (let start = 0; start < labels.length; start++) {
+    if (!mask[start] || labels[start]) continue;
+    labels[start] = ++patches;
+    queue[0] = start;
+    for (let read = 0, end = 1; read < end; read++) {
+      const cell = queue[read];
+      const x = cell % width, y = (cell - x) / width;
+      for (let ny = y > 0 ? y - 1 : 0; ny <= y + 1 && ny < height; ny++) {
+        for (let nx = x > 0 ? x - 1 : 0; nx <= x + 1 && nx < width; nx++) {
+          const next = ny * width + nx;
+          if (!mask[next] || labels[next]) continue;
+          labels[next] = patches;
+          queue[end++] = next;
+        }
+      }
+    }
+  }
+  return labels;
+}
+
+/** Fine search cells per joining distance. */
+const JOIN_CELLS_PER_GAP = 8;
+/** Scores this close count as a tie; well above the rounding of the stored float32 score. */
+const JOIN_TIE_SLACK = 1e-3;
+
 /** Join contour chains that end on the same physical crest. Both endpoint
  * tangents must point into the gap, so nearby parallel spurs stay separate. */
 export function joinMountainChains<T extends { x: number; y: number }>(
@@ -312,6 +343,14 @@ export function joinMountainChains<T extends { x: number; y: number }>(
     const dx = point.x - inside.x, dy = point.y - inside.y;
     const length = Math.max(1e-6, Math.hypot(dx, dy));
     return { point, dx: dx / length, dy: dy / length };
+  };
+  // A dry line between two ends never leaves its patch of the mask, so ends on
+  // different patches need no further test.
+  const patches = dryMask && maskWidth > 0 && maskHeight > 0 && result.length > 1
+    ? labelMaskPatches(dryMask, maskWidth, maskHeight) : null;
+  const patchAt = (x: number, y: number): number => {
+    const cx = Math.round(x), cy = Math.round(y);
+    return cx < 0 || cy < 0 || cx >= maskWidth || cy >= maskHeight ? 0 : patches![cy * maskWidth + cx];
   };
   // Match endpoints through a spatial hash. A few rounds allow a newly
   // extended chain to meet its next neighbour without quadratic comparisons.
@@ -333,30 +372,43 @@ export function joinMountainChains<T extends { x: number; y: number }>(
       const e = ends[i];
       endX[i] = e.point.x; endY[i] = e.point.y; endDx[i] = e.dx; endDy[i] = e.dy; endPath[i] = e.path;
     }
-    const grid = new PointGrid(ends.length, (i, axis) => axis === 0 ? cellX(endX[i]) : cellY(endY[i]));
+    // Fine cells, searched ring by ring from each end: the search stops where
+    // even a perfectly aligned partner would score worse than the best so far.
+    const fineSize = Math.max(1, maxGap) / JOIN_CELLS_PER_GAP;
+    const fineCell = (value: number) => Math.floor(value / fineSize);
+    const grid = new PointGrid(ends.length, (i, axis) => fineCell(axis === 0 ? endX[i] : endY[i]));
+    const lastRing = Math.ceil(maxGap / fineSize) + 1;
+    const alignmentGain = maxGap * 0.08 * 2 * (1 + 1e-9);
     const candidates: number[] = [];
+    const found: { j: number; score: number }[] = [];
     // Conservative squared-distance reject: anything beyond this is certainly
     // farther than maxGap, so only near candidates pay for Math.hypot.
     const maxGapSquaredSlack = maxGap * maxGap * (1 + 1e-9);
     for (let i = 0; i < ends.length; i++) {
       const ax = endX[i], ay = endY[i], adx = endDx[i], ady = endDy[i], apath = endPath[i];
-      const cx = cellX(ax), cy = cellY(ay);
-      for (let by = cy - 1; by <= cy + 1; by++) for (let bx = cx - 1; bx <= cx + 1; bx++) {
+      const patch = patches ? patchAt(ax, ay) : 1;
+      if (patch === 0) continue;
+      const cx = fineCell(ax), cy = fineCell(ay);
+      let best = Infinity;
+      let reachSquared = maxGapSquaredSlack;
+      found.length = 0;
+      const visit = (bx: number, by: number) => {
         const count = grid.collect(bx, by, candidates, 0);
         for (let candidate = 0; candidate < count; candidate++) {
           const j = candidates[candidate];
           if (apath === endPath[j]) continue;
           const vx = endX[j] - ax, vy = endY[j] - ay;
-          if (vx * vx + vy * vy > maxGapSquaredSlack) continue;
+          if (vx * vx + vy * vy > reachSquared) continue;
+          if (patches && patchAt(ax + vx, ay + vy) !== patch) continue;
           const distance = Math.hypot(vx, vy);
           if (distance < 0.5 || distance > maxGap) continue;
           const alongA = (adx * vx + ady * vy) / distance;
           const alongB = -(endDx[j] * vx + endDy[j] * vy) / distance;
           if (alongA < 0.45 || alongB < 0.45) continue;
           const score = distance - (alongA + alongB) * maxGap * 0.08;
-          if (!(score < nearestScore[i])) continue;
+          if (score > best + JOIN_TIE_SLACK) continue;
           // The ray walk is the expensive test, so it runs only for a
-          // candidate that would otherwise become the nearest partner.
+          // candidate that could become the nearest partner.
           if (dryMask && maskWidth > 0 && maskHeight > 0) {
             let dry = true;
             const samples = Math.max(2, Math.ceil(distance * 1.5));
@@ -368,8 +420,33 @@ export function joinMountainChains<T extends { x: number; y: number }>(
             }
             if (!dry) continue;
           }
-          nearest[i] = j; nearestScore[i] = score;
+          found.push({ j, score });
+          if (score < best) {
+            best = score;
+            const reach = Math.min(maxGap, Math.max(0, best + JOIN_TIE_SLACK + alignmentGain));
+            reachSquared = reach * reach * (1 + 1e-9);
+          }
         }
+      };
+      for (let ring = 0; ring <= lastRing; ring++) {
+        // Every point of this ring is at least this far away.
+        const gap = (ring - 1) * fineSize;
+        if (gap > 0 && gap * gap > reachSquared) break;
+        for (let bx = cx - ring; bx <= cx + ring; bx++) {
+          visit(bx, cy - ring);
+          if (ring > 0) visit(bx, cy + ring);
+        }
+        for (let by = cy - ring + 1; by < cy + ring; by++) {
+          visit(cx - ring, by);
+          visit(cx + ring, by);
+        }
+      }
+      // Near ties go to the first in map order, whatever ring found them.
+      const contenders = found.filter(({ score }) => score <= best + JOIN_TIE_SLACK);
+      if (contenders.length > 1) contenders.sort((a, b) =>
+        cellY(endY[a.j]) - cellY(endY[b.j]) || cellX(endX[a.j]) - cellX(endX[b.j]) || a.j - b.j);
+      for (const { j, score } of contenders) {
+        if (score < nearestScore[i]) { nearest[i] = j; nearestScore[i] = score; }
       }
     }
     const consumed = new Uint8Array(result.length);
@@ -609,6 +686,8 @@ export interface MountainPatternOptions {
   localDetailDensityMax?: number;
   /** Multiplier for low-relief/foothill detail opportunities. */
   foothillDetailMultiplier?: number;
+  /** Draws the crests as separate brush dabs instead of lines (terrain camera only). */
+  brushedRidges?: RidgeBrush;
   /** Multiplier for the soft biome presentation bias. */
   biomeDetailMultiplier?: number;
   /** Opacity multiplier for downhill and contour hatch families. */
@@ -720,6 +799,9 @@ interface MountainLinePoint {
   crossRelief?: number;
 }
 
+/** Fine search cells per linking radius. */
+const LINK_CELLS_PER_RADIUS = 5;
+
 /**
  * Connect sub-pixel crest crossings into terrain-supported contours.
  *
@@ -740,7 +822,14 @@ function connectMountainContours(
   // one: geometric filtering may be coarse in the output while the DEM still
   // contains valid crest crossings several cells apart.
   const linkRadius = Math.max(8, Math.min(12, minimumSpan * 3));
-  const cellSize = linkRadius;
+  // Fine cells, searched ring by ring outward: the best partners are close by,
+  // and once they are found nothing farther out can replace them.
+  const cellSize = linkRadius / LINK_CELLS_PER_RADIUS;
+  const lastRing = LINK_CELLS_PER_RADIUS + 1;
+  // Equal scores go to the first point in rows of link-radius cells.
+  const comesFirst = (a: number, b: number): boolean =>
+    (Math.floor(py[a] / linkRadius) - Math.floor(py[b] / linkRadius)
+      || Math.floor(px[a] / linkRadius) - Math.floor(px[b] / linkRadius) || a - b) < 0;
   // Flat copies: the search below tests millions of pairs.
   const px = new Float64Array(points.length), py = new Float64Array(points.length);
   const pnx = new Float64Array(points.length), pny = new Float64Array(points.length);
@@ -787,8 +876,14 @@ function connectMountainContours(
     const scoreCredit = 0.36 + Math.max(0, p.strength) * 0.15 + 1e-6;
     let reach = linkRadius * (1 + 1e-9);
     let reachSquared = reach * reach;
-    for (let by = bucketY - 1; by <= bucketY + 1; by++) for (let bx = bucketX - 1; bx <= bucketX + 1; bx++) {
-      const count = grid.collect(bx, by, candidates, 0);
+    for (let ring = 0; ring <= lastRing; ring++) {
+      // Every point of this ring is at least this far away.
+      if ((ring - 1) * cellSize > reach) break;
+      let count = 0;
+      for (let by = bucketY - ring; by <= bucketY + ring; by++) {
+        const across = by === bucketY - ring || by === bucketY + ring || ring === 0 ? 1 : ring * 2;
+        for (let bx = bucketX - ring; bx <= bucketX + ring; bx += across) count = grid.collect(bx, by, candidates, count);
+      }
       for (let candidate = 0; candidate < count; candidate++) {
         const j = candidates[candidate];
         const vx = px[j] - x, vy = py[j] - y;
@@ -809,7 +904,7 @@ function connectMountainContours(
           - Math.min(p.strength, q.strength) * 0.15;
         // Ray-sampled support is the costly test; only a candidate that
         // would replace the current best needs it.
-        if (!(score < scores[side])) continue;
+        if (!(score < scores[side]) && !(score === scores[side] && best[side] >= 0 && comesFirst(j, best[side]))) continue;
         if (!segmentSupported(p, q)) continue;
         best[side] = j; scores[side] = score;
         reach = Math.min(linkRadius * (1 + 1e-9), Math.max(scores[0], scores[1]) + scoreCredit);
@@ -2205,7 +2300,9 @@ export function renderMountainPatternOverlay(
   return {
     coverage, lineworkCoverage, detailDensity: mountainDetailDensity,
     snow, ink, wash, surfaceElevation, ridgeInk, paths,
-    cameraRidgePaths: primaryRidgePaths,
+    cameraRidgePaths: options.brushedRidges
+      ? brushRidges(primaryRidgePaths, dem.slopeDeg, width, height, options.brushedRidges)
+      : primaryRidgePaths,
   };
 }
 
