@@ -140,10 +140,9 @@ import type {
 import { downloadGrayscale16BitPng } from "../utils/heightmapExport";
 import defaultHeightmapUrl from "../assets/default-region-dem.tif";
 import { DEFAULT_HEIGHTMAP_SOURCE_NAME } from "../structures/defaultStructures";
-import { STRUCTURES_STORAGE_KEY } from "../structures/structureStore";
 import regionSettingsText from "../../currentSettings?raw";
 import {
-  hasRoomForTownMap, REGION_SETTINGS_STORAGE_KEY, startSettings, townMapKey, townMapUrl, forestClearing, treesFromAbove, FOREST_TREE_M, TOWN_FIELD_SHOW_THROUGH, TOWN_FOAM_SCALE, TOWN_FOAM_STRENGTH, type TownMapSource,
+  hasRoomForTownMap, mountainLook, REGION_SETTINGS_STORAGE_KEY, startSettings, townMapKey, townMapUrl, forestClearing, treesFromAbove, FOREST_TREE_M, TOWN_FIELD_SHOW_THROUGH, townFieldScale, townGroundColors, townHillPen, TOWN_FOAM_SCALE, TOWN_FOAM_STRENGTH, type TownMapSource,
 } from "../townmap/townSite";
 import { isReturnToRegion, loadStoredRegion, storeRegion } from "../townmap/regionStore";
 import { townNameStamps } from "../townmap/townPainter";
@@ -271,7 +270,7 @@ const MOUNTAIN_DEFAULT_SUN_AZIMUTH_DEG = 330;
 const MOUNTAIN_BOULDER_DENSITY = 0.42;
 const MOUNTAIN_BOULDER_SIZE = 1;
 // Town maps are tilted like the region map since version 3 of their settings.
-const MOUNTAIN_SETTINGS_STORAGE_KEY = townMapKey(REGION_SETTINGS_STORAGE_KEY, 4);
+const MOUNTAIN_SETTINGS_STORAGE_KEY = townMapKey(REGION_SETTINGS_STORAGE_KEY, 5);
 const DIAGNOSTIC_VIEWS = [
   ["slope", "Slope"],
   ["aspect", "Aspect"],
@@ -756,6 +755,8 @@ export function MountainDetailStudio({
   const [vegetationBiomeColors, setVegetationBiomeColors] = useState<
     Record<number, string>
   >(createReferenceBiomeColorState);
+  const groundColors = useMemo(
+    () => (townMap && !townMap.mountains ? townGroundColors(vegetationBiomeColors) : vegetationBiomeColors), [townMap, vegetationBiomeColors]);
   const [biomeEdgeNoiseScaleM, setBiomeEdgeNoiseScaleM] = useState<number>(800);
   const [vegetationBiomeTransitionStrength, setVegetationBiomeTransitionStrength] =
     useState<number>(1);
@@ -926,6 +927,12 @@ export function MountainDetailStudio({
   const [mountainHatchThickness, setMountainHatchThickness] = useState<number>(MOUNTAIN_HATCH_THICKNESS_DEFAULT);
   const [mountainRidgeDensity, setMountainRidgeDensity] = useState<number>(MOUNTAIN_RIDGE_DENSITY_DEFAULT);
   const [mountainRidgeThickness, setMountainRidgeThickness] = useState<number>(MOUNTAIN_RIDGE_THICKNESS_DEFAULT);
+  const hillPen = useMemo(() => (townMap?.mountains ? "none" as const : townMap ? townHillPen({
+    hatchColor: mountainHatchColor, contourOpacity: mountainHatchHorizontalOpacity, downhillOpacity: mountainHatchVerticalOpacity,
+    density: mountainHatchDensity, thickness: mountainHatchThickness,
+    ridgeColor: mountainRidgeColor, ridgeOpacity: mountainLineworkOpacity, ridgeThickness: mountainRidgeThickness,
+  }) : undefined), [townMap, mountainHatchColor, mountainHatchHorizontalOpacity, mountainHatchVerticalOpacity, mountainHatchDensity,
+    mountainHatchThickness, mountainRidgeColor, mountainLineworkOpacity, mountainRidgeThickness]);
   const [fullTerrainCameraEnabled, setFullTerrainCameraEnabled] = useState<boolean>(true);
   const [fullTerrainCameraElevationDeg, setFullTerrainCameraElevationDeg] = useState<number>(75);
   const [fullTerrainCameraHeightExaggeration, setFullTerrainCameraHeightExaggeration] = useState<number>(1);
@@ -1141,9 +1148,15 @@ export function MountainDetailStudio({
   });
   const townGround = townLayer?.ground;
   /** Roads, farmland and, on a town map, the town itself. */
-  const renderStructures = useMemo((): StructureRenderOptions | undefined => townGround
-    ? { ...(structuresEditor.renderOptions ?? { roads: [], style: structuresEditor.roadStyle }), ground: townGround }
-    : structuresEditor.renderOptions, [townGround, structuresEditor.renderOptions, structuresEditor.roadStyle]);
+  const townRoads = townLayer?.roads;
+  const renderStructures = useMemo((): StructureRenderOptions | undefined => {
+    const routed = structuresEditor.renderOptions ?? { roads: [], style: structuresEditor.roadStyle };
+    if (!townGround) return structuresEditor.renderOptions;
+    // While roads are being edited the town still belongs to their old course.
+    const current = townRoads && (townRoads.routed === structuresEditor.renderOptions?.roads
+      || JSON.stringify(townRoads.routed) === JSON.stringify(structuresEditor.renderOptions?.roads));
+    return { ...routed, roads: current ? townRoads.drawn : routed.roads, ground: townGround };
+  }, [townGround, townRoads, structuresEditor.renderOptions, structuresEditor.roadStyle]);
   const [townMapOpening, setTownMapOpening] = useState(false);
   /** Opens a town of this region map on its own page, from the land and roads shown here. */
   const openTownMap = async (townId: string) => {
@@ -2707,6 +2720,7 @@ export function MountainDetailStudio({
         erosionIterations: waterEvolutionStep,
         erosionTimeScale: 1,
         riverCourses: townMap?.rivers,
+        lakeDepthM: townMap?.lakeDepthM,
       },
     };
     previewWorkerRef.current.postMessage(request);
@@ -2783,7 +2797,7 @@ export function MountainDetailStudio({
       mountainHatchDensity,
       mountainLocalDetailDensityMax,
       mountainFoothillDetailMultiplier,
-      mountainBrushedRidges: townMap ? "dabs" : "strokes",
+      ...mountainLook(townMap),
       coastalFoamScale: townMap ? TOWN_FOAM_SCALE : 1,
       foamStrength: townMap ? TOWN_FOAM_STRENGTH : 1,
       mountainBiomeDetailMultiplier,
@@ -2857,7 +2871,7 @@ export function MountainDetailStudio({
       waterFlowOpacity,
       waterOutlineColor,
       waterFlowColor,
-      vegetationBiomeColors,
+      vegetationBiomeColors: groundColors,
       vegetationBiomeTransitionStrength,
       waterShallowColor,
       waterDeepColor,
@@ -2876,7 +2890,7 @@ export function MountainDetailStudio({
       farmland: {
         enabled: farmlandEnabled,
         reach: farmlandReach,
-        parcelScale: farmlandParcelScale,
+        parcelScale: farmlandParcelScale * (townMap ? townFieldScale(townMap.km) : 1),
         oceanSetback: farmlandOceanSetback,
         maxSlopeDeg: farmlandMaxSlopeDeg,
         maxElevation: farmlandMaxElevation,
@@ -2931,7 +2945,9 @@ export function MountainDetailStudio({
       rasterPropClustering: vegetationRasterPropClustering,
       rasterPropStandSize: vegetationRasterPropStandSize,
       forestClearing: townMap ? forestClearing(townMap) : undefined,
+      houseClearings: townLayer?.clearings,
       treesFromAbove: townMap ? treesFromAbove(townMap) : undefined,
+      hillPen,
       earthCliffs: townMap ? "town" : { riverThresholdKm2: previewRiverThreshold, outlineThickness: waterFlowThickness, fillSmoothing: waterFillSmoothing },
       rasterPropPlacementNoiseScale: vegetationRasterPropPlacementNoiseScale,
       forestSettings: {
@@ -3241,7 +3257,7 @@ export function MountainDetailStudio({
     waterFlowOpacity,
     waterOutlineColor,
     waterFlowColor,
-    vegetationBiomeColors,
+    groundColors,
     vegetationBiomeTransitionStrength,
     waterShallowColor,
     waterDeepColor,
@@ -3325,6 +3341,7 @@ export function MountainDetailStudio({
     vegetationWashShadowGap,
     vegetationWashShadowGrain,
     renderStructures,
+    townLayer?.clearings,
     analysisRevision,
   ]);
 
@@ -3498,8 +3515,11 @@ export function MountainDetailStudio({
   function handleCanvasMouseMove(e: React.MouseEvent<HTMLElement>) {
     if (!demData) return;
     if (structuresEditor.dragging) {
-      structuresEditor.pointerMove(e.clientX, e.clientY, structureProjector());
+      structuresEditor.pointerMove(e.clientX, e.clientY, structureProjector(), { altKey: e.altKey, shiftKey: e.shiftKey });
       return;
+    }
+    if (activeTool === "road" || activeTool === "town" || activeTool === "select") {
+      structuresEditor.pointerHover(activeTool, e.clientX, e.clientY, structureProjector(), { altKey: e.altKey, shiftKey: e.shiftKey });
     }
 
     if (isPanning) {
@@ -3573,7 +3593,9 @@ export function MountainDetailStudio({
     }
 
     if (activeTool === "road" || activeTool === "town" || activeTool === "select") {
-      if (e.button === 0) structuresEditor.pointerDown(activeTool, e.clientX, e.clientY, structureProjector());
+      if (e.button === 0) {
+        structuresEditor.pointerDown(activeTool, e.clientX, e.clientY, structureProjector(), { altKey: e.altKey, shiftKey: e.shiftKey });
+      }
       return;
     }
     const { xRatio, yRatio } = getCanvasRelativeCoords(e);
@@ -3657,7 +3679,7 @@ export function MountainDetailStudio({
         MOUNTAIN_SETTINGS_STORAGE_KEY,
         JSON.stringify(parsed),
       );
-      window.localStorage.removeItem(STRUCTURES_STORAGE_KEY);
+      structuresEditor.clearStoredStructures();
       window.location.reload();
     } catch (error) {
       console.error("Failed to reset to currentSettings:", error);
@@ -4063,6 +4085,7 @@ export function MountainDetailStudio({
         erosionIterations: waterEvolutionStep,
         erosionTimeScale: 1,
         riverCourses: townMap?.rivers,
+        lakeDepthM: townMap?.lakeDepthM,
       },
       heightmapSmoothingPasses,
       render: {
@@ -4086,7 +4109,7 @@ export function MountainDetailStudio({
         mountainHatchDensity,
         mountainLocalDetailDensityMax,
         mountainFoothillDetailMultiplier,
-        mountainBrushedRidges: townMap ? "dabs" : "strokes",
+      ...mountainLook(townMap),
         coastalFoamScale: townMap ? TOWN_FOAM_SCALE : 1,
         foamStrength: townMap ? TOWN_FOAM_STRENGTH : 1,
         mountainBiomeDetailMultiplier,
@@ -4156,7 +4179,7 @@ export function MountainDetailStudio({
         waterFlowOpacity,
         waterOutlineColor,
         waterFlowColor,
-        vegetationBiomeColors,
+        vegetationBiomeColors: groundColors,
         vegetationBiomeTransitionStrength,
         waterShallowColor,
         waterDeepColor,
@@ -4175,7 +4198,7 @@ export function MountainDetailStudio({
         farmland: {
           enabled: farmlandEnabled,
           reach: farmlandReach,
-          parcelScale: farmlandParcelScale,
+          parcelScale: farmlandParcelScale * (townMap ? townFieldScale(townMap.km) : 1),
           oceanSetback: farmlandOceanSetback,
           maxSlopeDeg: farmlandMaxSlopeDeg,
           maxElevation: farmlandMaxElevation,
@@ -4230,7 +4253,9 @@ export function MountainDetailStudio({
           rasterPropClustering: vegetationRasterPropClustering,
           rasterPropStandSize: vegetationRasterPropStandSize,
       forestClearing: townMap ? forestClearing(townMap) : undefined,
+      houseClearings: townLayer?.clearings,
       treesFromAbove: townMap ? treesFromAbove(townMap) : undefined,
+      hillPen,
       earthCliffs: townMap ? "town" : { riverThresholdKm2: riverThresholdKm2, outlineThickness: waterFlowThickness, fillSmoothing: waterFillSmoothing },
           rasterPropPlacementNoiseScale: vegetationRasterPropPlacementNoiseScale,
           forestSettings: {
@@ -4907,7 +4932,7 @@ export function MountainDetailStudio({
             onMouseDown={handleCanvasMouseDown}
             onMouseMove={handleCanvasMouseMove}
             onMouseUp={handleCanvasMouseUp}
-            onMouseLeave={() => { setHoverInfo(null); setIsPanning(false); structuresEditor.pointerUp(); }}
+            onMouseLeave={() => { setHoverInfo(null); setIsPanning(false); structuresEditor.pointerUp(); structuresEditor.clearHover(); }}
           >
             {previewError && (
               <div className="absolute top-4 right-4 z-30 flex items-center gap-2 rounded-lg border border-red-800/70 bg-slate-950/95 px-3 py-1.5 text-[11px] text-red-300 shadow-lg">
@@ -4952,6 +4977,8 @@ export function MountainDetailStudio({
                 cameraGrid={cameraGrid}
                 sourceCanvasRef={canvasRef}
                 roadToolActive={activeTool === "road" || activeTool === "select"}
+                drawingRoad={activeTool === "road"}
+                placingTown={activeTool === "town"}
               />
               {regionDraft && (
                 <div
@@ -5401,8 +5428,8 @@ export function MountainDetailStudio({
           </InspectorSection>
 
           <InspectorSection title="Mountain linework">
-            {num("Line scale", mountainLineworkScale, setMountainLineworkScale, MOUNTAIN_LINEWORK_SCALE_MIN, MOUNTAIN_LINEWORK_SCALE_MAX, 0.05, { unit: "×", key: "mountainLineworkScale" })}
-            {num("Ridge density", mountainRidgeDensity, setMountainRidgeDensity, MOUNTAIN_RIDGE_DENSITY_MIN, MOUNTAIN_RIDGE_DENSITY_MAX, 0.05, { unit: "×", key: "mountainRidgeDensity" })}
+            {(!townMap || townMap.mountains) && num("Line scale", mountainLineworkScale, setMountainLineworkScale, MOUNTAIN_LINEWORK_SCALE_MIN, MOUNTAIN_LINEWORK_SCALE_MAX, 0.05, { unit: "×", key: "mountainLineworkScale" })}
+            {(!townMap || townMap.mountains) && num("Ridge density", mountainRidgeDensity, setMountainRidgeDensity, MOUNTAIN_RIDGE_DENSITY_MIN, MOUNTAIN_RIDGE_DENSITY_MAX, 0.05, { unit: "×", key: "mountainRidgeDensity" })}
             {num("Ridge thickness", mountainRidgeThickness, setMountainRidgeThickness, MOUNTAIN_RIDGE_THICKNESS_MIN, MOUNTAIN_RIDGE_THICKNESS_MAX, 0.01, { unit: "×", key: "mountainRidgeThickness" })}
             {num("Ridge opacity", mountainLineworkOpacity, setMountainLineworkOpacity, MOUNTAIN_LINEWORK_OPACITY_MIN, MOUNTAIN_LINEWORK_OPACITY_MAX, 0.05, { unit: "%", key: "mountainLineworkOpacity" })}
             {num("Hatch density", mountainHatchDensity, setMountainHatchDensity, MOUNTAIN_HATCH_DENSITY_MIN, MOUNTAIN_HATCH_DENSITY_MAX, 0.05, { unit: "×", key: "mountainHatchDensity" })}
@@ -5411,12 +5438,12 @@ export function MountainDetailStudio({
             {num("Downhill hatch opacity", mountainHatchVerticalOpacity, setMountainHatchVerticalOpacity, MOUNTAIN_HATCH_OPACITY_MIN, MOUNTAIN_HATCH_OPACITY_MAX, 0.05, { unit: "%", key: "mountainHatchVerticalOpacity" })}
             <InspectorColor label="Ridge color" value={mountainRidgeColor} onChange={setMountainRidgeColor} />
             <InspectorColor label="Hatch color" value={mountainHatchColor} onChange={setMountainHatchColor} />
-            <InspectorFold title="Advanced local mountain detail">
+            {(!townMap || townMap.mountains) && <InspectorFold title="Advanced local mountain detail">
               <InspectorNote>Adds marks on lower-relief faces on top of the 1× mountain baseline.</InspectorNote>
               {num("Detail ceiling", mountainLocalDetailDensityMax, setMountainLocalDetailDensityMax, MOUNTAIN_LOCAL_DETAIL_DENSITY_MIN, MOUNTAIN_LOCAL_DETAIL_DENSITY_MAX, 0.05, { unit: "×", key: "mountainLocalDetailDensityMax", limits: [MOUNTAIN_LOCAL_DETAIL_DENSITY_MIN, Infinity] })}
               {num("Foothill multiplier", mountainFoothillDetailMultiplier, setMountainFoothillDetailMultiplier, MOUNTAIN_FOOTHILL_DETAIL_MULTIPLIER_MIN, MOUNTAIN_FOOTHILL_DETAIL_MULTIPLIER_MAX, 0.05, { unit: "×", key: "mountainFoothillDetailMultiplier", limits: [MOUNTAIN_FOOTHILL_DETAIL_MULTIPLIER_MIN, Infinity] })}
               {num("Biome multiplier", mountainBiomeDetailMultiplier, setMountainBiomeDetailMultiplier, MOUNTAIN_BIOME_DETAIL_MULTIPLIER_MIN, MOUNTAIN_BIOME_DETAIL_MULTIPLIER_MAX, 0.05, { unit: "×", key: "mountainBiomeDetailMultiplier" })}
-            </InspectorFold>
+            </InspectorFold>}
           </InspectorSection>
 
           <InspectorSection title="Contours" aside={<input type="checkbox" aria-label="Show contours" checked={showContours} onChange={(event) => setShowContours(event.target.checked)} />}>
@@ -5555,6 +5582,7 @@ export function MountainDetailStudio({
         {inspectorTab === "Structures" && <StructuresPanel
           editor={structuresEditor}
           onStartRoad={() => { selectTool("road"); structuresEditor.createRoad(); }}
+          onBranchRoad={() => { selectTool("road"); structuresEditor.branchFromSelectedRoad(); }}
           onStartTown={() => selectTool("town")}
           onTownMap={townMap !== undefined}
           townMap={townMap ? undefined : {

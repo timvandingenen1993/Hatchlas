@@ -176,6 +176,9 @@ function paintCleanSegment(
       if (value > alpha[index]) {
         alpha[index] = value;
         if (tags) tags[index] = paletteIndex;
+      } else if (tags && value === alpha[index] && value >= 128) {
+        // Later (higher-tier) roads take color precedence at Y/T/X junctions.
+        tags[index] = paletteIndex;
       }
     }
   }
@@ -235,18 +238,31 @@ function strokePolyline(points: readonly { x: number; y: number }[], paint: Segm
 /** Bridges have their own deck style; while off they are drawn as plain road. */
 export const BRIDGE_DECKS = false;
 
+/** Tier drawing order: minor branches tuck cleanly underneath major arteries at junctions. */
+const ROAD_RENDER_TIER: Record<RoadRenderPath["kind"], number> = {
+  track: 0,
+  road: 1,
+  highway: 2,
+};
+
 export function rasterizeRoadLayer(
   roads: readonly RoadRenderPath[],
   target: RoadRasterTarget,
   style: RoadStyle = DEFAULT_ROAD_STYLE,
 ): RoadLayer | null {
   if (roads.length === 0) return null;
+  const orderedRoads = roads
+    .map((road, originalIndex) => ({ road, originalIndex }))
+    .sort((a, b) => (ROAD_RENDER_TIER[a.road.kind] - ROAD_RENDER_TIER[b.road.kind]) || (a.originalIndex - b.originalIndex));
   const { width, height, offsetX, offsetY, domainWidth, domainHeight } = target;
   const total = width * height;
   const ink = new Uint8Array(total);
   const fill = new Uint8Array(total);
   const bridgeOutline = BRIDGE_DECKS && roads.some((road) => road.bridges.some((span) => !span.ford)) ? new Uint8Array(total) : null;
-  const settings = roads.map((road) => roadKindStyle(style, road.kind));
+  const settings = orderedRoads.map(({ road }) => {
+    const pen = roadKindStyle(style, road.kind);
+    return road.width === undefined ? pen : { ...pen, width: road.width };
+  });
   const outline = settings.some((value) => value.outline && value.outlineWidth > 0) ? new Uint8Array(total) : null;
   const clear = style.clearance > 0 ? new Uint8Array(total) : null;
   const inkColorIndex = new Uint8Array(total);
@@ -264,9 +280,9 @@ export function rasterizeRoadLayer(
   });
   let painted = false;
 
-  roads.forEach((road, roadIndex) => {
+  orderedRoads.forEach(({ road, originalIndex }, drawIndex) => {
     if (road.points.length < 2) return;
-    const kindStyle = settings[roadIndex];
+    const kindStyle = settings[drawIndex];
     const inkRadius = Math.max(0.1, kindStyle.width / 2) * scale;
     const hasOutline = kindStyle.outline && kindStyle.outlineWidth > 0;
     const outlineRadius = inkRadius + kindStyle.outlineWidth * scale;
@@ -285,7 +301,7 @@ export function rasterizeRoadLayer(
     const paletteIndex = inkColors.length < 255 ? inkColors.push(parseRoadColor(kindStyle.color, defaultInk)) - 1 : 0;
     outlineColors[paletteIndex] = parseRoadColor(kindStyle.outlineColor, [244, 236, 214]);
     if (shadow) shadow.colors[paletteIndex] = parseRoadColor(kindStyle.shadowColor, [40, 28, 20]);
-    const seed = 7919 * (roadIndex + 1);
+    const seed = 7919 * (originalIndex + 1);
     // Flat caps cut a stroke square at its ends, for crisp dash boundaries.
     const paint = (alpha: Uint8Array, radius: number, solid: boolean, opacity = 1, tags?: Uint8Array,
       flatStart = false, flatEnd = false): Segment => (x0, y0, x1, y1) => {

@@ -13,6 +13,8 @@ export interface MountainTerrainTintInput {
   insolation: number;
   /** Signed -1..1 pigment noise. */
   noise: number;
+  /** Times the usual cool grey of steep and high ground; 1 unless given. */
+  cool?: number;
 }
 
 // Tuning knobs. Slope bands are in degrees, strengths are mix fractions.
@@ -91,7 +93,7 @@ export function tintMountainLand(
 
   // Steep faces and high ground: desaturate toward a cool grey of the same value.
   const lum = luminance([r, g, b]);
-  const coolAmount = Math.min(1, steep * STEEP_COOL_STRENGTH + highness * ELEV_COOL_STRENGTH);
+  const coolAmount = Math.min(1, steep * STEEP_COOL_STRENGTH + highness * ELEV_COOL_STRENGTH) * (input.cool ?? 1);
   r += (lum * COOL_GREY_SHIFT[0] - r) * coolAmount;
   g += (lum * COOL_GREY_SHIFT[1] - g) * coolAmount;
   b += (lum * COOL_GREY_SHIFT[2] - b) * coolAmount;

@@ -16,7 +16,7 @@ import {
 import { createStructureId, roadKindStyle, type MapStructures, type Road, type Town } from "../structures/types";
 import { loadStoredRegion } from "../townmap/regionStore";
 import {
-  OPEN_TOWN, regionScale, type RegionScale, roadLegs, TOWN_HARBOUR, TOWN_MAP_ICON_ID, TOWN_MAP_KM, TOWN_ROUTING, townKind, townMapKey, withHeightCeiling, type TownMapSource,
+  amongMountains, OPEN_TOWN, regionScale, type RegionScale, roadLegs, TOWN_HARBOUR, TOWN_MAP_ICON_ID, TOWN_MAP_KM, TOWN_ROUTING, townKind, townMapKey, withHeightCeiling, type TownMapSource,
 } from "../townmap/townSite";
 import type { RoadLeg, TownTerrain, TownTerrainRequest } from "../townmap/townTerrain";
 import type { TownTerrainMessage } from "../townmap/townTerrain.worker";
@@ -53,15 +53,18 @@ async function loadRegion(): Promise<Region> {
 }
 
 /** What a town's roads were laid out from: they start again once this changes on the region map. */
-function roadOrigin(region: Region, town: Town, legs: readonly RoadLeg[]): string {
+function roadOrigin(region: Region, town: Town, km: number, legs: readonly RoadLeg[]): string {
   const directions = legs.map(({ name, kind, to }) =>
     [name, kind, Math.round(Math.atan2(to.v - town.v, to.u - town.u) / (Math.PI / 12))]);
-  return JSON.stringify([region.sourceName, town.u.toFixed(4), town.v.toFixed(4), directions]);
+  return JSON.stringify([5, region.sourceName, km, town.u.toFixed(4), town.v.toFixed(4), directions]);
 }
 
 /** This page's saved structures; the first visit starts from the region map's styles. */
 function townStructures(): StoredStructures {
-  if (window.localStorage.getItem(STRUCTURES_STORAGE_KEY) !== null) return loadStoredStructures();
+  if (window.localStorage.getItem(STRUCTURES_STORAGE_KEY) !== null) {
+    // Routing settings are not edited on town maps, so always keep them in step with TOWN_ROUTING.
+    return { ...loadStoredStructures(), routing: { ...TOWN_ROUTING } };
+  }
   const region = window.localStorage.getItem(REGION_STRUCTURES_STORAGE_KEY) === null
     ? withDefaultRegionStructures(loadStoredStructures())
     : loadStoredStructures(undefined, REGION_STRUCTURES_STORAGE_KEY);
@@ -116,7 +119,7 @@ async function buildTownMap(town: Town, region: Region, worker: Worker,
   // The town's own roads start from the region's; later edits here are kept.
   const stored = townStructures();
   const originKey = townMapKey(`hatchlas.townmap.origin.${town.id}`);
-  const origin = roadOrigin(region, town, legs);
+  const origin = roadOrigin(region, town, km, legs);
   const knownOrigin = window.localStorage.getItem(originKey);
   if (!stored.maps[sourceName] || (knownOrigin !== null && knownOrigin !== origin)) {
     const roads = terrain.roads.map((road): Road => {
@@ -131,7 +134,7 @@ async function buildTownMap(town: Town, region: Region, worker: Worker,
       };
     });
     // Its size sets how far the fields reach around the houses.
-    const reach = { hamlet: 70, village: 90, keep: 80, castle: 100, "walled-town": 130, city: 160 }[kind];
+    const reach = { hamlet: 120, village: 155, keep: 125, castle: 140, "walled-town": 150, city: 170 }[kind];
     stored.maps[sourceName] = {
       roads,
       towns: [{ ...town, u: 0.5, v: 0.5, iconId: TOWN_MAP_ICON_ID, size: reach, showLabel: false }],
@@ -148,8 +151,10 @@ async function buildTownMap(town: Town, region: Region, worker: Worker,
     sourceName,
     km,
     rivers: terrain.rivers,
+    lakeDepthM: terrain.lakeDepthM ? { width: terrain.size, height: terrain.size, data: terrain.lakeDepthM } : undefined,
     town,
     kind,
+    mountains: amongMountains(terrain.elevation),
     towns: region.structures.towns.map(({ id, name }) => ({ id, name })).sort((a, b) => a.name.localeCompare(b.name)),
   };
 }

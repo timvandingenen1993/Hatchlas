@@ -24,6 +24,7 @@ import type {
   RoutingSettings,
 } from "./types";
 import { ROAD_KIND_GRADE_SCALE } from "./types";
+import { buildDistanceField } from "../rendering/cartographicStrokeRenderer";
 
 /**
  * Share of each cell covered by placed props (forest stands, shrubs,
@@ -68,8 +69,42 @@ export interface RoutingTerrain {
   riverSize: Uint8Array;
   /** Ground difficulty multiplier, >= 1. */
   terrainFactor: Float32Array;
-  /** Prop cover 0..1 (forest and shrub stands), when known. */
+  /** Prop cover 0..1 (forest and shrub stands), smoothed at corridor scale. */
   vegetation: Float32Array;
+  /** Full terrain gradient magnitude |∇z| (rise over run) for cross-slope earthwork cost. */
+  localSlope: Float32Array;
+  /** Positive local topographic prominence (ridge/crest exposure >= 0; 0 in valleys and saddles). */
+  ridgeScore: Float32Array;
+}
+
+/** Linear-time separable sliding-window box blur on a 2D scalar field. */
+function boxBlurField(source: Float32Array, width: number, height: number, radius: number): Float32Array {
+  if (radius <= 0) return source.slice();
+  const middle = new Float32Array(source.length);
+  const result = new Float32Array(source.length);
+  const span = 2 * radius + 1;
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    let sum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      sum += source[row + Math.max(0, Math.min(width - 1, k))];
+    }
+    for (let x = 0; x < width; x++) {
+      middle[row + x] = sum / span;
+      sum += source[row + Math.min(width - 1, x + radius + 1)] - source[row + Math.max(0, x - radius)];
+    }
+  }
+  for (let x = 0; x < width; x++) {
+    let sum = 0;
+    for (let k = -radius; k <= radius; k++) {
+      sum += middle[Math.max(0, Math.min(height - 1, k)) * width + x];
+    }
+    for (let y = 0; y < height; y++) {
+      result[y * width + x] = sum / span;
+      sum += middle[Math.min(height - 1, y + radius + 1) * width + x] - middle[Math.max(0, y - radius) * width + x];
+    }
+  }
+  return result;
 }
 
 /** Biome travel difficulty, indexed by `MountainBiomeId`. */
@@ -92,6 +127,16 @@ const BIOME_TERRAIN_FACTOR = [
 ];
 const WETLAND_POOL_FACTOR = 4;
 
+/**
+ * Seen from close by, a road keeps off the beach: level as it is, it lies under
+ * the waves half the year. Coarser cells cannot tell a beach from the land behind it.
+ */
+const CLOSE_MAP_CELL_M = 6;
+/** There, whole hillsides near the sea count as cliff; their slope alone makes them hard to cross. */
+const CLOSE_TERRAIN_FACTOR_MAX = 1.3;
+const BEACH_M = 48;
+const BEACH_COST = 3.5;
+
 export function buildRoutingTerrain(
   dem: RoutingDemFields,
   maxEdge = 1024,
@@ -100,6 +145,7 @@ export function buildRoutingTerrain(
   const width = Math.ceil(dem.width / factor);
   const height = Math.ceil(dem.height / factor);
   const total = width * height;
+  const biomeFactorMax = Math.max(dem.dxMeters, dem.dyMeters) * factor < CLOSE_MAP_CELL_M ? CLOSE_TERRAIN_FACTOR_MAX : Infinity;
   const elevation = new Float32Array(total);
   const water = new Uint8Array(total);
   const riverSize = new Uint8Array(total);
@@ -136,7 +182,7 @@ export function buildRoutingTerrain(
           }
           factorSum += isPool
             ? WETLAND_POOL_FACTOR
-            : BIOME_TERRAIN_FACTOR[dem.biomeType[index]] ?? 1.2;
+            : Math.min(biomeFactorMax, BIOME_TERRAIN_FACTOR[dem.biomeType[index]] ?? 1.2);
         }
       }
       const cell = gy * width + gx;
@@ -182,16 +228,81 @@ export function buildRoutingTerrain(
     }
     if (!changed) break;
   }
+  const cellWidthM = Math.max(1e-6, dem.dxMeters) * factor;
+  const cellHeightM = Math.max(1e-6, dem.dyMeters) * factor;
+  const avgCellM = (cellWidthM + cellHeightM) * 0.5;
+
+  // Smooth forest/shrub cover and ground friction at road-corridor scale so
+  // routes sweep cleanly around obstacles instead of wiggling cell-by-cell.
+  const vegRadius = Math.max(1, Math.min(3, Math.round(120 / avgCellM)));
+  const smoothedVegetation = cover && cover.width > 0 && cover.height > 0
+    ? boxBlurField(vegetation, width, height, vegRadius)
+    : vegetation;
+  const blurredFactor = boxBlurField(terrainFactor, width, height, 1);
+  for (let index = 0; index < total; index++) {
+    if (water[index] === WATER_LAND) {
+      terrainFactor[index] = Math.max(1, terrainFactor[index] * 0.7 + blurredFactor[index] * 0.3);
+    }
+  }
+
+  if (avgCellM < CLOSE_MAP_CELL_M && water.includes(WATER_BLOCKED)) {
+    const toWater = buildDistanceField(Uint8Array.from(water, (kind) => (kind === WATER_BLOCKED ? 0 : 1)), width, height);
+    for (let index = 0; index < total; index++) {
+      terrainFactor[index] *= 1 + BEACH_COST * Math.max(0, 1 - (toWater[index] * avgCellM) / BEACH_M);
+    }
+  }
+
+  // Full local terrain slope |∇z| (Galin 2010 cross-slope earthwork penalty).
+  // Clamp ocean/lake neighbors to the cell's own elevation so flat beaches next
+  // to deep bathymetry do not read as steep coastal cliffs.
+  const localSlope = new Float32Array(total);
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const index = row + x;
+      const center = elevation[index];
+      const leftIdx = x > 0 ? index - 1 : index;
+      const rightIdx = x + 1 < width ? index + 1 : index;
+      const upIdx = y > 0 ? index - width : index;
+      const downIdx = y + 1 < height ? index + width : index;
+      const zL = water[leftIdx] === WATER_BLOCKED ? center : elevation[leftIdx];
+      const zR = water[rightIdx] === WATER_BLOCKED ? center : elevation[rightIdx];
+      const zU = water[upIdx] === WATER_BLOCKED ? center : elevation[upIdx];
+      const zD = water[downIdx] === WATER_BLOCKED ? center : elevation[downIdx];
+      const dxSpan = (x > 0 && x + 1 < width ? 2 : 1) * cellWidthM;
+      const dySpan = (y > 0 && y + 1 < height ? 2 : 1) * cellHeightM;
+      localSlope[index] = Math.hypot((zR - zL) / dxSpan, (zD - zU) / dySpan);
+    }
+  }
+
+  // Positive Topographic Position Index (TPI) over a ~600 m horizon (Herzog /
+  // Llobera): penalizes exposed convex mountain ridges while leaving valleys
+  // and saddles (negative or near-zero TPI) cheap.
+  const ridgeRadius = Math.max(3, Math.min(10, Math.round(600 / avgCellM)));
+  const smoothedElevation = boxBlurField(elevation, width, height, ridgeRadius);
+  const ridgeScaleM = Math.max(20, ridgeRadius * avgCellM * 0.08);
+  const ridgeScore = new Float32Array(total);
+  for (let index = 0; index < total; index++) {
+    if (water[index] !== WATER_LAND) continue;
+    const tpi = elevation[index] - smoothedElevation[index];
+    if (tpi > 0) {
+      const normalized = tpi / ridgeScaleM;
+      ridgeScore[index] = Math.min(4, normalized * Math.sqrt(normalized));
+    }
+  }
+
   return {
     width,
     height,
-    cellWidthM: Math.max(1e-6, dem.dxMeters) * factor,
-    cellHeightM: Math.max(1e-6, dem.dyMeters) * factor,
+    cellWidthM,
+    cellHeightM,
     elevation,
     water,
     riverSize,
     terrainFactor,
-    vegetation,
+    vegetation: smoothedVegetation,
+    localSlope,
+    ridgeScore,
   };
 }
 
@@ -199,6 +310,10 @@ export interface RoutingParams {
   /** Comfortable grade as a fraction (0.12 = 12 %). */
   maxGrade: number;
   slopeAvoidance: number;
+  /** Penalty weight for steep side-slopes (earthwork cut-and-fill). */
+  crossSlopeAvoidance: number;
+  /** Penalty weight for convex mountain ridges/crests (positive TPI). */
+  ridgeAvoidance: number;
   bridgePenaltyM: number;
   allowFords: boolean;
   forestAvoidance: number;
@@ -212,13 +327,29 @@ export interface RoutingParams {
   minLegM: number;
 }
 
+const ROAD_KIND_CROSS_SLOPE_SCALE: Record<RoadKind, number> = {
+  highway: 0.9,
+  road: 0.7,
+  track: 0.35,
+};
+
+const ROAD_KIND_RIDGE_SCALE: Record<RoadKind, number> = {
+  highway: 1.3,
+  road: 1.0,
+  track: 0.35,
+};
+
 export function resolveRoutingParams(
   settings: RoutingSettings,
   kind: RoadKind,
 ): RoutingParams {
+  const slopeAvoidance = Math.max(0, settings.slopeAvoidance);
+  const ridgeBase = Math.max(0, settings.ridgeAvoidance ?? 1.2);
   return {
     maxGrade: Math.max(0.01, (settings.maxGradePct / 100) * ROAD_KIND_GRADE_SCALE[kind]),
-    slopeAvoidance: Math.max(0, settings.slopeAvoidance),
+    slopeAvoidance,
+    crossSlopeAvoidance: slopeAvoidance * ROAD_KIND_CROSS_SLOPE_SCALE[kind],
+    ridgeAvoidance: ridgeBase * ROAD_KIND_RIDGE_SCALE[kind],
     bridgePenaltyM: Math.max(0, settings.bridgeReluctanceKm * 1000),
     allowFords: settings.allowFords,
     forestAvoidance: Math.max(0, settings.forestAvoidance ?? 0),
@@ -229,16 +360,93 @@ export function resolveRoutingParams(
   };
 }
 
-/** Grades above this multiple of the comfortable maximum are a last resort. */
+/** Grades above this multiple of the comfortable maximum are blocked in the strict pass and heavily penalized in fallback. */
 export const HARD_GRADE_RATIO = 1.6;
+/** Travel-cost discount when following an already-routed road corridor centerline (Galin 2011). */
+export const CORRIDOR_COST_FACTOR = 0.22;
+/** Shoulder discount 1 cell off the centerline: cheaper than open ground, pricier than snapping onto the centerline. */
+const CORRIDOR_SHOULDER_FACTOR = 0.55;
+/** Crossing-cost discount when reusing an existing corridor bridge. */
+const CORRIDOR_BRIDGE_FACTOR = 0.15;
 
 /** Cost multiplier for climbing at `grade` (rise over run). */
 function slopeCostFactor(grade: number, params: RoutingParams): number {
   const ratio = grade / params.maxGrade;
   let factor = 1 + params.slopeAvoidance * ratio * ratio;
   if (ratio > 1) factor += 10 * (ratio - 1);
-  if (grade > params.maxGrade * HARD_GRADE_RATIO) factor *= 25;
+  if (grade > params.maxGrade * HARD_GRADE_RATIO) factor *= 60;
   return factor;
+}
+
+/** Full terrain cost multiplier for a land step onto `cell` at directional `grade`. */
+function cellMoveMultiplier(
+  terrain: RoutingTerrain,
+  cell: number,
+  grade: number,
+  params: RoutingParams,
+  corridor?: Uint8Array | null,
+): number {
+  const slope = terrain.localSlope[cell];
+  const crossSlope = Math.sqrt(Math.max(0, slope * slope - grade * grade));
+  const crossRatio = Math.min(2.6, crossSlope / (params.maxGrade * 1.8));
+  // Additive topographic penalties (Galin 2010 / Herzog): penalizes contouring
+  // across steep side-slopes or riding exposed ridges without compounding
+  // multiplicatively against descending off a hillside onto flat ground.
+  const crossPenalty = params.crossSlopeAvoidance * crossRatio * crossRatio;
+  const ridgePenalty = params.ridgeAvoidance * terrain.ridgeScore[cell];
+  let factor =
+    (slopeCostFactor(grade, params) + crossPenalty + ridgePenalty) *
+    terrain.terrainFactor[cell] *
+    (1 + params.forestAvoidance * 2 * terrain.vegetation[cell]);
+  if (corridor && corridor[cell] > 0) {
+    if (corridor[cell] >= 2 && grade <= params.maxGrade * HARD_GRADE_RATIO) {
+      // An already-built road corridor is graded and cleared, so following its exact
+      // centerline stays strictly cheaper than cutting across virgin slope beside it.
+      return CORRIDOR_COST_FACTOR;
+    }
+    const discount = corridor[cell] >= 2 ? CORRIDOR_COST_FACTOR : CORRIDOR_SHOULDER_FACTOR;
+    factor = Math.max(discount, factor * discount);
+  }
+  return factor;
+}
+
+/**
+ * Rasterize already-routed road polylines into a 2-level corridor mask
+ * (`2` on the exact centerline, `1` on the 1-cell shoulder) so merging roads
+ * snap directly onto the trunk centerline instead of running parallel beside it.
+ */
+export function buildCorridorMask(
+  terrain: RoutingTerrain,
+  paths: readonly (readonly MapPoint[])[],
+): Uint8Array | null {
+  if (paths.length === 0) return null;
+  const { width, height } = terrain;
+  const mask = new Uint8Array(width * height);
+  let any = false;
+  const mark = (x: number, y: number) => {
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    const idx = y * width + x;
+    mask[idx] = 2;
+    if (x > 0 && mask[idx - 1] < 1) mask[idx - 1] = 1;
+    if (x + 1 < width && mask[idx + 1] < 1) mask[idx + 1] = 1;
+    if (y > 0 && mask[idx - width] < 1) mask[idx - width] = 1;
+    if (y + 1 < height && mask[idx + width] < 1) mask[idx + width] = 1;
+    any = true;
+  };
+  for (const path of paths) {
+    for (let i = 0; i + 1 < path.length; i++) {
+      const x0 = path[i].u * width;
+      const y0 = path[i].v * height;
+      const x1 = path[i + 1].u * width;
+      const y1 = path[i + 1].v * height;
+      const steps = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) * 1.5));
+      for (let s = 0; s <= steps; s++) {
+        const t = s / steps;
+        mark(Math.floor(x0 + (x1 - x0) * t), Math.floor(y0 + (y1 - y0) * t));
+      }
+    }
+  }
+  return any ? mask : null;
 }
 
 const MOVES: readonly (readonly [number, number])[] = [
@@ -423,9 +631,9 @@ export function routeSegment(
   from: MapPoint,
   to: MapPoint,
   params: RoutingParams,
+  corridor: Uint8Array | null = null,
 ): SegmentRoute {
-  const { width, height, cellWidthM, cellHeightM, elevation, water, terrainFactor, vegetation } = terrain;
-  const forestWeight = params.forestAvoidance * 2;
+  const { width, height, cellWidthM, cellHeightM, elevation, water, terrainFactor } = terrain;
   const start = nearestPassableCell(terrain, pointToCell(terrain, from));
   const goal = nearestPassableCell(terrain, pointToCell(terrain, to));
   if (start === goal) return { cells: [start], found: true };
@@ -433,11 +641,8 @@ export function routeSegment(
     return { cells: straightCells(terrain, start, goal), found: false };
   }
   const total = width * height;
-  const gScore = new Float64Array(total).fill(Infinity);
-  const cameFrom = new Int32Array(total).fill(-1);
-  // 1 where a cell was reached by a crossing jump from its `cameFrom` cell.
-  const reachedByJump = new Uint8Array(total);
-  const closed = new Uint8Array(total);
+  const goalX = goal % width;
+  const goalY = (goal - goalX) / width;
   const jumpStep = 0.5;
   const cellMinM = Math.min(cellWidthM, cellHeightM);
   const jumpLanding = new Int32Array(JUMP_DIRECTIONS.length);
@@ -445,23 +650,28 @@ export function routeSegment(
   const jumpSize = new Uint8Array(JUMP_DIRECTIONS.length);
   const jumpFordable = new Uint8Array(JUMP_DIRECTIONS.length);
   const maxJumpCells = Math.max(2, Math.ceil(params.maxBridgeM / Math.min(cellWidthM, cellHeightM)) + 1);
-  const heap = new MinHeap();
-  const goalX = goal % width;
-  const goalY = (goal - goalX) / width;
-  // A slightly inflated heuristic keeps searches bounded on large grids at a
-  // negligible cost in route quality.
+  // Scale the heuristic down when a corridor discount is active so A* stays
+  // admissible and discovers corridor merges cleanly.
+  const heuristicWeight = corridor ? CORRIDOR_COST_FACTOR * 1.05 : 1.05;
   const heuristic = (cell: number): number => {
     const x = cell % width;
     const y = (cell - x) / width;
-    return Math.hypot((x - goalX) * cellWidthM, (y - goalY) * cellHeightM) * 1.05;
+    return Math.hypot((x - goalX) * cellWidthM, (y - goalY) * cellHeightM) * heuristicWeight;
   };
   const moveDistance = MOVES.map(([dx, dy]) => Math.hypot(dx * cellWidthM, dy * cellHeightM));
-  const relax = (from: number, to: number, cost: number, jump: boolean) => {
-    if (cost >= gScore[to]) return;
-    gScore[to] = cost;
-    cameFrom[to] = from;
-    reachedByJump[to] = jump ? 1 : 0;
-    heap.push(cost + heuristic(to), to);
+
+  const gScore = new Float64Array(total).fill(Infinity);
+  const cameFrom = new Int32Array(total).fill(-1);
+  // 1 where a cell was reached by a crossing jump from its `cameFrom` cell.
+  const reachedByJump = new Uint8Array(total);
+  const closed = new Uint8Array(total);
+  const heap = new MinHeap();
+  const relax = (fromCell: number, toCell: number, cost: number, jump: boolean) => {
+    if (cost >= gScore[toCell]) return;
+    gScore[toCell] = cost;
+    cameFrom[toCell] = fromCell;
+    reachedByJump[toCell] = jump ? 1 : 0;
+    heap.push(cost + heuristic(toCell), toCell);
   };
   gScore[start] = 0;
   heap.push(heuristic(start), start);
@@ -473,6 +683,20 @@ export function routeSegment(
     const x = current % width;
     const y = (current - x) / width;
     const currentElevation = elevation[current];
+    // If we just landed from a river crossing jump, remember the crossing
+    // direction so the exit step does not hook sharply backward along the bank.
+    let bridgeUx = 0;
+    let bridgeUy = 0;
+    if (reachedByJump[current] && cameFrom[current] >= 0) {
+      const fromCell = cameFrom[current];
+      const bdx = (x - (fromCell % width)) * cellWidthM;
+      const bdy = (y - Math.floor(fromCell / width)) * cellHeightM;
+      const bLen = Math.hypot(bdx, bdy);
+      if (bLen > 1e-6) {
+        bridgeUx = bdx / bLen;
+        bridgeUy = bdy / bLen;
+      }
+    }
     let nextToWater = false;
     for (let move = 0; move < MOVES.length; move++) {
       const [dx, dy] = MOVES[move];
@@ -494,7 +718,13 @@ export function routeSegment(
       }
       const distance = moveDistance[move];
       const grade = Math.abs(elevation[next] - currentElevation) / distance;
-      const cost = distance * slopeCostFactor(grade, params) * terrainFactor[next] * (1 + forestWeight * vegetation[next]);
+      let cost = distance * cellMoveMultiplier(terrain, next, grade, params, corridor);
+      if (bridgeUx !== 0 || bridgeUy !== 0) {
+        const exitDot = (bridgeUx * dx * cellWidthM + bridgeUy * dy * cellHeightM) / distance;
+        if (exitDot < -0.05) {
+          cost *= 1 + 4.5 * (-exitDot - 0.05);
+        }
+      }
       relax(current, next, gScore[current] + cost, false);
     }
     if (!nextToWater) continue;
@@ -536,7 +766,28 @@ export function routeSegment(
       jumpFordable[jumpCount] = allFordable ? 1 : 0;
       jumpCount++;
     }
-    const spanLimitM = shortestSpanM * 1.5 + Math.min(cellWidthM, cellHeightM) * 1.5;
+    const spanLimitM = shortestSpanM * 1.7 + Math.min(cellWidthM, cellHeightM) * 1.5;
+    // Multi-step incoming approach direction (up to 4 land steps back) so
+    // crossing jumps align with the road instead of forming Z-jags or V-spikes.
+    let approachUx = 0;
+    let approachUy = 0;
+    if (!reachedByJump[current]) {
+      let backCell = current;
+      for (let steps = 0; steps < 4; steps++) {
+        const p = cameFrom[backCell];
+        if (p < 0 || reachedByJump[backCell]) break;
+        backCell = p;
+      }
+      if (backCell !== current) {
+        const pdx = (x - (backCell % width)) * cellWidthM;
+        const pdy = (y - Math.floor(backCell / width)) * cellHeightM;
+        const pLen = Math.hypot(pdx, pdy);
+        if (pLen > 1e-6) {
+          approachUx = pdx / pLen;
+          approachUy = pdy / pLen;
+        }
+      }
+    }
     for (let jump = 0; jump < jumpCount; jump++) {
       const landing = jumpLanding[jump];
       const spanM = jumpSpanM[jump];
@@ -546,8 +797,25 @@ export function routeSegment(
       const fordable = jumpFordable[jump] === 1;
       // Bank cells are measured centre to centre; the water is one cell less.
       const waterM = Math.max(cellMinM * 0.5, spanM - cellMinM);
+      const sharedBridge = corridor && corridor[current] > 0 && corridor[landing] > 0;
+      const bridgeScale = sharedBridge ? CORRIDOR_BRIDGE_FACTOR : 1;
+      let reversePenalty = 1;
+      if (approachUx !== 0 || approachUy !== 0) {
+        const jdx = ((landing % width) - x) * cellWidthM;
+        const jdy = (Math.floor(landing / width) - y) * cellHeightM;
+        const jLen = Math.hypot(jdx, jdy);
+        if (jLen > 1e-6) {
+          const dot = (approachUx * jdx + approachUy * jdy) / jLen;
+          if (dot < -0.05) {
+            reversePenalty = 1 + 3.5 * (-dot - 0.05);
+          }
+        }
+      }
+      const landingSlope = terrain.localSlope[landing];
+      const landingCross = Math.min(2.6, Math.sqrt(Math.max(0, landingSlope * landingSlope - grade * grade)) / (params.maxGrade * 1.8));
+      const landingTopo = slopeCostFactor(grade, params) + params.crossSlopeAvoidance * landingCross * landingCross;
       const cost = crossingCost(waterM, jumpSize[jump], fordable, params) *
-        slopeCostFactor(grade, params) * terrainFactor[landing];
+        bridgeScale * reversePenalty * landingTopo * terrainFactor[landing];
       relax(current, landing, gScore[current] + cost, true);
     }
   }
@@ -575,15 +843,20 @@ function cellCenter(terrain: RoutingTerrain, cell: number): MapPoint {
 }
 
 /** Cost of one land step between two cells, priced like an A* move. */
-function landStepCost(terrain: RoutingTerrain, from: number, to: number, params: RoutingParams): number {
-  const { width, cellWidthM, cellHeightM, elevation, terrainFactor, vegetation } = terrain;
+function landStepCost(
+  terrain: RoutingTerrain,
+  from: number,
+  to: number,
+  params: RoutingParams,
+  corridor: Uint8Array | null = null,
+): number {
+  const { width, cellWidthM, cellHeightM, elevation } = terrain;
   const fx = from % width;
   const tx = to % width;
   const distance = Math.hypot((tx - fx) * cellWidthM, ((to - tx) / width - (from - fx) / width) * cellHeightM);
   if (distance <= 0) return 0;
   const grade = Math.abs(elevation[to] - elevation[from]) / distance;
-  return distance * slopeCostFactor(grade, params) * terrainFactor[to] *
-    (1 + params.forestAvoidance * 2 * vegetation[to]);
+  return distance * cellMoveMultiplier(terrain, to, grade, params, corridor);
 }
 
 /** Elevation between cell centres, bilinearly interpolated. */
@@ -608,6 +881,7 @@ function straightLegCost(
   to: number,
   params: RoutingParams,
   capGrade: boolean,
+  corridor: Uint8Array | null = null,
 ): number {
   const { width } = terrain;
   return legCostBetween(
@@ -616,6 +890,7 @@ function straightLegCost(
     { x: (to % width) + 0.5, y: Math.floor(to / width) + 0.5 },
     params,
     capGrade,
+    corridor,
   );
 }
 
@@ -639,10 +914,15 @@ function hardStepPrefix(terrain: RoutingTerrain, runCells: readonly number[], pa
 }
 
 /** Cumulative cost of walking a cell path, step by step. */
-function pathCostPrefix(terrain: RoutingTerrain, runCells: readonly number[], params: RoutingParams): Float64Array {
+function pathCostPrefix(
+  terrain: RoutingTerrain,
+  runCells: readonly number[],
+  params: RoutingParams,
+  corridor: Uint8Array | null = null,
+): Float64Array {
   const prefix = new Float64Array(runCells.length);
   for (let index = 1; index < runCells.length; index++) {
-    prefix[index] = prefix[index - 1] + landStepCost(terrain, runCells[index - 1], runCells[index], params);
+    prefix[index] = prefix[index - 1] + landStepCost(terrain, runCells[index - 1], runCells[index], params, corridor);
   }
   return prefix;
 }
@@ -663,8 +943,9 @@ function legCostBetween(
   b: CellPoint,
   params: RoutingParams,
   capGrade = false,
+  corridor: Uint8Array | null = null,
 ): number {
-  const { width, height, cellWidthM, cellHeightM, water, terrainFactor, vegetation } = terrain;
+  const { width, height, cellWidthM, cellHeightM, water } = terrain;
   if (b.x < 0 || b.y < 0 || b.x >= width || b.y >= height) return Infinity;
   const lengthCells = Math.hypot(b.x - a.x, b.y - a.y);
   const steps = Math.max(1, Math.ceil(lengthCells));
@@ -693,8 +974,7 @@ function legCostBetween(
     }
     previousElevation = elevationHere;
     const cell = Math.min(height - 1, Math.floor(y)) * width + Math.min(width - 1, Math.floor(x));
-    cost += stepM * slopeCostFactor(grade, params) * terrainFactor[cell] *
-      (1 + params.forestAvoidance * 2 * vegetation[cell]);
+    cost += stepM * cellMoveMultiplier(terrain, cell, grade, params, corridor);
   }
   return cost;
 }
@@ -715,6 +995,14 @@ const LEG_HEADINGS = Array.from({ length: 32 }, (_, index) => {
 const LEG_SEARCH_BUDGET = 25000;
 /** Greedier goal estimate: a little optimality traded for a bounded search. */
 const LEG_HEURISTIC_WEIGHT = 1.3;
+/**
+ * On a close map, switchbacks that cost more than this many times the grid
+ * path are no gain: a leg longer than the climb only overshoots it and comes
+ * back as a spike, or across its own line.
+ */
+const CLOSE_LEG_COST_LIMIT = 2.5;
+/** Switchbacks within that limit turn up early in the search; the rest of the budget only confirms there are none. */
+const CLOSE_LEG_SEARCH_BUDGET = 5000;
 
 /**
  * Least-cost path from `start` to `finish` made only of straight legs at
@@ -722,7 +1010,7 @@ const LEG_HEURISTIC_WEIGHT = 1.3;
  * search climbs a slope in proper switchbacks: long legs at a comfortable
  * grade, turning only where a leg ends. The search stays within `margin`
  * cells of the stretch's bounding box. Returns the vertices after `start`,
- * or null when the finish cannot be reached.
+ * or null when the finish cannot be reached for less than `costLimit`.
  */
 function longLegPath(
   terrain: RoutingTerrain,
@@ -732,6 +1020,8 @@ function longLegPath(
   legCells: number,
   params: RoutingParams,
   capGrade: boolean,
+  corridor: Uint8Array | null = null,
+  costLimit = Infinity,
 ): CellPoint[] | null {
   const { width, height, cellWidthM, cellHeightM } = terrain;
   const metres = (a: CellPoint, b: CellPoint) => Math.hypot((b.x - a.x) * cellWidthM, (b.y - a.y) * cellHeightM);
@@ -743,12 +1033,15 @@ function longLegPath(
   best.set(key(start), 0);
   const closed = new Set<number>();
   const heap = new MinHeap();
-  heap.push(metres(start, finish) * LEG_HEURISTIC_WEIGHT, 0);
+  const cheapestM = corridor ? CORRIDOR_COST_FACTOR : 1;
+  const hWeight = cheapestM * LEG_HEURISTIC_WEIGHT;
+  heap.push(metres(start, finish) * hWeight, 0);
   // Price of one more turn, in metres of equivalent detour.
   const turnCost = legCells * Math.min(cellWidthM, cellHeightM) * 0.3;
+  const budget = Number.isFinite(costLimit) ? CLOSE_LEG_SEARCH_BUDGET : LEG_SEARCH_BUDGET;
   let expansions = 0;
   let reached = -1;
-  while (heap.size > 0 && expansions < LEG_SEARCH_BUDGET) {
+  while (heap.size > 0 && expansions < budget) {
     const node = heap.pop();
     if (node === nodes.length) continue;
     if (closed.has(node)) continue;
@@ -762,6 +1055,7 @@ function longLegPath(
     const push = (next: CellPoint, legCost: number) => {
       if (!Number.isFinite(legCost)) return;
       const total = costs[node] + legCost;
+      if (total + metres(next, finish) * cheapestM > costLimit) return;
       const nextKey = next === finish ? -1 : key(next);
       const known = best.get(nextKey);
       if (known !== undefined && costs[known] <= total) return;
@@ -770,11 +1064,11 @@ function longLegPath(
       parents.push(node);
       costs.push(total);
       best.set(nextKey, index);
-      heap.push(total + metres(next, finish) * LEG_HEURISTIC_WEIGHT, index);
+      heap.push(total + metres(next, finish) * hWeight, index);
     };
     // Close in on the finish once it is within reach of one leg.
     if (Math.hypot(finish.x - here.x, finish.y - here.y) <= legCells * 1.6) {
-      push(finish, legCostBetween(terrain, here, finish, params, capGrade));
+      push(finish, legCostBetween(terrain, here, finish, params, capGrade, corridor));
     }
     for (const [dx, dy] of LEG_HEADINGS) {
       // Longer legs are offered too; a small fixed cost per leg makes the
@@ -785,7 +1079,7 @@ function longLegPath(
         if (next.x < bounds.minX || next.y < bounds.minY || next.x > bounds.maxX || next.y > bounds.maxY) break;
         if (next.x < 0.5 || next.y < 0.5 || next.x > width - 0.5 || next.y > height - 0.5) break;
         if (closed.has(best.get(key(next)) ?? -2)) continue;
-        const legCost = legCostBetween(terrain, here, next, params, capGrade);
+        const legCost = legCostBetween(terrain, here, next, params, capGrade, corridor);
         if (!Number.isFinite(legCost)) break;
         push(next, legCost + turnCost);
       }
@@ -829,6 +1123,7 @@ function buildSwitchbacks(
   kept: readonly number[],
   params: RoutingParams,
   anchors: ReadonlySet<number>,
+  corridor: Uint8Array | null = null,
 ): CellPoint[] {
   const { width, cellWidthM, cellHeightM } = terrain;
   const cellM = Math.min(cellWidthM, cellHeightM);
@@ -840,6 +1135,7 @@ function buildSwitchbacks(
     return { x: x + 0.5, y: (cell - x) / width + 0.5 };
   };
   const hardSteps = hardStepPrefix(terrain, runCells, params);
+  const gridCost = cellM < CLOSE_MAP_CELL_M ? pathCostPrefix(terrain, runCells, params, corridor) : null;
   const result: CellPoint[] = [toPoint(kept[0])];
   let corner = 0;
   while (corner < kept.length - 1) {
@@ -871,10 +1167,11 @@ function buildSwitchbacks(
     const capGrade = hardSteps[kept[end]] === hardSteps[kept[corner]];
     // Rough faces may not fit legs of the full minimum length; shorter legs
     // are still far better than the grid zigzag.
+    const costLimit = gridCost ? (gridCost[kept[end]] - gridCost[kept[corner]]) * CLOSE_LEG_COST_LIMIT : Infinity;
     let legs: CellPoint[] | null = null;
     for (const share of [1, 0.6, 0.35]) {
       const legCells = Math.max(MIN_LEG_CELLS, minLegCells * share);
-      legs = longLegPath(terrain, start, finish, bounds, legCells, params, capGrade);
+      legs = longLegPath(terrain, start, finish, bounds, legCells, params, capGrade, corridor, costLimit);
       if (legs || legCells === MIN_LEG_CELLS) break;
     }
     if (legs) {
@@ -900,15 +1197,16 @@ function pullStraightLegs(
   runCells: readonly number[],
   params: RoutingParams,
   anchors: ReadonlySet<number>,
+  corridor: Uint8Array | null = null,
 ): number[] {
   const count = runCells.length;
   if (count <= 2) return runCells.map((_, index) => index);
-  const prefix = pathCostPrefix(terrain, runCells, params);
+  const prefix = pathCostPrefix(terrain, runCells, params, corridor);
   const hardSteps = hardStepPrefix(terrain, runCells, params);
   const slack = Math.min(terrain.cellWidthM, terrain.cellHeightM) * 0.5;
   const legFits = (from: number, to: number): boolean => {
     const capGrade = hardSteps[to] === hardSteps[from];
-    const cost = straightLegCost(terrain, runCells[from], runCells[to], params, capGrade);
+    const cost = straightLegCost(terrain, runCells[from], runCells[to], params, capGrade, corridor);
     return cost <= (prefix[to] - prefix[from]) * (1 + params.straightenTolerance) + slack;
   };
   const kept = [0];
@@ -946,12 +1244,24 @@ function pullStraightLegs(
 }
 
 /**
- * Round each corner with a short curve. The curve radius is fixed in map
- * terms and capped at a third of the shorter neighbouring leg, so long legs
- * stay straight and hairpins keep their place.
+ * Round each corner with a smooth quadratic arc. Uses a generous radius on
+ * moderate bends while tightening on steep hairpins so rounded curves never
+ * shortcut uphill past the hard grade limit.
  */
-function filletCorners(points: readonly { x: number; y: number }[], radius: number): { x: number; y: number }[] {
+function filletCorners(
+  points: readonly { x: number; y: number }[],
+  radius: number,
+  terrain?: RoutingTerrain,
+  hardGrade?: number,
+): { x: number; y: number }[] {
   if (points.length <= 2) return points.slice();
+  const sampleZ = (x: number, y: number): number => {
+    if (!terrain) return 0;
+    const gx = Math.max(0, Math.min(terrain.width - 1, Math.floor(x)));
+    const gy = Math.max(0, Math.min(terrain.height - 1, Math.floor(y)));
+    return terrain.elevation[gy * terrain.width + gx];
+  };
+  const cellM = terrain ? (terrain.cellWidthM + terrain.cellHeightM) * 0.5 : 1;
   const result = [points[0]];
   for (let index = 1; index < points.length - 1; index++) {
     const previous = points[index - 1];
@@ -959,7 +1269,24 @@ function filletCorners(points: readonly { x: number; y: number }[], radius: numb
     const next = points[index + 1];
     const inLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
     const outLength = Math.hypot(next.x - corner.x, next.y - corner.y);
-    const cut = Math.min(radius, inLength / 3, outLength / 3);
+    const rawTurn = Math.abs(
+      Math.atan2(next.y - corner.y, next.x - corner.x) - Math.atan2(corner.y - previous.y, corner.x - previous.x),
+    );
+    const turn = Math.min(rawTurn, Math.PI * 2 - rawTurn);
+    const maxCut = turn > (115 * Math.PI) / 180
+      ? Math.min(4.5, inLength / 3, outLength / 3)
+      : Math.min(radius, inLength * 0.42, outLength * 0.42);
+    let cut = maxCut;
+    if (terrain && hardGrade && cut > 4.5) {
+      const sx = corner.x + (previous.x - corner.x) * (cut / inLength);
+      const sy = corner.y + (previous.y - corner.y) * (cut / inLength);
+      const ex = corner.x + (next.x - corner.x) * (cut / outLength);
+      const ey = corner.y + (next.y - corner.y) * (cut / outLength);
+      const spanM = Math.hypot(ex - sx, ey - sy) * cellM;
+      if (spanM > 1e-3 && Math.abs(sampleZ(ex, ey) - sampleZ(sx, sy)) / spanM > hardGrade * 0.96) {
+        cut = Math.min(4.5, inLength / 3, outLength / 3);
+      }
+    }
     if (cut <= 1e-6) {
       result.push(corner);
       continue;
@@ -989,7 +1316,7 @@ function filletCorners(points: readonly { x: number; y: number }[], radius: numb
 }
 
 /** Share of the maximum grade above which a stretch counts as a climb. */
-const CLIMB_GRADE_SHARE = 0.55;
+const CLIMB_GRADE_SHARE = 0.85;
 /** Stretches shorter than this many cells join their neighbour. */
 const MIN_STRETCH_CELLS = 12;
 
@@ -1035,13 +1362,27 @@ function classifyStretches(
   return stretches;
 }
 
-/** Douglas-Peucker in cell units: keeps the shape within `tolerance` cells. */
-function simplifyCells(points: readonly CellPoint[], tolerance: number): CellPoint[] {
+/** Douglas-Peucker in cell units: keeps the shape within `tolerance` cells and preserves `pinned` indices. */
+function simplifyCells(
+  points: readonly CellPoint[],
+  tolerance: number,
+  pinned?: ReadonlySet<number>,
+): CellPoint[] {
   if (points.length <= 2) return points.slice();
   const keep = new Uint8Array(points.length);
   keep[0] = 1;
   keep[points.length - 1] = 1;
-  const stack: [number, number][] = [[0, points.length - 1]];
+  const cuts = [0];
+  if (pinned && pinned.size > 0) {
+    const sorted = [...pinned].filter((i) => i > 0 && i < points.length - 1).sort((a, b) => a - b);
+    for (const index of sorted) {
+      keep[index] = 1;
+      cuts.push(index);
+    }
+  }
+  cuts.push(points.length - 1);
+  const stack: [number, number][] = [];
+  for (let c = 0; c + 1 < cuts.length; c++) stack.push([cuts[c], cuts[c + 1]]);
   while (stack.length > 0) {
     const [first, last] = stack.pop()!;
     const a = points[first];
@@ -1068,8 +1409,23 @@ function simplifyCells(points: readonly CellPoint[], tolerance: number): CellPoi
   return points.filter((_, index) => keep[index] === 1);
 }
 
-/** Chaikin corner cutting; the end points stay put. */
-function chaikinCells(points: CellPoint[], passes: number): CellPoint[] {
+/** Chaikin corner cutting; end points and any `fixed` waypoint corners stay put. */
+function chaikinCells(points: CellPoint[], passes: number, fixed?: ReadonlySet<string>): CellPoint[] {
+  if (fixed && fixed.size > 0 && points.length > 2) {
+    const cuts = [0];
+    for (let i = 1; i < points.length - 1; i++) {
+      if (fixed.has(`${points[i].x},${points[i].y}`)) cuts.push(i);
+    }
+    if (cuts.length > 1) {
+      cuts.push(points.length - 1);
+      const stitched: CellPoint[] = [];
+      for (let c = 0; c + 1 < cuts.length; c++) {
+        const sub = chaikinCells(points.slice(cuts[c], cuts[c + 1] + 1), passes);
+        for (let i = stitched.length > 0 ? 1 : 0; i < sub.length; i++) stitched.push(sub[i]);
+      }
+      return stitched;
+    }
+  }
   let current = points;
   for (let pass = 0; pass < passes && current.length > 2; pass++) {
     const next: CellPoint[] = [current[0]];
@@ -1098,6 +1454,7 @@ function dropShortLegs(
   corners: CellPoint[],
   params: RoutingParams,
   fixed: ReadonlySet<string>,
+  corridor: Uint8Array | null = null,
 ): CellPoint[] {
   const minLegCells = Math.max(MIN_LEG_CELLS, params.minLegM / Math.min(terrain.cellWidthM, terrain.cellHeightM));
   const points = corners.slice();
@@ -1110,8 +1467,9 @@ function dropShortLegs(
       const next = points[index + 1];
       if (fixed.has(`${corner.x},${corner.y}`)) continue;
       if (length(previous, corner) >= minLegCells && length(corner, next) >= minLegCells) continue;
-      const current = legCostBetween(terrain, previous, corner, params) + legCostBetween(terrain, corner, next, params);
-      const merged = legCostBetween(terrain, previous, next, params, true);
+      const current = legCostBetween(terrain, previous, corner, params, false, corridor) +
+        legCostBetween(terrain, corner, next, params, false, corridor);
+      const merged = legCostBetween(terrain, previous, next, params, true, corridor);
       if (merged <= current * (1 + params.straightenTolerance + SHAPE_COST_ALLOWANCE)) {
         points.splice(index, 1);
         index--;
@@ -1193,6 +1551,93 @@ function cutThroughHairpinStacks(
 }
 
 /**
+ * Remove local fishhooks, spear-tip spikes and acute backtrack loops from a
+ * land polyline. Shortcuts are only taken when they stay on dry land, respect
+ * the hard grade cap, do not skip user waypoints (`fixed`), and cost no more
+ * than 1.35× the looped stretch they replace—preserving genuine mountain
+ * switchbacks and obstacle detours while erasing backtrack hooks.
+ */
+function removeBacktrackLoops(
+  terrain: RoutingTerrain,
+  corners: readonly CellPoint[],
+  params: RoutingParams,
+  fixed: ReadonlySet<string>,
+  corridor: Uint8Array | null = null,
+  maxWindow = 7,
+  anchorPoints: readonly CellPoint[] = [],
+): CellPoint[] {
+  const points = corners.slice();
+  const isFixed = (point: CellPoint) => {
+    if (fixed.has(`${point.x},${point.y}`)) return true;
+    for (const anchor of anchorPoints) {
+      if (Math.hypot(point.x - anchor.x, point.y - anchor.y) < 2) return true;
+    }
+    return false;
+  };
+  for (let pass = 0; pass < 6; pass++) {
+    let removed = false;
+    for (let i = 0; i + 2 < points.length; i++) {
+      const maxJ = Math.min(points.length - 1, i + maxWindow);
+      let arcLen = Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+      let cutTo = -1;
+      for (let j = i + 2; j <= maxJ; j++) {
+        if (isFixed(points[j - 1])) break;
+        arcLen += Math.hypot(points[j].x - points[j - 1].x, points[j].y - points[j - 1].y);
+        const directLen = Math.hypot(points[j].x - points[i].x, points[j].y - points[i].y);
+        let isBacktrack = directLen < 12 && arcLen > Math.max(directLen * 1.55, directLen + 3);
+        if (!isBacktrack && j === i + 2) {
+          // Single sharp reversal (> 105 deg) with at least one short leg (< 10 cells).
+          const a = points[i];
+          const b = points[i + 1];
+          const c = points[i + 2];
+          const l1 = Math.hypot(b.x - a.x, b.y - a.y);
+          const l2 = Math.hypot(c.x - b.x, c.y - b.y);
+          if (Math.min(l1, l2) < 10 && l1 > 1e-6 && l2 > 1e-6) {
+            let turn = Math.abs(Math.atan2(c.y - b.y, c.x - b.x) - Math.atan2(b.y - a.y, b.x - a.x));
+            turn = Math.min(turn, Math.PI * 2 - turn);
+            if (turn > (105 * Math.PI) / 180) isBacktrack = true;
+          }
+        }
+        if (!isBacktrack) continue;
+        const directCost = legCostBetween(terrain, points[i], points[j], params, true, corridor);
+        if (!Number.isFinite(directCost)) continue;
+        let loopCost = 0;
+        for (let k = i; k < j; k++) {
+          loopCost += legCostBetween(terrain, points[k], points[k + 1], params, false, corridor);
+        }
+        if (directCost <= loopCost * 1.35) cutTo = j;
+      }
+      if (cutTo > i + 1) {
+        points.splice(i + 1, cutTo - i - 1);
+        removed = true;
+        break;
+      }
+    }
+    if (!removed) break;
+  }
+  return points;
+}
+
+/** Where a line crosses itself, drop the loop between: the road goes on from the crossing. Loops through `isFixed` points stay. */
+function cutOwnCrossings(line: readonly CellPoint[], isFixed: (point: CellPoint) => boolean): CellPoint[] {
+  const points = line.slice();
+  for (let i = 0; i + 3 < points.length; i++) {
+    for (let j = points.length - 2; j > i + 1; j--) {
+      const [a, b, c, d] = [points[i], points[i + 1], points[j], points[j + 1]];
+      const turn = (b.x - a.x) * (d.y - c.y) - (b.y - a.y) * (d.x - c.x);
+      if (Math.abs(turn) < 1e-9) continue;
+      const along = ((c.x - a.x) * (d.y - c.y) - (c.y - a.y) * (d.x - c.x)) / turn;
+      const across = ((c.x - a.x) * (b.y - a.y) - (c.y - a.y) * (b.x - a.x)) / turn;
+      if (along <= 0 || along >= 1 || across <= 0 || across >= 1) continue;
+      if (points.slice(i + 1, j + 1).some(isFixed)) continue;
+      points.splice(i + 1, j - i, { x: a.x + (b.x - a.x) * along, y: a.y + (b.y - a.y) * along });
+      break;
+    }
+  }
+  return points;
+}
+
+/**
  * Shape a land run for drawing. Normal stretches keep the routed line,
  * lightly simplified and smoothed into natural curves. Climbs are pulled
  * into long straight legs and switchbacks with rounded hairpins; where the
@@ -1203,35 +1648,102 @@ function shapeLandRun(
   runCells: readonly number[],
   params: RoutingParams,
   anchors: ReadonlySet<number>,
+  corridor: Uint8Array | null = null,
 ): CellPoint[] {
   const { width } = terrain;
   const toPoint = (cell: number): CellPoint => {
     const x = cell % width;
     return { x: x + 0.5, y: (cell - x) / width + 0.5 };
   };
+  const anchorPoints = [...anchors].map((index) => toPoint(runCells[index]));
+  const allFixed = new Set(anchorPoints.map((point) => `${point.x},${point.y}`));
   const result: CellPoint[] = [];
   for (const stretch of classifyStretches(terrain, runCells, params)) {
     const cells = runCells.slice(stretch.start, stretch.end + 1);
+    const stretchAnchors = new Set<number>();
+    for (const anchor of anchors) {
+      if (anchor > stretch.start && anchor < stretch.end) stretchAnchors.add(anchor - stretch.start);
+    }
     let shaped: CellPoint[];
     if (stretch.climb && cells.length > 2) {
-      const stretchAnchors = new Set<number>();
-      for (const anchor of anchors) {
-        if (anchor > stretch.start && anchor < stretch.end) stretchAnchors.add(anchor - stretch.start);
-      }
-      const kept = pullStraightLegs(terrain, cells, params, stretchAnchors);
-      const corners = buildSwitchbacks(terrain, cells, kept, params, stretchAnchors);
+      const kept = pullStraightLegs(terrain, cells, params, stretchAnchors, corridor);
+      const corners = buildSwitchbacks(terrain, cells, kept, params, stretchAnchors, corridor);
       const fixed = new Set([...stretchAnchors].map((index) => {
         const point = toPoint(cells[index]);
         return `${point.x},${point.y}`;
       }));
-      const cleaned = cutThroughHairpinStacks(terrain, dropShortLegs(terrain, corners, params, fixed), params, fixed);
-      shaped = filletCorners(cleaned, 4.5);
+      const cleaned = removeBacktrackLoops(
+        terrain,
+        cutThroughHairpinStacks(terrain, dropShortLegs(terrain, corners, params, fixed, corridor), params, fixed),
+        params,
+        fixed,
+        corridor,
+        7,
+        anchorPoints,
+      );
+      shaped = filletCorners(cleaned, 9.5, terrain, params.maxGrade * HARD_GRADE_RATIO);
     } else {
-      shaped = chaikinCells(simplifyCells(cells.map(toPoint), 1.35), 3);
+      const simplified = removeBacktrackLoops(
+        terrain,
+        simplifyCells(cells.map(toPoint), 1.35, stretchAnchors),
+        params,
+        allFixed,
+        corridor,
+        7,
+        anchorPoints,
+      );
+      shaped = chaikinCells(simplified, 3, allFixed);
     }
     for (let index = result.length > 0 ? 1 : 0; index < shaped.length; index++) result.push(shaped[index]);
   }
-  return result;
+  const isCornerFixed = (cur: CellPoint) =>
+    allFixed.has(`${cur.x},${cur.y}`) || anchorPoints.some((a) => Math.hypot(cur.x - a.x, cur.y - a.y) < 2);
+  const unlooped = removeBacktrackLoops(terrain, result, params, allFixed, corridor, 12, anchorPoints);
+  const pruned = Math.min(terrain.cellWidthM, terrain.cellHeightM) < CLOSE_MAP_CELL_M
+    ? cutOwnCrossings(unlooped, isCornerFixed) : unlooped;
+  const cornerTurn = (prev: CellPoint, cur: CellPoint, next: CellPoint): number => {
+    const l1 = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+    const l2 = Math.hypot(next.x - cur.x, next.y - cur.y);
+    if (l1 <= 1e-6 || l2 <= 1e-6) return 0;
+    const raw = Math.abs(Math.atan2(next.y - cur.y, next.x - cur.x) - Math.atan2(cur.y - prev.y, cur.x - prev.x));
+    return Math.min(raw, Math.PI * 2 - raw);
+  };
+  // Backtrack pruning or climb/flat stretch seams can leave sharp angular knees:
+  // re-fillet any abrupt non-fixed corner (> 48 deg) so curves stay smooth.
+  const sharpThreshold = (48 * Math.PI) / 180;
+  let needsRounding = false;
+  for (let i = 1; i < pruned.length - 1; i++) {
+    if (!isCornerFixed(pruned[i]) && cornerTurn(pruned[i - 1], pruned[i], pruned[i + 1]) > sharpThreshold) {
+      needsRounding = true;
+      break;
+    }
+  }
+  if (!needsRounding) return pruned;
+  const rounded: CellPoint[] = [pruned[0]];
+  for (let i = 1; i < pruned.length - 1; i++) {
+    const prev = pruned[i - 1];
+    const cur = pruned[i];
+    const next = pruned[i + 1];
+    const turn = cornerTurn(prev, cur, next);
+    if (!isCornerFixed(cur) && turn > sharpThreshold) {
+      const l1 = Math.hypot(cur.x - prev.x, cur.y - prev.y);
+      const l2 = Math.hypot(next.x - cur.x, next.y - cur.y);
+      const cut = Math.min(9, l1 * 0.42, l2 * 0.42);
+      const start = { x: cur.x + ((prev.x - cur.x) * cut) / l1, y: cur.y + ((prev.y - cur.y) * cut) / l1 };
+      const end = { x: cur.x + ((next.x - cur.x) * cut) / l2, y: cur.y + ((next.y - cur.y) * cut) / l2 };
+      for (let step = 0; step <= 4; step++) {
+        const t = step / 4;
+        const a = (1 - t) * (1 - t);
+        const b = 2 * (1 - t) * t;
+        const c = t * t;
+        rounded.push({ x: a * start.x + b * cur.x + c * end.x, y: a * start.y + b * cur.y + c * end.y });
+      }
+    } else {
+      rounded.push(cur);
+    }
+  }
+  if (pruned.length > 1) rounded.push(pruned[pruned.length - 1]);
+  return rounded;
 }
 
 /** Window used for reported grades, so single-cell DEM noise is not reported. */
@@ -1293,6 +1805,463 @@ function measureRoad(
 }
 
 /**
+ * Traces straight grid cells from `start` to `goal` while inserting any
+ * corner-adjacent water cell crossed on a diagonal step so thin 1-cell
+ * diagonal rivers are never silently hopped over.
+ */
+function traceCrossingSpan(terrain: RoutingTerrain, start: number, goal: number): number[] | null {
+  const { width, water } = terrain;
+  const raw = straightCells(terrain, start, goal);
+  if (raw.length === 0) return null;
+  const out: number[] = [raw[0]];
+  if (water[raw[0]] === WATER_BLOCKED) return null;
+  for (let i = 1; i < raw.length; i++) {
+    const prev = raw[i - 1];
+    const next = raw[i];
+    if (water[next] === WATER_BLOCKED) return null;
+    const px = prev % width;
+    const py = (prev - px) / width;
+    const nx = next % width;
+    const ny = (next - nx) / width;
+    if (px !== nx && py !== ny) {
+      const c1 = py * width + nx;
+      const c2 = ny * width + px;
+      if (water[c1] === WATER_BLOCKED || water[c2] === WATER_BLOCKED) return null;
+      if (water[prev] === WATER_LAND && water[next] === WATER_LAND) {
+        if (water[c1] === WATER_RIVER) out.push(c1);
+        else if (water[c2] === WATER_RIVER) out.push(c2);
+      }
+    }
+    out.push(next);
+  }
+  return out;
+}
+
+function cellAngleBetween(terrain: RoutingTerrain, a: number, b: number, c: number): number {
+  const { width, cellWidthM, cellHeightM } = terrain;
+  const ax = a % width;
+  const ay = (a - ax) / width;
+  const bx = b % width;
+  const by = (b - bx) / width;
+  const cx = c % width;
+  const cy = (c - cx) / width;
+  const ux = (bx - ax) * cellWidthM;
+  const uy = (by - ay) * cellHeightM;
+  const vx = (cx - bx) * cellWidthM;
+  const vy = (cy - by) * cellHeightM;
+  const lu = Math.hypot(ux, uy);
+  const lv = Math.hypot(vx, vy);
+  if (lu < 1e-6 || lv < 1e-6) return 0;
+  return Math.acos(Math.max(-1, Math.min(1, (ux * vx + uy * vy) / (lu * lv))));
+}
+
+function cellDistM(terrain: RoutingTerrain, a: number, b: number): number {
+  const { width, cellWidthM, cellHeightM } = terrain;
+  const ax = a % width;
+  const bx = b % width;
+  return Math.hypot((bx - ax) * cellWidthM, ((b - bx) / width - (a - ax) / width) * cellHeightM);
+}
+
+/** Walks `dir` (-1 or +1) along `cells` until at least `targetDistCells` away, stopping at anchors or water. */
+function walkLandRef(
+  terrain: RoutingTerrain,
+  cells: readonly number[],
+  startIdx: number,
+  dir: -1 | 1,
+  targetDistCells: number,
+  anchors: ReadonlySet<number>,
+): number {
+  const { width, water } = terrain;
+  const sx = cells[startIdx] % width;
+  const sy = (cells[startIdx] - sx) / width;
+  let idx = startIdx;
+  while (idx + dir >= 0 && idx + dir < cells.length) {
+    if (idx !== startIdx && anchors.has(idx)) break;
+    const next = idx + dir;
+    if (water[cells[next]] !== WATER_LAND) break;
+    idx = next;
+    const nx = cells[idx] % width;
+    const ny = (cells[idx] - nx) / width;
+    if (Math.hypot(nx - sx, ny - sy) >= targetDistCells) break;
+  }
+  return idx;
+}
+
+/**
+ * Straightens sharp Z-jags and V-spikes at river crossings by replacing a short
+ * bank-to-bank detour with a clean straight crossing whenever the cut stays off
+ * ocean, crosses one river channel within the bridge span limit, respects grade
+ * caps, and preserves every user waypoint anchor.
+ */
+function straightenCrossingKinks(
+  terrain: RoutingTerrain,
+  inputCells: readonly number[],
+  params: RoutingParams,
+  inputAnchors: ReadonlySet<number>,
+): { cells: number[]; anchors: Set<number> } {
+  const { water, elevation, cellWidthM, cellHeightM } = terrain;
+  const cellMinM = Math.min(cellWidthM, cellHeightM);
+  const hardGrade = params.maxGrade * HARD_GRADE_RATIO;
+  const cells = inputCells.slice();
+  const anchors = new Set(inputAnchors);
+  const kinkRad = (55 * Math.PI) / 180;
+
+  for (let pass = 0; pass < 3; pass++) {
+    let changed = false;
+    let index = 0;
+    while (index < cells.length) {
+      if (water[cells[index]] !== WATER_RIVER) {
+        index++;
+        continue;
+      }
+      const waterStart = index;
+      let waterEnd = index;
+      while (waterEnd + 1 < cells.length && water[cells[waterEnd + 1]] === WATER_RIVER) waterEnd++;
+      index = waterEnd + 1;
+
+      const bankIn = waterStart - 1;
+      const bankOut = waterEnd + 1;
+      if (bankIn < 0 || bankOut >= cells.length) continue;
+      if (water[cells[bankIn]] !== WATER_LAND || water[cells[bankOut]] !== WATER_LAND) continue;
+
+      const inRef = anchors.has(bankIn) ? bankIn : walkLandRef(terrain, cells, bankIn, -1, 4.5, anchors);
+      const outRef = anchors.has(bankOut) ? bankOut : walkLandRef(terrain, cells, bankOut, 1, 4.5, anchors);
+
+      const entryAngle = inRef < bankIn ? cellAngleBetween(terrain, cells[inRef], cells[bankIn], cells[bankOut]) : 0;
+      const exitAngle = outRef > bankOut ? cellAngleBetween(terrain, cells[bankIn], cells[bankOut], cells[outRef]) : 0;
+      const oldWorst = Math.max(entryAngle, exitAngle);
+      if (oldWorst < kinkRad) continue;
+
+      // Search bounds around the crossing (~8 cells of land on each side, inclusive of any town anchor).
+      const minA = walkLandRef(terrain, cells, bankIn, -1, 8, anchors);
+      const maxB = walkLandRef(terrain, cells, bankOut, 1, 8, anchors);
+
+      const oldSpanM = cellDistM(terrain, cells[bankIn], cells[bankOut]);
+      const oldWaterCells = waterEnd - waterStart + 1;
+      const oldBridgeGrade = Math.abs(elevation[cells[bankOut]] - elevation[cells[bankIn]]) / Math.max(1e-6, oldSpanM);
+      // Allow an existing crossing to tilt slightly oblique (~35-45 deg) to
+      // eliminate a sharp Z-kink, while still bounding water cells tightly so
+      // it never turns into a bridge running along a wider river.
+      const maxAllowedSpanM = Math.min(
+        Math.max(params.maxBridgeM * 1.35, oldSpanM * 1.65),
+        oldSpanM * 2.1 + cellMinM * 2.5,
+      );
+
+      let best: { aIdx: number; bIdx: number; span: number[]; score: number } | null = null;
+      for (let aIdx = bankIn; aIdx >= minA; aIdx--) {
+        for (let bIdx = bankOut; bIdx <= maxB; bIdx++) {
+          if (aIdx === bankIn && bIdx === bankOut) continue;
+          let skipsAnchor = false;
+          for (let k = aIdx + 1; k < bIdx; k++) {
+            if (anchors.has(k)) { skipsAnchor = true; break; }
+          }
+          if (skipsAnchor) continue;
+
+          const span = traceCrossingSpan(terrain, cells[aIdx], cells[bIdx]);
+          if (!span || span.length < 2) continue;
+          if (water[span[0]] !== WATER_LAND || water[span[span.length - 1]] !== WATER_LAND) continue;
+
+          // Locate first and last river cell in candidate span. Allow a tiny 1-cell
+          // land spit inside a braided/diagonal confluence, but reject crossing two distinct rivers.
+          let firstW = -1;
+          let lastW = -1;
+          let maxDryGap = 0;
+          let dryGap = 0;
+          for (let s = 0; s < span.length; s++) {
+            if (water[span[s]] === WATER_RIVER) {
+              if (firstW < 0) firstW = s;
+              else if (dryGap > maxDryGap) maxDryGap = dryGap;
+              lastW = s;
+              dryGap = 0;
+            } else if (firstW >= 0) {
+              dryGap++;
+            }
+          }
+          if (maxDryGap > 1) continue;
+
+          let newSpanM = 0;
+          if (firstW >= 0) {
+            const bIn = firstW - 1;
+            const bOut = lastW + 1;
+            if (bIn < 0 || bOut >= span.length) continue;
+            const newWaterCells = lastW - firstW + 1;
+            newSpanM = cellDistM(terrain, span[bIn], span[bOut]);
+            if (newSpanM > maxAllowedSpanM) continue;
+            if (newWaterCells > oldWaterCells + 4) continue;
+            const bGrade = Math.abs(elevation[span[bOut]] - elevation[span[bIn]]) / Math.max(1e-6, newSpanM);
+            if (bGrade > Math.max(hardGrade, oldBridgeGrade * 1.25)) continue;
+          }
+
+          // Compute old arc length & steepest old land grade on [aIdx..bIdx].
+          let oldArcM = 0;
+          let oldMaxLandGrade = hardGrade;
+          for (let k = aIdx; k < bIdx; k++) {
+            const d = cellDistM(terrain, cells[k], cells[k + 1]);
+            oldArcM += d;
+            if (water[cells[k]] === WATER_LAND && water[cells[k + 1]] === WATER_LAND && d > 0) {
+              oldMaxLandGrade = Math.max(oldMaxLandGrade, Math.abs(elevation[cells[k + 1]] - elevation[cells[k]]) / d);
+            }
+          }
+          const spanLenM = cellDistM(terrain, cells[aIdx], cells[bIdx]);
+          if (spanLenM > oldArcM + cellMinM * 1.5) continue;
+
+          // Check 2-step land grade along candidate span (outside the bridge).
+          let steep = false;
+          const gradeCap = Math.max(hardGrade, oldMaxLandGrade * 1.2);
+          for (let s = 0; s + 1 < span.length; s++) {
+            if (firstW >= 0 && s >= firstW - 1 && s <= lastW) continue;
+            const s2 = Math.min(span.length - 1, s + 2);
+            if (water[span[s]] !== WATER_LAND || water[span[s2]] !== WATER_LAND) continue;
+            const d = cellDistM(terrain, span[s], span[s2]);
+            if (d > 0 && Math.abs(elevation[span[s2]] - elevation[span[s]]) / d > gradeCap) {
+              steep = true;
+              break;
+            }
+          }
+          if (steep) continue;
+
+          // Measure resulting entry/exit turn angles against surrounding land (never across a town anchor).
+          const beforeA = anchors.has(aIdx) ? aIdx : walkLandRef(terrain, cells, aIdx, -1, 4.5, anchors);
+          const afterB = anchors.has(bIdx) ? bIdx : walkLandRef(terrain, cells, bIdx, 1, 4.5, anchors);
+          const newEntry = beforeA < aIdx ? cellAngleBetween(terrain, cells[beforeA], cells[aIdx], cells[bIdx]) : 0;
+          const newExit = afterB > bIdx ? cellAngleBetween(terrain, cells[aIdx], cells[bIdx], cells[afterB]) : 0;
+          const newWorst = Math.max(newEntry, newExit);
+          if (newWorst > oldWorst - (12 * Math.PI) / 180) continue;
+
+          const score = newWorst * 5 + (newSpanM / Math.max(1, cellMinM)) * 0.2 + (spanLenM / Math.max(1, oldArcM)) * 0.4;
+          if (!best || score < best.score) {
+            best = { aIdx, bIdx, span, score };
+          }
+        }
+      }
+
+      if (best) {
+        const delta = best.span.length - (best.bIdx - best.aIdx + 1);
+        cells.splice(best.aIdx, best.bIdx - best.aIdx + 1, ...best.span);
+        const updatedAnchors = new Set<number>();
+        for (const a of anchors) {
+          if (a <= best.aIdx) updatedAnchors.add(a);
+          else if (a >= best.bIdx) updatedAnchors.add(a + delta);
+        }
+        anchors.clear();
+        for (const a of updatedAnchors) anchors.add(a);
+        index = best.aIdx + best.span.length;
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return { cells, anchors };
+}
+
+/** Closer than this to an existing road, in routing cells, a road runs on that road. */
+const CORRIDOR_SNAP_CELLS = 2.4;
+/** A shared stretch may be this much longer than the loop it replaces, plus a few cells. */
+const SHARED_STRETCH_SHARE = 1.35;
+const SHARED_STRETCH_SLACK_CELLS = 12;
+/** Roads that touch for less than this, in cells, only cross. */
+const CROSSING_CELLS = 10;
+/** Length over which a road eases onto and off a shared stretch. */
+const JOIN_CELLS = 7;
+
+/**
+ * Pulls points that routed along an existing corridor onto the exact corridor
+ * polyline so shared stretches render as one clean road instead of a ghost
+ * double line separated by 1-2 routing cells.
+ */
+function snapPointsToCorridors(
+  terrain: RoutingTerrain,
+  points: MapPoint[],
+  bridges: readonly RouteCrossing[],
+  corridorPaths: readonly (readonly MapPoint[])[] | undefined,
+): void {
+  if (!corridorPaths || corridorPaths.length === 0 || points.length < 3) return;
+  const { width, height } = terrain;
+  const snapRadiusCells = CORRIDOR_SNAP_CELLS;
+  const onBridge = (index: number) => bridges.some((b) => index >= b.from && index <= b.to);
+  for (let i = 1; i < points.length - 1; i++) {
+    if (onBridge(i)) continue;
+    const p = points[i];
+    let bestDist = snapRadiusCells;
+    let bestU = p.u;
+    let bestV = p.v;
+    for (const path of corridorPaths) {
+      for (let k = 1; k < path.length; k++) {
+        const a = path[k - 1];
+        const b = path[k];
+        const dx = (b.u - a.u) * width;
+        const dy = (b.v - a.v) * height;
+        const len2 = dx * dx + dy * dy;
+        const t = len2 > 1e-9
+          ? Math.max(0, Math.min(1, (((p.u - a.u) * width) * dx + ((p.v - a.v) * height) * dy) / len2))
+          : 0;
+        const qu = a.u + (b.u - a.u) * t;
+        const qv = a.v + (b.v - a.v) * t;
+        const d = Math.hypot((p.u - qu) * width, (p.v - qv) * height);
+        if (d < bestDist) {
+          bestDist = d;
+          bestU = qu;
+          bestV = qv;
+        }
+      }
+    }
+    if (bestDist < snapRadiusCells) {
+      points[i] = { u: bestU, v: bestV };
+    }
+  }
+}
+
+/** An already-routed road that later roads may join. */
+export interface CorridorRoute {
+  points: readonly MapPoint[];
+  bridges?: readonly RouteCrossing[];
+}
+
+/**
+ * Lets a road share the line of an existing one wherever they run together.
+ * Two roads that leave a town together, part and meet again further on would
+ * draw as a double road, and so would two lines a few metres apart: from the
+ * first place where they touch to the last, the road takes over the existing
+ * line, bridges included. A loop stays when it passes one of the user's
+ * waypoints (`fixed`) or when the existing road is a long way round.
+ */
+export function shareCorridorLines(
+  terrain: Pick<RoutingTerrain, "width" | "height">,
+  route: { points: MapPoint[]; bridges: RouteCrossing[] },
+  corridors: readonly CorridorRoute[] | undefined,
+  fixed: readonly MapPoint[] = [],
+): { points: MapPoint[]; bridges: RouteCrossing[] } {
+  const { width, height } = terrain;
+  const cells = (a: MapPoint, b: MapPoint) => Math.hypot((b.u - a.u) * width, (b.v - a.v) * height);
+  /** Length along a line up to each of its points. */
+  const lengths = (points: readonly MapPoint[]) => {
+    const along = [0];
+    for (let i = 1; i < points.length; i++) along.push(along[i - 1] + cells(points[i - 1], points[i]));
+    return along;
+  };
+  let current = route;
+  for (const corridor of corridors ?? []) {
+    const line = corridor.points;
+    if (line.length < 2 || current.points.length < 2) continue;
+    const lineAlong = lengths(line);
+    const nearest = (p: MapPoint): { distance: number; along: number } => {
+      const best = { distance: Infinity, along: 0 };
+      for (let k = 1; k < line.length; k++) {
+        const a = line[k - 1];
+        const dx = (line[k].u - a.u) * width;
+        const dy = (line[k].v - a.v) * height;
+        const px = (p.u - a.u) * width;
+        const py = (p.v - a.v) * height;
+        const lengthSquared = dx * dx + dy * dy;
+        const t = lengthSquared > 0 ? Math.max(0, Math.min(1, (px * dx + py * dy) / lengthSquared)) : 0;
+        const distance = Math.hypot(px - dx * t, py - dy * t);
+        if (distance < best.distance) {
+          best.distance = distance;
+          best.along = lineAlong[k - 1] + (lineAlong[k] - lineAlong[k - 1]) * t;
+        }
+      }
+      return best;
+    };
+    // Straight legs carry few vertices, so walk the road about a cell at a time.
+    const { points, bridges } = current;
+    const samples: { point: MapPoint; segment: number; along: number }[] = [];
+    let walked = 0;
+    for (let i = 1; i < points.length; i++) {
+      const length = cells(points[i - 1], points[i]);
+      const steps = Math.max(1, Math.ceil(length));
+      for (let step = i === 1 ? 0 : 1; step <= steps; step++) {
+        const t = step / steps;
+        samples.push({
+          point: {
+            u: points[i - 1].u + (points[i].u - points[i - 1].u) * t,
+            v: points[i - 1].v + (points[i].v - points[i - 1].v) * t,
+          },
+          segment: i - 1,
+          along: walked + length * t,
+        });
+      }
+      walked += length;
+    }
+    const hits = samples.map(({ point }) => nearest(point));
+    const onBridge = (segment: number) => bridges.some(({ from, to }) => segment >= from && segment < to);
+    const touches = hits.map(({ distance }, i) => distance < CORRIDOR_SNAP_CELLS && !onBridge(samples[i].segment));
+    // The road keeps passing through the user's waypoints: a stretch ends at each.
+    const stops = new Set(fixed.map((waypoint) => {
+      let at = 0;
+      for (let i = 1; i < samples.length; i++) {
+        if (cells(samples[i].point, waypoint) < cells(samples[at].point, waypoint)) at = i;
+      }
+      return at;
+    }));
+    const stretches: { from: number; to: number }[] = [];
+    let open: { from: number; to: number } | null = null;
+    const close = () => {
+      if (open && samples[open.to].along - samples[open.from].along >= CROSSING_CELLS) stretches.push(open);
+      open = null;
+    };
+    for (let i = 0; i < samples.length; i++) {
+      if (touches[i]) {
+        if (open && i > open.to + 1) {
+          const own = samples[i].along - samples[open.to].along;
+          const shared = Math.abs(hits[i].along - hits[open.to].along);
+          if (shared > own * SHARED_STRETCH_SHARE + SHARED_STRETCH_SLACK_CELLS) close();
+        }
+        if (open) open.to = i;
+        else open = { from: i, to: i };
+      }
+      if (stops.has(i)) {
+        close();
+        if (touches[i]) open = { from: i, to: i };
+      }
+    }
+    close();
+    if (stretches.length === 0) continue;
+
+    const merged: MapPoint[] = [];
+    const mergedBridges: RouteCrossing[] = [];
+    const add = (point: MapPoint) => {
+      const previous = merged[merged.length - 1];
+      if (!previous || cells(previous, point) > 1e-6) merged.push({ u: point.u, v: point.v });
+      return merged.length - 1;
+    };
+    /** Copies the vertices `from`..`to` of a road, in either direction, with the bridges between them. */
+    const copy = (source: readonly MapPoint[], spans: readonly RouteCrossing[], from: number, to: number) => {
+      const placed = new Map<number, number>();
+      const step = to >= from ? 1 : -1;
+      for (let i = from; step > 0 ? i <= to : i >= to; i += step) placed.set(i, add(source[i]));
+      for (const span of spans) {
+        const a = placed.get(span.from);
+        const b = placed.get(span.to);
+        if (a !== undefined && b !== undefined && a !== b) mergedBridges.push({ ...span, from: Math.min(a, b), to: Math.max(a, b) });
+      }
+    };
+    let next = 0;
+    for (const { from, to } of stretches) {
+      copy(points, bridges, next, samples[from].segment);
+      add(samples[from].point);
+      // Ease on and off at a slant; at the road's own ends the lines simply meet.
+      let [a, b] = [hits[from].along, hits[to].along];
+      if (Math.abs(b - a) > JOIN_CELLS * 3) {
+        const onward = Math.sign(b - a);
+        if (from > 0) a += onward * JOIN_CELLS;
+        if (to < samples.length - 1) b -= onward * JOIN_CELLS;
+      }
+      const between = lineAlong.flatMap((along, i) => (along > Math.min(a, b) && along < Math.max(a, b) ? [i] : []));
+      if (between.length > 0) {
+        const [first, end] = [between[0], between[between.length - 1]];
+        if (a <= b) copy(line, corridor.bridges ?? [], first, end);
+        else copy(line, corridor.bridges ?? [], end, first);
+      }
+      add(samples[to].point);
+      next = samples[to].segment + 1;
+    }
+    copy(points, bridges, next, points.length - 1);
+    current = { points: merged, bridges: mergedBridges.sort((a, b) => a.from - b.from) };
+  }
+  return current;
+}
+
+/**
  * Turn a routing-grid cell path into a road with crossing spans and travel
  * statistics. Bridge spans stay straight; land runs are pulled into long
  * straight legs whose corners are rounded. `anchors` holds the indices of
@@ -1300,12 +2269,15 @@ function measureRoad(
  */
 export function finalizeRoute(
   terrain: RoutingTerrain,
-  cells: readonly number[],
+  rawCells: readonly number[],
   params: RoutingParams,
   blocked = false,
-  anchors: ReadonlySet<number> = new Set(),
+  rawAnchors: ReadonlySet<number> = new Set(),
+  corridor: Uint8Array | null = null,
+  corridorRoutes?: readonly CorridorRoute[],
 ): RoadRoute {
   const { water } = terrain;
+  const { cells, anchors } = straightenCrossingKinks(terrain, rawCells, params, rawAnchors);
   // Split into land runs and water spans. A span includes the bank cell on
   // each side so the bridge abuts the land run.
   interface Run { start: number; end: number; crossing: boolean; ford: boolean }
@@ -1334,10 +2306,8 @@ export function finalizeRoute(
     }
   }
 
-  const points: MapPoint[] = [];
-  const bridges: RouteCrossing[] = [];
-  let bridgeCount = 0;
-  let fordCount = 0;
+  let points: MapPoint[] = [];
+  let bridges: RouteCrossing[] = [];
   for (const run of runs) {
     if (run.crossing) {
       const from = cellCenter(terrain, cells[run.start]);
@@ -1346,8 +2316,6 @@ export function finalizeRoute(
       const fromIndex = points.length - 1;
       points.push(to);
       bridges.push({ from: fromIndex, to: points.length - 1, ford: run.ford });
-      if (run.ford) fordCount++;
-      else bridgeCount++;
       continue;
     }
     // Land runs share their end cells with the neighbouring spans.
@@ -1356,13 +2324,20 @@ export function finalizeRoute(
     for (const anchor of anchors) {
       if (anchor > run.start && anchor < run.end) runAnchors.add(anchor - run.start);
     }
-    const shaped = shapeLandRun(terrain, runCells, params, runAnchors);
+    const shaped = shapeLandRun(terrain, runCells, params, runAnchors, corridor);
     const skipFirst = points.length > 0 ? 1 : 0;
     for (let point = skipFirst; point < shaped.length; point++) {
       points.push({ u: shaped[point].x / terrain.width, v: shaped[point].y / terrain.height });
     }
   }
   if (points.length === 1) points.push({ ...points[0] });
+  roundBridgeApproaches(terrain, points, bridges);
+  snapPointsToCorridors(terrain, points, bridges, corridorRoutes?.map((route) => route.points));
+  ({ points, bridges } = shareCorridorLines(
+    terrain, { points, bridges }, corridorRoutes, [...anchors].map((anchor) => cellCenter(terrain, cells[anchor])),
+  ));
+  const fordCount = bridges.filter(({ ford }) => ford).length;
+  const bridgeCount = bridges.length - fordCount;
   const stats = measureRoad(terrain, points, bridges);
 
   return {
@@ -1377,19 +2352,124 @@ export function finalizeRoute(
   };
 }
 
+/**
+ * Smooths sharp miter knees right where land runs meet a straight bridge deck.
+ * Pulls a short quadratic arc on the land side of each bank so approaches curve
+ * naturally onto the bridge without sliding the deck into water or shifting endpoints.
+ */
+function roundBridgeApproaches(
+  terrain: RoutingTerrain,
+  points: MapPoint[],
+  bridges: RouteCrossing[],
+): void {
+  if (bridges.length === 0 || points.length < 3) return;
+  const { width, height, water } = terrain;
+  const isLand = (pt: MapPoint): boolean => {
+    const cx = Math.max(0, Math.min(width - 1, Math.floor(pt.u * width)));
+    const cy = Math.max(0, Math.min(height - 1, Math.floor(pt.v * height)));
+    return water[cy * width + cx] === WATER_LAND;
+  };
+  const distCells = (a: MapPoint, b: MapPoint) =>
+    Math.hypot((b.u - a.u) * width, (b.v - a.v) * height);
+
+  // Process from the end so index splices don't disturb earlier bridges.
+  for (let bi = bridges.length - 1; bi >= 0; bi--) {
+    const bridge = bridges[bi];
+    const from = bridge.from;
+    const to = bridge.to;
+    const prevBridgeTo = bi > 0 ? bridges[bi - 1].to : -1;
+    const nextBridgeFrom = bi + 1 < bridges.length ? bridges[bi + 1].from : points.length;
+
+    // 1. Round exit bank (to) first so `from` index stays unchanged.
+    if (to + 1 < nextBridgeFrom && from < to) {
+      let far = to + 1;
+      while (far + 1 < nextBridgeFrom && distCells(points[to], points[far]) < 2.2) far++;
+      const a = points[from];
+      const b = points[to];
+      const c = points[far];
+      const bridgeLen = distCells(a, b);
+      const exitLen = distCells(b, c);
+      if (bridgeLen > 0.6 && exitLen > 0.6) {
+        const ux = ((b.u - a.u) * width) / bridgeLen;
+        const uy = ((b.v - a.v) * height) / bridgeLen;
+        const vx = ((c.u - b.u) * width) / exitLen;
+        const vy = ((c.v - b.v) * height) / exitLen;
+        const dot = Math.max(-1, Math.min(1, ux * vx + uy * vy));
+        if (dot < 0.85) {
+          const pullBack = Math.min(0.65, bridgeLen * 0.28) / bridgeLen;
+          const p0: MapPoint = { u: b.u - (b.u - a.u) * pullBack, v: b.v - (b.v - a.v) * pullBack };
+          const p2 = c;
+          const q1: MapPoint = { u: 0.5625 * p0.u + 0.375 * b.u + 0.0625 * p2.u, v: 0.5625 * p0.v + 0.375 * b.v + 0.0625 * p2.v };
+          const q2: MapPoint = { u: 0.25 * p0.u + 0.5 * b.u + 0.25 * p2.u, v: 0.25 * p0.v + 0.5 * b.v + 0.25 * p2.v };
+          const q3: MapPoint = { u: 0.0625 * p0.u + 0.375 * b.u + 0.5625 * p2.u, v: 0.0625 * p0.v + 0.375 * b.v + 0.5625 * p2.v };
+          if (isLand(q3)) {
+            const removeCount = far - to;
+            const replacement = [p0, q1, q2, q3];
+            const delta = replacement.length - removeCount;
+            points.splice(to, removeCount, ...replacement);
+            // Keep bridge.to at the deck exit (p0).
+            for (let k = bi + 1; k < bridges.length; k++) {
+              bridges[k].from += delta;
+              bridges[k].to += delta;
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Round entry bank (from).
+    if (from - 1 > prevBridgeTo && from < bridge.to) {
+      let near = from - 1;
+      while (near - 1 > prevBridgeTo && distCells(points[from], points[near]) < 2.2) near--;
+      const a = points[near];
+      const b = points[from];
+      const c = points[bridge.to];
+      const entryLen = distCells(a, b);
+      const bridgeLen = distCells(b, c);
+      if (entryLen > 0.6 && bridgeLen > 0.6) {
+        const ux = ((b.u - a.u) * width) / entryLen;
+        const uy = ((b.v - a.v) * height) / entryLen;
+        const vx = ((c.u - b.u) * width) / bridgeLen;
+        const vy = ((c.v - b.v) * height) / bridgeLen;
+        const dot = Math.max(-1, Math.min(1, ux * vx + uy * vy));
+        if (dot < 0.85) {
+          const pullFwd = Math.min(0.65, bridgeLen * 0.28) / bridgeLen;
+          const p2: MapPoint = { u: b.u + (c.u - b.u) * pullFwd, v: b.v + (c.v - b.v) * pullFwd };
+          const q1: MapPoint = { u: 0.5625 * a.u + 0.375 * b.u + 0.0625 * p2.u, v: 0.5625 * a.v + 0.375 * b.v + 0.0625 * p2.v };
+          const q2: MapPoint = { u: 0.25 * a.u + 0.5 * b.u + 0.25 * p2.u, v: 0.25 * a.v + 0.5 * b.v + 0.25 * p2.v };
+          const q3: MapPoint = { u: 0.0625 * a.u + 0.375 * b.u + 0.5625 * p2.u, v: 0.0625 * a.v + 0.375 * b.v + 0.5625 * p2.v };
+          if (isLand(q1)) {
+            const removeCount = from - near + 1;
+            const replacement = [a, q1, q2, q3, p2];
+            const delta = replacement.length - removeCount;
+            points.splice(near, removeCount, ...replacement);
+            // Keep bridge.from at the deck entry (p2).
+            for (let k = bi; k < bridges.length; k++) {
+              bridges[k].from += delta;
+              bridges[k].to += delta;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 /** Route a road through every waypoint in order. */
 export function routeRoad(
   terrain: RoutingTerrain,
   waypoints: readonly MapPoint[],
   params: RoutingParams,
-  routeSegmentFn: (from: MapPoint, to: MapPoint) => SegmentRoute = (from, to) =>
-    routeSegment(terrain, from, to, params),
+  routeSegmentFn?: (from: MapPoint, to: MapPoint) => SegmentRoute,
+  corridor: Uint8Array | null = null,
+  corridorRoutes?: readonly CorridorRoute[],
 ): RoadRoute {
+  const segmentRouter = routeSegmentFn ?? ((from, to) => routeSegment(terrain, from, to, params, corridor));
   const cells: number[] = [];
   const anchors = new Set<number>();
   let blocked = false;
   for (let index = 0; index + 1 < waypoints.length; index++) {
-    const segment = routeSegmentFn(waypoints[index], waypoints[index + 1]);
+    const segment = segmentRouter(waypoints[index], waypoints[index + 1]);
     if (!segment.found) blocked = true;
     if (cells.length > 0) anchors.add(cells.length - 1);
     const skip = cells.length > 0 && cells[cells.length - 1] === segment.cells[0] ? 1 : 0;
@@ -1407,5 +2487,5 @@ export function routeRoad(
       blocked: false,
     };
   }
-  return finalizeRoute(terrain, cells, params, blocked, anchors);
+  return finalizeRoute(terrain, cells, params, blocked, anchors, corridor, corridorRoutes);
 }

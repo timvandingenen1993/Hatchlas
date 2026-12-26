@@ -29,6 +29,12 @@ export const RIVER_BANK: CliffPaint = {
   alpha: { earth: 0.3, brow: 0.03, foot: 0.62, shade: 0.2, hatch: 0.68, ink: 0.78 },
 };
 
+/** A cliff over the sea: bare earth, dark under its lip, with a pale foot where the waves wash it. */
+export const SEA_CLIFF: CliffPaint = {
+  earth: "#94795a", light: "#dcc79c", dark: "#4f3f31", ink: "#40342a",
+  alpha: { earth: 0.62, brow: 0.045, foot: 0.5, shade: 0.34, hatch: 0.74, ink: 0.86 },
+};
+
 export interface CliffStyle {
   /** Smaller (in square metres) or shallower (in metres) patches of steep ground stay part of the hillside. */
   smallest: number;
@@ -37,6 +43,8 @@ export interface CliffStyle {
   inkFoot: boolean;
   /** Width of the light strip along the foot, in metres. */
   footWidth: number;
+  /** Whether there may be a lip here; a face that runs out into the water has none. */
+  dry?: (p: Point) => boolean;
   /** Paint of the cliff with this outline. */
   paint: (ring: readonly Point[]) => CliffPaint;
 }
@@ -189,7 +197,7 @@ export function drawCliffs(
   face: Field, down: (x: number, y: number) => Point, pen: TownPen, penWidth: number, random: () => number,
   options: Partial<CliffStyle> = {},
 ): void {
-  const { smallest, shallowest, inkFoot, footWidth, paint: paintOf } = { ...STYLE, ...options };
+  const { smallest, shallowest, inkFoot, footWidth, dry, paint: paintOf } = { ...STYLE, ...options };
   /** Outlines per paint. */
   const layers = new Map<CliffPaint, CliffLayer>();
   // A low bank gets shorter strokes.
@@ -219,19 +227,19 @@ export function drawCliffs(
     });
     const start = rises.findIndex((rise, i) => rise <= 0.15 && rises[(i + 1) % ring.length] > 0.15);
     /** Unbroken runs of the ring that `keep`. */
-    const runs = (keep: (rise: number) => boolean): Point[][] => {
+    const runs = (keep: (rise: number, p: Point) => boolean): Point[][] => {
       const result: Point[][] = [];
       let run: Point[] = [];
       for (let i = 1; i <= ring.length; i++) {
         const k = (Math.max(0, start) + i) % ring.length;
-        if (keep(rises[k])) { run.push(ring[k]); continue; }
+        if (keep(rises[k], ring[k])) { run.push(ring[k]); continue; }
         if (run.length > 3) result.push(run);
         run = [];
       }
       if (run.length > 3) result.push(run);
       return result;
     };
-    for (const lip of runs((rise) => rise > 0.15)) {
+    for (const lip of runs((rise, p) => rise > 0.15 && (!dry || dry(p)))) {
       brush.lip(lip, (i) => down(...lip[i]), (i) => {
         const [x, y] = lip[i];
         const d = down(x, y);

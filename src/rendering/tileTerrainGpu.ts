@@ -23,7 +23,7 @@ import {
 /** Fields the shader joins. */
 const JOINED = ["ocean", "sourceNorm", "erosion", "globalElevation", "pool", "visualWater", "river", "biome", "solar"] as const;
 /** Fields the helper takes as they are sampled. */
-const COPIED = ["waterDistance", "siltDepth", "siltCreaseDepth"] as const;
+const COPIED = ["waterDistance", "siltDepth", "siltCreaseDepth", "coastSand"] as const;
 const SLOTS = [...JOINED, ...COPIED] as const;
 type JoinedField = (typeof JOINED)[number];
 type CopiedField = (typeof COPIED)[number];

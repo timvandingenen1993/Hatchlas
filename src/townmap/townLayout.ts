@@ -9,14 +9,15 @@
 import type { GroundShape, GroundTree, RoadKind, SettlementKind } from "../structures/types";
 import {
   centroid, clipPolygon, contours, createNoise, createRandom, densify, Field, insidePolygon, pathLength,
-  polygonArea, segmentDistance, signedDistance, simplify, simplifyRing, voronoiCells,
+  polygonArea, signedDistance, simplify, simplifyRing, voronoiCells,
   type Contour, type Corner, type Point,
 } from "./townGeometry";
 import { castleGap, castleRadius, drawCastle, layoutCastle, type Castle } from "./townCastle";
-import { drawCliffs, facesAway } from "./townCliffs";
 import { drawLandmark, placeLandmarks, plotGap, type WardKind } from "./townLandmarks";
 import { box, createPen, dot, GARDEN, GARDEN_INK, INK, line, SHADOW, STONE } from "./townPen";
 import type { TownRiver } from "./townRivers";
+import { joinRoads, leadToGates, offTheBank, rounded, type Fades, type TownGate, type TownRoad } from "./townRoads";
+import { layoutVillage, type VillageLayoutResult } from "./townVillage";
 
 export type TownBuildingStyle = "roofs" | "blocks";
 
@@ -52,7 +53,7 @@ export interface TownLayoutRequest extends TownLayoutOptions {
     width: number;
     height: number;
     elevation: Float32Array;
-    /** 0 land, 1 sea, 2 inland water. */
+    /** 0 land, 1 sea, 2 river, 3 lake. */
     water: Uint8Array;
   };
   roads: { kind: RoadKind; points: Point[] }[];
@@ -74,8 +75,17 @@ export interface TownLayout {
   trees: GroundTree[];
   /** Drawn upright over the finished map. */
   names: TownName[];
+  /** Middle of every house that stands on its own, in metres. */
+  houses: { x: number; y: number }[];
+  /** The roads as they are drawn: joined where they ran side by side and led to the gates. `points` is null for one still on its routed course. */
+  roads: { source: number; kind: RoadKind; points: Point[] | null; fades?: Fades }[];
+  /** Lanes of an open settlement, widths in metres. */
+  lanes: { points: Point[]; width: number; fades?: Fades }[];
   stats: { houses: number; blocks: number; gates: number; piers: number; bridges: number; areaHa: number };
 }
+
+/** A village has its piers within this distance of a house. */
+const PIER_REACH_M = 48;
 
 /** Built-up area and what a settlement of each kind has. */
 const PLANS: Record<SettlementKind, { areaHa: number; blocks: boolean; wall: boolean; keep: number; wards: number }> = {
@@ -92,7 +102,7 @@ export const hasTownBlocks = (kind: SettlementKind): boolean => PLANS[kind].bloc
 
 /** How a settlement of this kind is laid out unless told otherwise. */
 export const usualTown = (kind: SettlementKind): Omit<TownLayoutOptions, "seed" | "name"> => ({
-  kind, style: "blocks", size: 1, blockSize: 1, streetWidth: 1,
+  kind, style: PLANS[kind].blocks ? "blocks" : "roofs", size: 1, blockSize: 1, streetWidth: 1,
   walls: PLANS[kind].wall, keep: PLANS[kind].keep > 0, districts: PLANS[kind].wards,
   landmarks: 1, piers: 1, greenery: 1, outskirts: 1,
 });
@@ -114,7 +124,7 @@ export const TOWN_COLORS = { blocks: "#a9563f", streets: STREET, stone: STONE, g
 export type TownColor = keyof typeof TOWN_COLORS;
 const PAINTED: Record<TownColor, ReadonlySet<string>> = {
   blocks: new Set([HOUSE, ...Object.values(WARDS).flatMap(({ colors }) => colors)]),
-  streets: new Set([STREET]),
+  streets: new Set([STREET, "#dfd1ad", "#d5c69f", "#ddd0ac"]),
   stone: new Set([STONE]),
   gardens: new Set([GARDEN, YARD]),
 };
@@ -157,18 +167,38 @@ const rings = (lines: readonly Contour[], minimum = 0): string => lines
   .map((ring) => line(ring.points.filter((_, i) => i % 2 === 0 || i === ring.points.length - 1), ring.closed)).join("");
 
 /** Cost distance from the centre, sampled coarsely: hills and water hold a town back. */
-function growth(field: Field, elevation: Field, land: Field, river: Field, centre: Point, ways: readonly Point[][]): Field {
+function growth(
+  field: Field, elevation: Field, land: Field, river: Field, centre: Point, ways: readonly Point[][],
+  compact: boolean, navigableBanks: readonly Point[][] = [],
+): Field {
   const coarse = new Field(field.x0, field.y0, 10, Math.floor((field.width - 1) * field.step / 10) + 1,
     Math.floor((field.height - 1) * field.step / 10) + 1);
   const { width, height, step, x0, y0 } = coarse;
   const way = coarse.map(() => 150);
   for (const points of ways) way.stampLine(points, 0, 150);
+  const navBank = coarse.map(() => 220);
+  for (const bank of navigableBanks) navBank.stampLine(bank, 0, 220);
   const cost = coarse.map((x, y, k) => {
     const slope = Math.hypot(elevation.at(x + 8, y) - elevation.at(x - 8, y), elevation.at(x, y + 8) - elevation.at(x, y - 8)) / 16;
+    const shore = land.at(x, y);
     // The outline runs out over the harbour, so the waterfront stays open.
-    if (land.at(x, y) < 0) return land.at(x, y) > -160 ? 0.9 : 4;
-    // Building follows the roads and the way to the harbour.
-    return (river.at(x, y) < 0 ? 5 : 1) * (0.45 + (0.75 * way.data[k]) / 150) + (slope / 0.13) ** 2;
+    if (shore < 0) return shore > -160 ? (compact ? 0.81 : 0.9) : 4;
+    const riverDepth = -river.at(x, y);
+    // Keep the near bank open for quays/piers, but stop an unbridged wide river
+    // from leaking a tiny walled sliver onto the opposite bank.
+    const riverPenalty = riverDepth <= 0 ? 1 : way.data[k] < 24 ? 4.5 : riverDepth < 12 ? 5 : 18;
+    if (compact) {
+      // Walled towns temper road spikes and favor gentle waterfronts (sea or navigable river)
+      // so curtain walls use water as a natural barrier instead of grazing parallel beside it.
+      const roadCost = 0.66 + 0.45 * (way.data[k] / 150);
+      const coastCost = shore < 220 ? 0.72 + 0.39 * (shore / 220) : 1.11;
+      const riverFrontCost = navBank.data[k] < 180 ? 0.76 + 0.35 * (navBank.data[k] / 180) : 1.11;
+      return riverPenalty * Math.min(roadCost, coastCost, riverFrontCost) + (slope / 0.175) ** 2;
+    }
+    // Open villages stretch organically along their roads.
+    const coastPull = shore < 200 ? 0.42 + 0.58 * (shore / 200) : 1;
+    const pull = Math.min(way.data[k] / 150, coastPull);
+    return riverPenalty * (0.45 + 0.75 * pull) + (slope / 0.13) ** 2;
   });
   const time = coarse.data.fill(6000);
   const start = Math.round((centre[1] - y0) / step) * width + Math.round((centre[0] - x0) / step);
@@ -244,30 +274,115 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
   // ---- fields: positive = land, dry, inside the town ----
   const source = new Field(terrain.x0, terrain.y0, terrain.cellM, terrain.width, terrain.height);
   source.data.set(terrain.elevation);
-  const landSource = signedDistance(source, (k) => terrain.water[k] !== 1);
+  // Treat lakes (3) like ocean (1) for shorelines, docks, piers, quays and waterfront plans.
+  const hasSea = terrain.water.includes(1);
+  const hasLake = terrain.water.includes(3);
+  const landSource = signedDistance(source, (k) => terrain.water[k] !== 1 && terrain.water[k] !== 3);
+  const seaSource = hasSea && hasLake && plan.blocks
+    ? signedDistance(source, (k) => terrain.water[k] !== 1)
+    : null;
   const riverSource = signedDistance(source, (k) => terrain.water[k] !== 2);
   const step = 2;
   const frame = new Field(terrain.x0, terrain.y0, step,
     Math.floor((terrain.width - 1) * terrain.cellM / step), Math.floor((terrain.height - 1) * terrain.cellM / step));
   const land = frame.map((x, y) => landSource.at(x, y)).blurred(1);
+  const sea = seaSource ? frame.map((x, y) => seaSource.at(x, y)).blurred(1) : hasSea ? land : null;
   const river = frame.map((x, y) => riverSource.at(x, y)).blurred(1);
   keepOwnLand(land, request.centre);
   const dry = frame.map((_x, _y, k) => Math.min(land.data[k], river.data[k]));
   const elevation = source.blurred(2);
   const slopeAt = (x: number, y: number) =>
     Math.hypot(elevation.at(x + 7, y) - elevation.at(x - 7, y), elevation.at(x, y + 7) - elevation.at(x, y - 7)) / 14;
-
-  // The mark on the region map may sit on a bank or a beach: move to firm ground.
-  let centre = request.centre;
-  for (let r = 0; r < 500 && dry.at(...centre) < 45; r += 12) {
-    for (let a = 0; a < 16; a++) {
-      const p: Point = [request.centre[0] + r * Math.cos(a / 16 * 6.283), request.centre[1] + r * Math.sin(a / 16 * 6.283)];
-      if (dry.at(...p) >= 45) { centre = p; break; }
+  /** Local navigable width of a river across `n` (pointing into water); 0 if narrow or opening into sea. */
+  const riverWidthAt = (x: number, y: number, n: Point): number => {
+    let entered = false;
+    let span = 0;
+    let maxHalf = 0;
+    for (let d = 2; d <= 140; d += 4) {
+      const px = x + n[0] * d;
+      const py = y + n[1] * d;
+      if (land.at(px, py) <= 6) return 0;
+      const depth = -river.at(px, py);
+      if (depth <= 0) {
+        if (entered) break;
+        if (d > 8) return 0;
+        continue;
+      }
+      entered = true;
+      span += 4;
+      if (depth > maxHalf) maxHalf = depth;
     }
-  }
+    return Math.min(span, maxHalf * 2);
+  };
+  const bankInwardNormal = (points: readonly Point[], index: number, span: number, field: Field): Point => {
+    const a = points[Math.max(0, index - span)];
+    const b = points[Math.min(points.length - 1, index + span)];
+    const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let n: Point = [-(b[1] - a[1]) / length, (b[0] - a[0]) / length];
+    if (field.at(points[index][0] + n[0] * 10, points[index][1] + n[1] * 10) > 0) n = [-n[0], -n[1]];
+    return n;
+  };
 
   const goal = plan.areaHa * request.size * 1e4;
-  const roads = request.roads.map((road) => ({ ...road, points: densify(simplify(road.points, 1.2), 5) }));
+  let roads: TownRoad[] = joinRoads(request.roads.map((road, source) =>
+    ({ kind: road.kind, points: densify(simplify(road.points, 1.2), 5), source, asRouted: true }))
+    .filter(({ points }) => points.length > 1).map((road) => offTheBank(rounded(road), dry)));
+
+  // The mark on the region map may sit in water, on a bank, or on a steep slope:
+  // snap locally to the closest viable dry, gentle bench before growing the settlement.
+  const minDryCentre = plan.blocks ? 45 : 30;
+  const localMeanSlope = (p: Point, probeR: number): number => {
+    let sum = slopeAt(...p);
+    let count = 1;
+    for (let a = 0; a < 8; a++) {
+      const qx = p[0] + Math.cos((a / 8) * 6.283) * probeR;
+      const qy = p[1] + Math.sin((a / 8) * 6.283) * probeR;
+      if (dry.at(qx, qy) < 10) continue;
+      sum += slopeAt(qx, qy);
+      count++;
+    }
+    return sum / count;
+  };
+  let centre = request.centre;
+  const probeR = plan.blocks ? 64 : 44;
+  const origNearShore = land.at(...request.centre) < 220;
+  if (dry.at(...centre) < minDryCentre || slopeAt(...centre) > 0.18 || localMeanSlope(centre, probeR) > 0.20) {
+    const roadDist = (p: Point) => roads.reduce((best, r) => {
+      for (let i = 0; i < r.points.length; i += 3) {
+        const d = Math.hypot(r.points[i][0] - p[0], r.points[i][1] - p[1]);
+        if (d < best) best = d;
+      }
+      return best;
+    }, 300);
+    const scoreSite = (p: Point, distOrig: number): number => {
+      const dDry = dry.at(...p);
+      if (dDry < 18) return Infinity;
+      const s0 = slopeAt(...p);
+      const sMean = localMeanSlope(p, probeR);
+      const dryPenalty = dDry < minDryCentre ? ((minDryCentre - dDry) / 14) ** 2 * 3 : 0;
+      const slopePenalty = (sMean / 0.13) ** 2 * 4.5 + (s0 / 0.16) ** 2 * 3.0;
+      const distPenalty = distOrig / 210 + (distOrig / 450) ** 2 * 1.4;
+      const roadPenalty = roads.length > 0 ? Math.min(260, roadDist(p)) / 240 : 0;
+      const shorePenalty = origNearShore ? Math.abs(Math.min(260, land.at(...p)) - 75) / 170 : 0;
+      return dryPenalty + slopePenalty + distPenalty + roadPenalty + shorePenalty;
+    };
+    let bestScore = scoreSite(centre, 0);
+    let bestPoint = centre;
+    const maxSnapR = Math.min(mapSizeM * 0.28, plan.blocks ? 500 : 460);
+    for (let r = 16; r <= maxSnapR; r += 20) {
+      const steps = Math.max(12, Math.round((2 * Math.PI * r) / 28));
+      for (let a = 0; a < steps; a++) {
+        const angle = (a / steps) * 6.283;
+        const p: Point = [request.centre[0] + r * Math.cos(angle), request.centre[1] + r * Math.sin(angle)];
+        if (p[0] < frame.x0 + 40 || p[1] < frame.y0 + 40
+          || p[0] > frame.x0 + (frame.width - 1) * step - 40
+          || p[1] > frame.y0 + (frame.height - 1) * step - 40) continue;
+        const score = scoreSite(p, r);
+        if (score < bestScore) { bestScore = score; bestPoint = p; }
+      }
+    }
+    centre = bestPoint;
+  }
   // A shore within reach gives the town a harbour street.
   let quay: Point | null = null;
   const radius = Math.sqrt(goal / Math.PI);
@@ -276,19 +391,65 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     for (let x = 0; x < frame.width; x += 5) {
       const p: Point = [frame.x0 + x * step, frame.y0 + y * step];
       const d = Math.hypot(p[0] - centre[0], p[1] - centre[1]);
-      if (d < quayDistance && Math.abs(land.data[y * frame.width + x] - 14) < 6) { quay = p; quayDistance = d; }
+      if (d < quayDistance && Math.abs(land.data[y * frame.width + x] - 14) < 6 && slopeAt(...p) < 0.36) {
+        quay = p;
+        quayDistance = d;
+      }
     }
   }
-  const harbourStreet: Point[] = quay ? densify([centre, quay], 14).map(([x, y], i, all): Point => {
+  // Navigable riverbanks near town get a wide quay promenade, a wharf street and a landing yard.
+  const navigableRiverRuns: Point[][] = [];
+  let riverQuay: { p: Point; inland: Point; tangent: Point } | null = null;
+  if (plan.blocks) {
+    const scanReach = radius * 2.4 + 220;
+    let bestRiverDist = radius * 1.5 + 80;
+    for (const bank of contours(river, 2)) {
+      let run: Point[] = [];
+      for (let i = 0; i <= bank.points.length; i++) {
+        const p = bank.points[i];
+        let keep = false;
+        let inward: Point | null = null;
+        if (p && Math.hypot(p[0] - centre[0], p[1] - centre[1]) < scanReach && land.at(...p) > 12) {
+          inward = bankInwardNormal(bank.points, i, 8, river);
+          keep = riverWidthAt(p[0], p[1], inward) >= 22;
+        }
+        if (keep && p && inward) {
+          run.push(p);
+          if (!quay && i % 4 === 0) {
+            const d = Math.hypot(p[0] - centre[0], p[1] - centre[1]);
+            if (d < bestRiverDist) {
+              const inland: Point = [-inward[0], -inward[1]];
+              const landing: Point = [p[0] + inland[0] * 18, p[1] + inland[1] * 18];
+              const sameSide = [0.2, 0.4, 0.6, 0.8, 1].every((t) =>
+                river.at(centre[0] + (landing[0] - centre[0]) * t, centre[1] + (landing[1] - centre[1]) * t) > 0);
+              if (sameSide) {
+                bestRiverDist = d;
+                riverQuay = { p, inland, tangent: [-inward[1], inward[0]] };
+              }
+            }
+          }
+          continue;
+        }
+        if (run.length > 10) navigableRiverRuns.push(run);
+        run = [];
+      }
+    }
+  }
+  const wharfTarget: Point | null = quay
+    ?? (riverQuay ? [riverQuay.p[0] + riverQuay.inland[0] * 18, riverQuay.p[1] + riverQuay.inland[1] * 18] : null);
+  const harbourStreet: Point[] = wharfTarget ? densify([centre, wharfTarget], 14).map(([x, y], i, all): Point => {
     const sway = 22 * Math.sin((i / (all.length - 1)) * Math.PI);
     return [x + sway * noise(x / 170, y / 170, 51), y + sway * noise(x / 170, y / 170, 52)];
   }) : [];
-  // A port sits at its harbour, not behind it.
-  if (quay && quayDistance > radius * 0.8 && harbourStreet.length > 1) {
-    centre = harbourStreet[Math.round((harbourStreet.length - 1) * (1 - (radius * 0.8) / quayDistance))];
+  // A port sits at its harbour, not behind it: walled ports centre closer to the bay for a half-circle plan.
+  const compact = plan.blocks && request.walls;
+  const portReach = compact ? radius * 0.62 : radius * 0.8;
+  if (quay && quayDistance > portReach && harbourStreet.length > 1) {
+    centre = harbourStreet[Math.round((harbourStreet.length - 1) * (1 - portReach / quayDistance))];
   }
   const time = growth(frame, elevation, land, river, centre,
-    [...roads.map((road) => road.points), ...(harbourStreet.length > 1 ? [harbourStreet] : [])]);
+    [...roads.map((road) => road.points), ...(harbourStreet.length > 1 ? [harbourStreet] : [])],
+    compact, navigableRiverRuns);
   let limit = 60;
   for (let low = 40, high = 5500, i = 0; i < 18; i++) {
     limit = (low + high) / 2;
@@ -300,23 +461,159 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     });
     if (area < goal) low = limit; else high = limit;
   }
-  const grown = frame.map((x, y) => limit - time.at(x, y) + 90 * fbm(x / 260, y / 260, 25));
+  const grown = frame.map((x, y) => {
+    const jitter = (compact ? 64 : 90) * fbm(x / 260, y / 260, 25);
+    const shore = land.at(x, y);
+    // Keep random indentations from pulling coastal walls back from the shore.
+    const coastal = shore > -40 && shore < 110 && jitter < 0 ? 0.5 : 1;
+    return limit - time.at(x, y) + jitter * coastal;
+  });
   const outline = contours(grown, 0).filter((ring) => ring.closed)
     .sort((a, b) => polygonArea(b.points) - polygonArea(a.points))[0];
-  const wallRing = outline ? simplifyRing(outline.points, 15) : [];
+  let wallRing = outline ? simplifyRing(outline.points, 15) : [];
+  const navigableBank = frame.map(() => 64);
+  for (const run of navigableRiverRuns) navigableBank.stampLine(run, 0, 64);
+  if (compact && wallRing.length > 4) {
+    // Soften deep inward notches between gates while keeping organic wall character.
+    let signedArea = 0;
+    for (let i = 0; i < wallRing.length; i++) {
+      const a = wallRing[i];
+      const b = wallRing[(i + 1) % wallRing.length];
+      signedArea += a[0] * b[1] - b[0] * a[1];
+    }
+    const orient = signedArea >= 0 ? 1 : -1;
+    const smooth = wallRing.map((p): Point => [p[0], p[1]]);
+    for (let pass = 0; pass < 4; pass++) {
+      let moved = false;
+      for (let i = 0; i < smooth.length; i++) {
+        const prev = smooth[(i - 1 + smooth.length) % smooth.length];
+        const curr = smooth[i];
+        const next = smooth[(i + 1) % smooth.length];
+        if (land.at(...curr) <= 0 || river.at(...curr) <= 2) continue;
+        const cross = (curr[0] - prev[0]) * (next[1] - curr[1]) - (curr[1] - prev[1]) * (next[0] - curr[0]);
+        if (cross * orient >= 0) continue;
+        // Pull the concave corner outward onto the chord when intervening ground is buildable.
+        const chordSafe = [0.25, 0.5, 0.75].every((t) => {
+          const sx = prev[0] + (next[0] - prev[0]) * t;
+          const sy = prev[1] + (next[1] - prev[1]) * t;
+          return land.at(sx, sy) > -20 && river.at(sx, sy) > 2 && slopeAt(sx, sy) < 0.35;
+        });
+        if (!chordSafe) continue;
+        const mid: Point = [(prev[0] + next[0]) / 2, (prev[1] + next[1]) / 2];
+        smooth[i] = [curr[0] + (mid[0] - curr[0]) * 0.45, curr[1] + (mid[1] - curr[1]) * 0.45];
+        moved = true;
+      }
+      if (!moved) break;
+    }
+    // Snap curtain-wall corners grazing parallel to a wide river or sea straight into
+    // the water barrier, shortening the wall instead of building redundant masonry beside a moat.
+    const snapped = densify([...smooth, smooth[0]], 26).slice(0, -1);
+    const barrierSnapReach = 54;
+    for (let i = 0; i < snapped.length; i++) {
+      const [x, y] = snapped[i];
+      const shoreDist = land.at(x, y);
+      const riverDist = river.at(x, y);
+      const navDist = navigableBank.at(x, y);
+      if (slopeAt(x, y) >= 0.32) continue;
+      if (riverDist > 2 && navDist < barrierSnapReach && shoreDist > 16) {
+        const gx = river.at(x + 6, y) - river.at(x - 6, y);
+        const gy = river.at(x, y + 6) - river.at(x, y - 6);
+        const g = Math.hypot(gx, gy);
+        if (g > 1e-3) {
+          const push = Math.min(riverDist + 11, barrierSnapReach + 12);
+          const candidate: Point = [x - (gx / g) * push, y - (gy / g) * push];
+          if (river.at(...candidate) < -2 && land.at(...candidate) > 6) snapped[i] = candidate;
+        }
+      } else if (shoreDist > 2 && shoreDist < barrierSnapReach * 0.85 && riverDist > 16) {
+        const gx = land.at(x + 6, y) - land.at(x - 6, y);
+        const gy = land.at(x, y + 6) - land.at(x, y - 6);
+        const g = Math.hypot(gx, gy);
+        if (g > 1e-3) {
+          const push = Math.min(shoreDist + 14, barrierSnapReach + 14);
+          const candidate: Point = [x - (gx / g) * push, y - (gy / g) * push];
+          if (land.at(...candidate) < -4) snapped[i] = candidate;
+        }
+      }
+    }
+    wallRing = simplifyRing(snapped, 14);
+  }
   const cityInside = new Uint8Array(frame.data.length);
   frame.data.forEach((_, k) => {
     cityInside[k] = insidePolygon(wallRing, frame.x0 + (k % frame.width) * step, frame.y0 + Math.floor(k / frame.width) * step) ? 1 : 0;
   });
+  // Drop tiny or unbridged dry-land enclaves across a river so they never get isolated walls or docks.
+  if (plan.blocks && wallRing.length > 3) {
+    const fw = frame.width;
+    const fh = frame.height;
+    const comp = new Int32Array(fw * fh).fill(-1);
+    const compAreas: number[] = [];
+    const stack: number[] = [];
+    for (let k = 0; k < comp.length; k++) {
+      if (!cityInside[k] || dry.data[k] <= 0 || comp[k] >= 0) continue;
+      const id = compAreas.length;
+      let cells = 0;
+      comp[k] = id;
+      stack.push(k);
+      while (stack.length > 0) {
+        const c = stack.pop()!;
+        cells++;
+        const cx = c % fw;
+        const cy = (c - cx) / fw;
+        if (cx > 0 && cityInside[c - 1] && dry.data[c - 1] > 0 && comp[c - 1] < 0) { comp[c - 1] = id; stack.push(c - 1); }
+        if (cx + 1 < fw && cityInside[c + 1] && dry.data[c + 1] > 0 && comp[c + 1] < 0) { comp[c + 1] = id; stack.push(c + 1); }
+        if (cy > 0 && cityInside[c - fw] && dry.data[c - fw] > 0 && comp[c - fw] < 0) { comp[c - fw] = id; stack.push(c - fw); }
+        if (cy + 1 < fh && cityInside[c + fw] && dry.data[c + fw] > 0 && comp[c + fw] < 0) { comp[c + fw] = id; stack.push(c + fw); }
+      }
+      compAreas.push(cells * step * step);
+    }
+    if (compAreas.length > 1) {
+      const ci = Math.max(0, Math.min(fw - 1, Math.round((centre[0] - frame.x0) / step)));
+      const cj = Math.max(0, Math.min(fh - 1, Math.round((centre[1] - frame.y0) / step)));
+      let mainComp = comp[cj * fw + ci];
+      if (mainComp < 0) {
+        mainComp = compAreas.reduce((best, area, id) => (area > compAreas[best] ? id : best), 0);
+      }
+      const roadLinked = new Set<number>([mainComp]);
+      for (const road of roads) {
+        const touched = new Set<number>();
+        for (const p of road.points) {
+          const rx = Math.round((p[0] - frame.x0) / step);
+          const ry = Math.round((p[1] - frame.y0) / step);
+          if (rx < 0 || ry < 0 || rx >= fw || ry >= fh) continue;
+          const id = comp[ry * fw + rx];
+          if (id >= 0) touched.add(id);
+        }
+        if (touched.has(mainComp)) for (const id of touched) roadLinked.add(id);
+      }
+      const minEnclaveArea = Math.max(2.5e4, goal * 0.08);
+      const keepComp = compAreas.map((area, id) =>
+        id === mainComp || (area >= minEnclaveArea && (roadLinked.has(id) || area >= goal * 0.16)));
+      if (keepComp.some((kept) => !kept)) {
+        // Clear dropped dry enclaves and any river/water pixels nearest to a dropped enclave.
+        const keptMask = new Uint8Array(fw * fh);
+        const dropMask = new Uint8Array(fw * fh);
+        for (let k = 0; k < comp.length; k++) {
+          const id = comp[k];
+          if (id < 0) continue;
+          if (keepComp[id]) keptMask[k] = 1;
+          else { dropMask[k] = 1; cityInside[k] = 0; }
+        }
+        const toKept = signedDistance(frame, (k) => keptMask[k] === 1);
+        const toDrop = signedDistance(frame, (k) => dropMask[k] === 1);
+        for (let k = 0; k < cityInside.length; k++) {
+          if (cityInside[k] && dry.data[k] <= 0 && toDrop.data[k] > toKept.data[k]) cityInside[k] = 0;
+        }
+        const prunedCity = signedDistance(frame, (k) => cityInside[k] === 1);
+        const prunedOutline = contours(prunedCity, 0).filter((ring) => ring.closed)
+          .sort((a, b) => polygonArea(b.points) - polygonArea(a.points))[0];
+        if (prunedOutline) wallRing = simplifyRing(prunedOutline.points, 15);
+      }
+    }
+  }
   const city = signedDistance(frame, (k) => cityInside[k] === 1);
   stats.areaHa = polygonArea(wallRing) / 1e4;
   const walled = request.walls && wallRing.length > 3;
 
-  // ---- main streets: the routed roads, up to the centre ----
-  const streets: { points: Point[]; width: number }[] = roads.map((road) => ({
-    points: road.points, width: (road.kind === "highway" ? 17 : road.kind === "road" ? 15 : 10) * request.streetWidth,
-  }));
-  if (harbourStreet.length > 1 && plan.blocks) streets.push({ points: harbourStreet, width: 14 * request.streetWidth });
   const warp = ([x, y]: Point): Point => [
     x + 26 * noise(x / 210, y / 210, 21) + 5 * noise(x / 45, y / 45, 23),
     y + 26 * noise(x / 210, y / 210, 22) + 5 * noise(x / 45, y / 45, 24),
@@ -329,6 +626,13 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     return [p[0] + (q[0] - p[0]) * pull, p[1] + (q[1] - p[1]) * pull];
   });
 
+  // ---- main streets: the routed roads, through the gates and up to the centre ----
+  let gates: TownGate[] = [];
+  if (walled) ({ roads, gates } = leadToGates(roads, { wallRing, centre, site: request.centre, city, land, river, dry, elevation, slopeAt, street: warpedFrom }));
+  const streets: { points: Point[]; width: number }[] = roads.map((road) => ({
+    points: road.points, width: (road.kind === "highway" ? 17 : road.kind === "road" ? 15 : 10) * request.streetWidth,
+  }));
+  if (harbourStreet.length > 1 && plan.blocks) streets.push({ points: harbourStreet, width: 14 * request.streetWidth });
   // ---- castle on a commanding spot, plaza at the centre ----
   let castle: Castle | null = null;
   if (plan.keep > 0) {
@@ -371,6 +675,14 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
   const square: Point = plan.blocks ? [Math.min(46, 20 + stats.areaHa * 0.3), Math.min(30, 14 + stats.areaHa * 0.18)] : [0, 0];
   const plazaGap = (x: number, y: number) => plan.blocks
     ? (Math.hypot((x - centre[0]) / square[0], (y - centre[1]) / square[1]) - 1) * square[1] : 1e3;
+  /** Open riverside wharf plaza where the wharf street opens onto the docks. */
+  const wharfGap = riverQuay && plan.blocks ? (x: number, y: number) => {
+    const dx = x - riverQuay!.p[0];
+    const dy = y - riverQuay!.p[1];
+    const along = dx * riverQuay!.tangent[0] + dy * riverQuay!.tangent[1];
+    const deep = dx * riverQuay!.inland[0] + dy * riverQuay!.inland[1];
+    return (Math.hypot(along / 52, (deep - 16) / 18) - 1) * 18;
+  } : () => 1e3;
 
   // ---- wards split into blocks ----
   const left = Math.min(...wallRing.map((p) => p[0])) - 60;
@@ -385,6 +697,7 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
   const wardKind = (p: Point): WardKind => {
     const away = Math.hypot(p[0] - centre[0], p[1] - centre[1]) / radius;
     if (quay && land.at(...p) < 150 && Math.hypot(p[0] - quay[0], p[1] - quay[1]) < radius * 0.95) return "docks";
+    if (!quay && river.at(...p) < 90 && river.at(...p) > 0) return "docks";
     if (away < 0.24) return "market";
     if (castle && Math.hypot(p[0] - castle.p[0], p[1] - castle.p[1]) < castle.radius + 90) return random() < 0.4 ? "noble" : "craft";
     if (away < 0.5) return "old";
@@ -439,33 +752,13 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
       if (i === parkIndex) green = cell.flatMap((corner, k) => warped(corner.p, cell[(k + 1) % cell.length].p).slice(0, -1));
       else split(cell, angle + (random() - 0.5) * 0.12, WARDS[wardKinds[i]].blockM2 * request.blockSize * (0.8 + random() * 0.5));
     });
-  } else {
-    // Lanes off the main street, following the ground.
-    const lanes = request.kind === "village" ? 5 : request.kind === "hamlet" ? 2 : 1;
-    const main = roads.flatMap((road) => road.points.filter((p) => city.at(...p) > 0));
-    for (let i = 0; i < lanes && main.length > 0; i++) {
-      const start = main[Math.floor(((i + 0.3 + random() * 0.4) / lanes) * main.length)];
-      let angle = random() * 6.283;
-      const lane: Point[] = [start];
-      for (let k = 0; k < 14; k++) {
-        const [x, y] = lane[lane.length - 1];
-        const options = [-0.35, 0, 0.35].map((turn) => {
-          const p: Point = [x + 14 * Math.cos(angle + turn), y + 14 * Math.sin(angle + turn)];
-          return { p, turn, climb: Math.abs(elevation.at(...p) - elevation.at(x, y)) + random() * 0.3 };
-        }).filter((o) => dry.at(...o.p) > 14 && city.at(...o.p) > -20 && keepGap(...o.p) > 0).sort((a, b) => a.climb - b.climb);
-        if (options.length === 0) break;
-        lane.push(options[0].p);
-        angle += options[0].turn;
-      }
-      if (lane.length > 4) streets.push({ points: densify(lane, 5), width: 5 * request.streetWidth });
-    }
   }
 
   const landmarks = plan.blocks ? placeLandmarks({
     random, wards: wardSeeds.map((p, i) => ({ p, kind: wardKinds[i], angle: wardAngles[i] })), kind: request.kind,
     amount: request.landmarks, centre, radius,
     room: (x, y) => green.length > 0 && insidePolygon(green, x, y) ? -1
-      : Math.min(city.at(x, y) - 20, dry.at(x, y) - 18, keepGap(x, y) - 6, plazaGap(x, y) - 6),
+      : Math.min(city.at(x, y) - 20, dry.at(x, y) - 18, keepGap(x, y) - 6, plazaGap(x, y) - 6, wharfGap(x, y) - 6),
     streets: streets.slice(0, mainStreets).flatMap((s) => s.points),
   }) : [];
   const plotGaps = frame.map(() => 40);
@@ -497,7 +790,8 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     }
   });
   const buildable = frame.map((x, y, k) => Math.min(
-    street.data[k], city.data[k] - (walled ? 16 : 6), land.data[k] - 13, river.data[k] - 8, keepGap(x, y), plazaGap(x, y),
+    street.data[k], city.data[k] - (walled ? 16 : 6), land.data[k] - 13, river.data[k] - 8,
+    navigableBank.data[k] - 18, keepGap(x, y), plazaGap(x, y), wharfGap(x, y),
     (0.42 - slopeAt(x, y)) * 90,
   ));
   const block = frame.map((x, y, k) => Math.min(buildable.data[k], plotGaps.data[k] - 3.4) + 0.8 * noise(x / 9, y / 9, 31));
@@ -508,11 +802,6 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     const inner = contours(ground, 0);
     fill(rings(inner, 20), STREET, { evenOdd: true, alpha: 0.94 });
     if (!walled) stroke(rings(inner, 20), "#7e6a45", 1.2, { alpha: 0.6 });
-  } else {
-    for (const s of streets.slice(roads.length)) {
-      stroke(line(s.points), "#7e6a45", s.width + 1.6, { cap: "butt" });
-      stroke(line(s.points), "#d8c79e", s.width - 0.6);
-    }
   }
   const blockRings = plan.blocks
     ? contours(block, 0).filter((ring) => ring.closed && ring.points.length > 12 && polygonArea(ring.points) > 190) : [];
@@ -567,6 +856,7 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     for (const k of cells) taken[k] = 1;
     return true;
   };
+  const houses: TownLayout["houses"] = [];
   /** A gabled roof lit from the north-west, on ground no other house uses. */
   const house = (corner: Point, u: Point, v: Point, w: number, d: number, tone: number,
     free: (x: number, y: number) => boolean) => {
@@ -587,6 +877,8 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     ridges += line([m1, m2]);
     shadows += line(outlinePoints.map(([x, y]) => [x + 2.4, y + 2.8]), true);
     stats.houses++;
+    const [x, y] = q(w / 2, d / 2);
+    houses.push({ x, y });
     return true;
   };
   const inBlock = (x: number, y: number) => block.at(x, y) > 0.3;
@@ -702,50 +994,140 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     }
   }
 
-  // Houses along open roads: whole villages, and suburbs outside a town's gates.
-  const openGround = (x: number, y: number) => dry.at(x, y) > 9 && roadway.at(x, y) > 1.5 && keepGap(x, y) > 0
-    && slopeAt(x, y) < 0.4 && (!plan.blocks || city.at(x, y) < (walled ? -14 : -3));
-  const edgeFall = plan.blocks ? 240 : 60;
-  streets.slice(0, plan.blocks ? roads.length : streets.length).forEach((s) => {
-    for (const side of [-1, 1]) {
-      let t = 4 + random() * 10;
-      let walked = 0;
-      for (let i = 1; i < s.points.length; i++) {
-        const a = s.points[i - 1];
-        const b = s.points[i];
-        const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-        while (t < walked + length) {
-          const at = (t - walked) / length;
-          const p: Point = [a[0] + (b[0] - a[0]) * at, a[1] + (b[1] - a[1]) * at];
-          const depth = city.at(...p);
-          const chance = plan.blocks ? (depth < 0 ? 0.8 * Math.exp(depth / edgeFall) : 0) : depth > 0 ? 0.88 : 0.7 * Math.exp(depth / edgeFall);
-          const u: Point = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
-          const v: Point = [-u[1] * side, u[0] * side];
-          const w = 9 + random() * 7;
-          if (random() < chance * (plan.blocks || depth < 0 ? request.outskirts : 1)) {
-            const setback = s.width / 2 + 2.5 + random() * 5;
-            const tone = random() < 0.5 ? 4 : Math.floor(random() * ROOFS.length);
-            const corner: Point = [p[0] + v[0] * setback, p[1] + v[1] * setback];
-            if (house(corner, u, v, w, 9 + random() * 4, tone, openGround)) {
-              // Croft behind the house: a fence line and a tree or two.
-              const plot = 24 + random() * 16;
-              const back: Point = [corner[0] + v[0] * plot, corner[1] + v[1] * plot];
-              if (openGround(...back)) {
-                tufts += line([[corner[0] - u[0] * 2, corner[1] - u[1] * 2], [back[0] - u[0] * 2, back[1] - u[1] * 2],
-                  [back[0] + u[0] * (w + 3), back[1] + u[1] * (w + 3)]]);
-                if (random() < 0.7) saplings.push({ x: back[0] + u[0] * w * random(), y: back[1] - v[1] * 5, r: 3.2 + random() * 2, free: unbuilt });
+  // Houses along open roads: morphology-driven layout for small settlements,
+  // and ribbon suburbs outside a town's gates.
+  let villageResult: VillageLayoutResult | null = null;
+  if (!plan.blocks) {
+    villageResult = layoutVillage({
+      kind: request.kind,
+      mapSizeM,
+      centre,
+      radius,
+      frame,
+      elevation,
+      land,
+      river,
+      dry,
+      city,
+      slopeAt,
+      roads,
+      quay,
+      castle,
+      keepGap,
+      streetWidth: request.streetWidth,
+      outskirts: request.outskirts,
+      landmarks: request.landmarks,
+      greenery: request.greenery,
+      random,
+      noise,
+      pen,
+      house,
+      unbuilt,
+      saplings,
+    });
+    tufts += villageResult.fences;
+    roads = villageResult.roads;
+    for (const lane of villageResult.lanes) {
+      streets.push({ points: lane.points, width: lane.width });
+      roadway.stampLine(lane.points, lane.width / 2, reach);
+    }
+  } else {
+    const openGround = (x: number, y: number) => dry.at(x, y) > 9 && roadway.at(x, y) > 1.5 && keepGap(x, y) > 0
+      && slopeAt(x, y) < 0.4 && city.at(x, y) < (walled ? -12 : -3);
+    const edgeFall = 220;
+    streets.slice(0, roads.length).forEach((s) => {
+      for (const side of [-1, 1]) {
+        let t = 4 + random() * 8;
+        let walked = 0;
+        for (let i = 1; i < s.points.length; i++) {
+          const a = s.points[i - 1];
+          const b = s.points[i];
+          const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+          while (t < walked + length) {
+            const at = (t - walked) / length;
+            const p: Point = [a[0] + (b[0] - a[0]) * at, a[1] + (b[1] - a[1]) * at];
+            const depth = city.at(...p);
+            const nearGate = depth < 0 ? Math.exp(Math.min(0, depth + 12) / 145) : 0;
+            const chance = depth < 0 ? 0.96 * Math.exp(Math.min(0, depth + 12) / edgeFall) : 0;
+            const u: Point = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+            const v: Point = [-u[1] * side, u[0] * side];
+            const w = 9 + random() * 7;
+            const d = 9 + random() * 4;
+            if (random() < chance * request.outskirts) {
+              const setback = s.width / 2 + 2.4 + random() * (2.2 + 3.6 * (1 - nearGate));
+              const tone = random() < 0.5 ? 4 : Math.floor(random() * ROOFS.length);
+              let corner: Point = [p[0] + v[0] * setback, p[1] + v[1] * setback];
+              let placed = house(corner, u, v, w, d, tone, openGround);
+              if (!placed) {
+                corner = [p[0] + v[0] * (setback + 2.8), p[1] + v[1] * (setback + 2.8)];
+                placed = house(corner, u, v, w, d, tone, openGround);
               }
-              if (random() < 0.3) {
-                house([corner[0] + v[0] * 15, corner[1] + v[1] * 15], v, [-u[0], -u[1]], 8, 6, 4, openGround);
+              if (placed) {
+                // Croft behind the house: a fence line and a tree or two.
+                const plot = 24 + random() * 16;
+                const back: Point = [corner[0] + v[0] * plot, corner[1] + v[1] * plot];
+                if (openGround(...back)) {
+                  tufts += line([[corner[0] - u[0] * 2, corner[1] - u[1] * 2], [back[0] - u[0] * 2, back[1] - u[1] * 2],
+                    [back[0] + u[0] * (w + 3), back[1] + u[1] * (w + 3)]]);
+                  if (random() < 0.7) saplings.push({ x: back[0] + u[0] * w * random(), y: back[1] - v[1] * 5, r: 3.2 + random() * 2, free: unbuilt });
+                }
+                const backChance = (0.35 + 0.45 * nearGate) * Math.min(1.25, request.outskirts);
+                if (random() < backChance) {
+                  const bw = 7.5 + random() * 4.5;
+                  const bd = 6.5 + random() * 3.5;
+                  const offset = d + 2 + random() * 4;
+                  house([corner[0] + v[0] * offset, corner[1] + v[1] * offset], u, v, bw, bd,
+                    random() < 0.5 ? 4 : Math.floor(random() * ROOFS.length), openGround);
+                }
+                if (nearGate > 0.45 && random() < 0.45 * nearGate * request.outskirts) {
+                  const offset = d + 12 + random() * 6;
+                  house([corner[0] + u[0] * (random() * 4) + v[0] * offset, corner[1] + u[1] * (random() * 4) + v[1] * offset],
+                    v, [-u[0], -u[1]], 7 + random() * 3, 6 + random() * 2.5, 4, openGround);
+                }
               }
             }
+            t += w + 0.6 + random() * (1.8 + 6 * (1 - nearGate));
           }
-          t += w + 1 + random() * (plan.blocks ? 6 : 13);
+          walked += length;
         }
-        walked += length;
+      }
+    });
+    // Fishermen's cottages spilling out along gentle shoreline (sea or lake) outside coastal walls.
+    if (quay && request.outskirts > 0) {
+      for (const shore of contours(land, 28)) {
+        let t = 6 + random() * 10;
+        let walked = 0;
+        for (let i = 1; i < shore.points.length; i++) {
+          const a = shore.points[i - 1];
+          const b = shore.points[i];
+          const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+          while (t < walked + length) {
+            const at = (t - walked) / length;
+            const p: Point = [a[0] + (b[0] - a[0]) * at, a[1] + (b[1] - a[1]) * at];
+            const depth = city.at(...p);
+            const w = 8 + random() * 6;
+            if (depth < -12 && depth > -240 && slopeAt(...p) < 0.3) {
+              const chance = 0.82 * Math.exp((depth + 12) / 115) * request.outskirts;
+              if (random() < chance) {
+                const u: Point = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+                let v: Point = [-u[1], u[0]];
+                if (land.at(p[0] + v[0] * 10, p[1] + v[1] * 10) < land.at(p[0] - v[0] * 10, p[1] - v[1] * 10)) v = [-v[0], -v[1]];
+                const d = 7.5 + random() * 3.5;
+                const tone = random() < 0.5 ? 4 : Math.floor(random() * ROOFS.length);
+                const corner: Point = [p[0] + v[0] * (random() * 5), p[1] + v[1] * (random() * 5)];
+                if (house(corner, u, v, w, d, tone, openGround) && depth > -100 && random() < 0.45 * request.outskirts) {
+                  house([corner[0] + v[0] * (d + 2.5 + random() * 4), corner[1] + v[1] * (d + 2.5 + random() * 4)],
+                    u, v, 7 + random() * 4, 6.5 + random() * 3, 4, openGround);
+                }
+              }
+            }
+            t += w + 1.5 + random() * 4.5;
+          }
+          walked += length;
+        }
       }
     }
-  });
+  }
   stroke(tufts, "#5a4d30", 0.8, { alpha: 0.7 });
   fill(shadows, SHADOW, { alpha: 0.33 });
   if (solid) {
@@ -759,6 +1141,7 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     stroke(ridges, "#3a281b", 0.5, { alpha: 0.7 });
     stroke(outlines, INK, 0.95);
   }
+  villageResult?.drawLandmarks();
 
   // ---- park ----
   fill(rings(parks), GARDEN);
@@ -780,9 +1163,9 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     if (block.at(...p) > 7 && insidePolygon(green, ...p)) saplings.push({ x: p[0], y: p[1], r: 4 + random() * 3, free: within(green) });
   }
 
-  // ---- quays ----
+  // ---- quaysides (ocean and navigable riverfronts) ----
   if (plan.blocks) {
-    // Dressed stone along the waterfront.
+    // Dressed stone along the ocean waterfront.
     let quayside = "";
     for (const shore of contours(land, 2)) {
       let run: Point[] = [];
@@ -792,38 +1175,23 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
         run = [];
       }
     }
+    // Dressed stone embankment along navigable riverfronts inside the town.
+    let riverQuayStone = "";
+    for (const bank of navigableRiverRuns) {
+      let run: Point[] = [];
+      for (const p of [...bank, null]) {
+        if (p && city.at(...p) > 4) { run.push(p); continue; }
+        if (run.length > 10) riverQuayStone += line(simplify(run, 0.8));
+        run = [];
+      }
+    }
     stroke(quayside, INK, 6.4, { cap: "butt" });
     stroke(quayside, STONE, 3.8, { cap: "butt" });
-  }
-  let lastRoot: Point = [-1e4, -1e4];
-  let lastTip: Point = [-1e4, -1e4];
-  const harbour = plan.blocks ? 22 : -12;
-  const pierSpacing = (plan.blocks ? 58 : 90) / Math.max(0.01, request.piers);
-  const pierScale = plan.blocks ? 1 : 0.6;
-  for (const shore of request.piers > 0 ? contours(land, 0) : []) {
-    for (let i = 20; i < shore.points.length - 20; i++) {
-      const [x, y] = shore.points[i];
-      if (city.at(x, y) < harbour || Math.hypot(x - lastRoot[0], y - lastRoot[1]) < pierSpacing || river.at(x, y) < 28) continue;
-      const a = shore.points[i - 20];
-      const b = shore.points[i + 20];
-      const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
-      let n: Point = [-(b[1] - a[1]) / length, (b[0] - a[0]) / length];
-      if (land.at(x + n[0] * 14, y + n[1] * 14) > 0) n = [-n[0], -n[1]];
-      const out = (40 + random() * 34) * pierScale;
-      const tip: Point = [x + n[0] * out, y + n[1] * out];
-      if (land.at(...tip) > -22 * pierScale || Math.hypot(tip[0] - lastTip[0], tip[1] - lastTip[1]) < 40 * pierScale) continue;
-      lastRoot = [x, y];
-      lastTip = tip;
-      const head = 14 * pierScale;
-      const path = line([[x - n[0] * 7, y - n[1] * 7], tip]) + (stats.piers % 2 ? ""
-        : line([[tip[0] - n[1] * head, tip[1] + n[0] * head], [tip[0] + n[1] * head, tip[1] - n[0] * head]]));
-      stroke(path, INK, 7.5 * pierScale + 1, { cap: "square" });
-      stroke(path, "#a98457", 5.2 * pierScale + 0.6, { cap: "square" });
-      stats.piers++;
-    }
+    stroke(riverQuayStone, INK, 5.6, { cap: "butt" });
+    stroke(riverQuayStone, STONE, 3.4, { cap: "butt" });
   }
 
-  // ---- bridges ----
+  // ---- bridges (placed before piers so river piers stay clear of crossings) ----
   const bridges: Point[] = [];
   const bridge = (points: Point[], width: number, deck: string, longest: number) => {
     let run: Point[] = [];
@@ -876,6 +1244,101 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     }
   }
 
+  // ---- piers (ocean harbours, lakeshores, and navigable riverfronts) ----
+  /** Whether boats can be carried ashore here: the bank rises gently behind the water, on the side away from `n`. */
+  const gentleBank = (x: number, y: number, n: Point) => [14, 26].every((d) =>
+    elevation.at(x - n[0] * d, y - n[1] * d) - elevation.at(x, y) < d * 0.4);
+  /** Metres to the nearest house with neighbours; a lone farm needs no pier. */
+  const inHamlet = houses.filter((h) => houses.filter((other) => Math.hypot(other.x - h.x, other.y - h.y) < 70).length > 2);
+  const toHouse = (x: number, y: number) => inHamlet.reduce((least, h) => Math.min(least, Math.hypot(h.x - x, h.y - y)), Infinity);
+  /**
+   * The points of a bank where a pier may be tried, in order. A town lines its
+   * whole waterfront; a village has its piers in front of its houses, the
+   * nearest first.
+   */
+  const pierPlaces = (banks: Contour[], margin: number): { points: Point[]; i: number }[] => {
+    const places = banks.flatMap(({ points }) => points.slice(margin, -margin).map((_, k) => ({ points, i: k + margin })));
+    if (plan.blocks) return places;
+    return places.map((place) => ({ ...place, away: toHouse(...place.points[place.i]) }))
+      .filter(({ away }) => away < PIER_REACH_M).sort((a, b) => a.away - b.away);
+  };
+  const pierRoots: Point[] = [];
+  let lastTip: Point = [-1e4, -1e4];
+  const harbour = plan.blocks ? 22 : -40;
+  const maxOpenPiers = plan.blocks
+    ? Infinity
+    : Math.max(request.piers > 0 ? 1 : 0, Math.round((request.kind === "village" ? 4 : 2) * request.piers));
+  const pierSpacing = (plan.blocks ? 58 : 90) / Math.max(0.01, request.piers);
+  const pierScale = plan.blocks ? 1 : 0.6;
+  for (const { points, i } of request.piers > 0 ? pierPlaces(contours(land, 0), 20) : []) {
+    if (stats.piers >= maxOpenPiers) break;
+    const [x, y] = points[i];
+    if (city.at(x, y) < harbour || pierRoots.some((p) => Math.hypot(x - p[0], y - p[1]) < pierSpacing) || river.at(x, y) < 28) continue;
+    const a = points[i - 20];
+    const b = points[i + 20];
+    const length = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let n: Point = [-(b[1] - a[1]) / length, (b[0] - a[0]) / length];
+    if (land.at(x + n[0] * 14, y + n[1] * 14) > 0) n = [-n[0], -n[1]];
+    if (!gentleBank(x, y, n)) continue;
+    const out = (40 + random() * 34) * pierScale;
+    const tip: Point = [x + n[0] * out, y + n[1] * out];
+    if (land.at(...tip) > -22 * pierScale || Math.hypot(tip[0] - lastTip[0], tip[1] - lastTip[1]) < 40 * pierScale) continue;
+    pierRoots.push([x, y]);
+    lastTip = tip;
+    const head = 14 * pierScale;
+    const path = line([[x - n[0] * 7, y - n[1] * 7], tip]) + (stats.piers % 2 ? ""
+      : line([[tip[0] - n[1] * head, tip[1] + n[0] * head], [tip[0] + n[1] * head, tip[1] - n[0] * head]]));
+    stroke(path, INK, 7.5 * pierScale + 1, { cap: "square" });
+    stroke(path, "#a98457", 5.2 * pierScale + 0.6, { cap: "square" });
+    stats.piers++;
+  }
+  const riverRoots: Point[] = [];
+  let lastRiverTip: Point = [-1e4, -1e4];
+  const riverHarbour = plan.blocks ? 6 : -40;
+  const riverPierSpacing = (plan.blocks ? 64 : 92) / Math.max(0.01, request.piers);
+  let nextRiverGap = riverPierSpacing * (0.75 + random() * 0.45);
+  let riverPierCount = 0;
+  for (const { points, i } of request.piers > 0 ? pierPlaces(contours(river, 0), 6) : []) {
+    if (stats.piers >= maxOpenPiers) break;
+    const [x, y] = points[i];
+    if (city.at(x, y) < riverHarbour || land.at(x, y) < 28
+      || riverRoots.some((p) => Math.hypot(x - p[0], y - p[1]) < nextRiverGap)) continue;
+    if (bridges.some((b) => Math.hypot(x - b[0], y - b[1]) < 36)) continue;
+    const n = bankInwardNormal(points, i, 12, river);
+    if (!gentleBank(x, y, n)) continue;
+    const t: Point = [-n[1], n[0]];
+    if (plan.blocks && (city.at(x + t[0] * 16, y + t[1] * 16) < 2 || city.at(x - t[0] * 16, y - t[1] * 16) < 2)) continue;
+    const channelWidth = riverWidthAt(x, y, n);
+    if (channelWidth < (plan.blocks ? 24 : 22)) continue;
+    const nearLanding = riverQuay ? Math.hypot(x - riverQuay.p[0], y - riverQuay.p[1]) < 95 : false;
+    const out = Math.min(channelWidth * 0.25, ((nearLanding ? 14 : 11) + random() * 9) * pierScale);
+    const tip: Point = [x + n[0] * out, y + n[1] * out];
+    if (river.at(...tip) > -2.5 || land.at(...tip) < 14
+      || Math.hypot(tip[0] - lastRiverTip[0], tip[1] - lastRiverTip[1]) < 26 * pierScale) continue;
+    if (bridges.some((b) => Math.hypot(tip[0] - b[0], tip[1] - b[1]) < 32)) continue;
+    // Mix symmetric T-wharves, one-sided L-landings and short straight jetties for an organic riverfront.
+    const head = ((nearLanding ? 12 : 9) + random() * 7) * pierScale;
+    const hA: Point = [tip[0] - t[0] * head, tip[1] - t[1] * head];
+    const hB: Point = [tip[0] + t[0] * head, tip[1] + t[1] * head];
+    const aWet = river.at(...hA) < -1.5 && land.at(...hA) > 12;
+    const bWet = river.at(...hB) < -1.5 && land.at(...hB) > 12;
+    let headPath = "";
+    const kind = riverPierCount % 4;
+    if ((kind === 0 || (nearLanding && kind === 2)) && aWet && bWet) {
+      headPath = line([hA, hB]);
+    } else if (kind === 1 && (aWet || bWet)) {
+      headPath = line([tip, (random() < 0.5 && aWet) || !bWet ? hA : hB]);
+    }
+    riverRoots.push([x, y]);
+    lastRiverTip = tip;
+    nextRiverGap = riverPierSpacing * ((nearLanding ? 0.65 : 0.8) + random() * 0.55);
+    const path = line([[x - n[0] * 5, y - n[1] * 5], tip]) + headPath;
+    stroke(path, INK, 6.2 * pierScale + 1, { cap: "square" });
+    stroke(path, "#a98457", 4.1 * pierScale + 0.6, { cap: "square" });
+    riverPierCount++;
+    stats.piers++;
+  }
+
   // ---- walls, gates and castle ----
   if (walled) {
     const ring = densify([...wallRing, wallRing[0]], 7).slice(0, -1);
@@ -890,23 +1353,9 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     }
     const gate: Point[] = [[-2, -1], [-0.8, -1], [-0.8, -0.5], [0.8, -0.5], [0.8, -1], [2, -1], [2, 1], [0.8, 1], [0.8, 0.5],
       [-0.8, 0.5], [-0.8, 1], [-2, 1]];
-    const gates: Point[] = [];
-    for (const road of roads) {
-      const at = road.points.findIndex((p, i) => i > 0 && city.at(...p) > 0 !== city.at(...road.points[i - 1]) > 0);
-      if (at < 0) continue;
-      const p = road.points[at];
-      if (!stands(p) || gates.some((g) => Math.hypot(g[0] - p[0], g[1] - p[1]) < 30)) continue;
-      let nearest = 0;
-      wallRing.forEach((a, i) => {
-        const b = wallRing[(i + 1) % wallRing.length];
-        const c = wallRing[nearest];
-        const d = wallRing[(nearest + 1) % wallRing.length];
-        if (segmentDistance(p[0], p[1], a, b) < segmentDistance(p[0], p[1], c, d)) nearest = i;
-      });
-      const a = wallRing[nearest];
-      const b = wallRing[(nearest + 1) % wallRing.length];
-      shape(p[0], p[1], 11, Math.atan2(b[1] - a[1], b[0] - a[0]), gate);
-      gates.push(p);
+    for (const { p, angle } of gates) {
+      if (fromCastle(...p) < 6) continue;
+      shape(p[0], p[1], 11, angle, gate);
       stats.gates++;
     }
   }
@@ -939,17 +1388,17 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
     });
   }
 
-  // ---- lighthouse on the most exposed point near the harbour ----
-  if (quay && plan.blocks) {
+  // ---- lighthouse on the most exposed sea headland near the harbour ----
+  if (quay && plan.blocks && sea && sea.at(...quay) < 40) {
     let best = -Infinity;
     let point: Point | null = null;
-    for (const shore of contours(land, 13)) {
+    for (const shore of contours(sea, 13)) {
       for (let i = 0; i < shore.points.length; i += 6) {
         const p = shore.points[i];
         const away = Math.hypot(p[0] - quay[0], p[1] - quay[1]);
         if (city.at(...p) > -25 || away < 120 || away > radius * 1.5 + 150) continue;
         let open = 0;
-        for (let a = 0; a < 16; a++) if (land.at(p[0] + 95 * Math.cos(a * 0.3927), p[1] + 95 * Math.sin(a * 0.3927)) < 0) open++;
+        for (let a = 0; a < 16; a++) if (sea.at(p[0] + 95 * Math.cos(a * 0.3927), p[1] + 95 * Math.sin(a * 0.3927)) < 0) open++;
         const score = open - away / 260;
         if (open >= 8 && score > best) { best = score; point = p; }
       }
@@ -960,30 +1409,6 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
       fill(dot(point[0], point[1], 3.6), "#c8563c");
       stroke(dot(point[0], point[1], 3.6), INK, 1);
     }
-  }
-
-  // ---- bluffs where the land breaks off to the sea ----
-  if (plan.blocks) {
-    // Averaged over land only, so a face runs on down to the water.
-    const ground = frame.map((_x, _y, k) => (land.data[k] > 0 ? 1 : 0));
-    const share = ground.blurred(2);
-    const steep = frame.map((x, y, k) => (ground.data[k] ? slopeAt(x, y) : 0)).blurred(2);
-    // Of a shore turned away from the viewer only the edge shows.
-    const away = (x: number, y: number) => {
-      const south = land.at(x, y + 8) - land.at(x, y - 8);
-      return facesAway(south / (Math.hypot(south, land.at(x + 8, y) - land.at(x - 8, y)) || 1));
-    };
-    const face = frame.map((x, y, k) => Math.min(
-      (steep.data[k] / Math.max(0.05, share.data[k]) - 0.34) * 45 + 5 * noise(x / 48, y / 48, 72) + 1.8 * noise(x / 13, y / 13, 71),
-      land.data[k] - 0.5, (30 + 12 * noise(x / 70, y / 70, 73)) * (1 - 0.7 * away(x, y)) - land.data[k], river.data[k] - 14, -city.data[k] - 9,
-      roadway.at(x, y) - 7,
-    ));
-    drawCliffs(face, (x, y) => {
-      const gx = elevation.at(x + 8, y) - elevation.at(x - 8, y);
-      const gy = elevation.at(x, y + 8) - elevation.at(x, y - 8);
-      const g = Math.hypot(gx, gy) || 1;
-      return [-gx / g, -gy / g];
-    }, pen, 2.9 * mapSizeM / 4200, random);
   }
 
   // ---- trees seen from above, as wide as their place allows, never across a roof ----
@@ -1062,5 +1487,9 @@ export function layoutTown(request: TownLayoutRequest): TownLayout {
       names.push({ text: name, x: spot.p[0], y, size: small });
     }
   }
-  return { shapes, trees, names, stats };
+  return {
+    shapes, trees, names, houses, stats,
+    roads: roads.map(({ source, kind, points, asRouted, fades }) => ({ source, kind, points: asRouted && !fades ? null : points, fades })),
+    lanes: (villageResult?.lanes ?? []).map(({ points, width, fades }) => ({ points, width, fades })),
+  };
 }

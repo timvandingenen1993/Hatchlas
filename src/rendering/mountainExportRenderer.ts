@@ -56,6 +56,7 @@ import {
 import type { MountainIllustrationPreparedFieldSet } from "./mountainIllustrationFields";
 import type { MountainIllustrationFieldInputs } from "./mountainIllustrationFields";
 import {
+  COAST_LACE,
   paintDeepOceanWaves,
   type RiverSpline,
   type WaterOverlay,
@@ -936,6 +937,7 @@ function cropMountainDEM(
     visualWaterCoverage: source.visualWaterCoverage ? crop(source.visualWaterCoverage) : undefined,
     siltDepth: source.siltDepth ? crop(source.siltDepth) : undefined,
     siltCreaseDepth: source.siltCreaseDepth ? crop(source.siltCreaseDepth) : undefined,
+    coastSand: source.coastSand ? crop(source.coastSand) : undefined,
   };
 }
 
@@ -1192,6 +1194,7 @@ interface MountainExportTileSamplingPlan {
     visualCoverage?: number;
     siltDepth?: number;
     siltCreaseDepth?: number;
+    coastSand?: number;
     lakeDepthM?: number;
   };
   /** Non-illustrated tiles: wetland water distance over the whole tile. */
@@ -1342,6 +1345,7 @@ function planMountainExportTileSampling(
     // crisp at the tile's resolution.
     siltDepth: global.siltDepth ? add(global.siltDepth, tileRect) : undefined,
     siltCreaseDepth: global.siltCreaseDepth ? add(global.siltCreaseDepth, tileRect) : undefined,
+    coastSand: global.coastSand ? add(global.coastSand, tileRect) : undefined,
     // Also with the water on the GPU: hedgerow trees keep off the lakes.
     lakeDepthM: global.lakeDepthM ? add(global.lakeDepthM, tileRect) : undefined,
   };
@@ -1546,6 +1550,7 @@ function planTileTerrainGpu(
       waterDistance: optional(context.vegetationWaterDistance),
       siltDepth: optional(global.siltDepth),
       siltCreaseDepth: optional(global.siltCreaseDepth),
+      coastSand: optional(global.coastSand),
     },
     outputWidth: context.outputWidth,
     outputHeight: context.outputHeight,
@@ -2059,6 +2064,7 @@ function sampledTileTerrain(
     flowDirection: sampledOrEmpty(samples, terrain.flowDirection, Int8Array),
     siltDepth: terrain.siltDepth !== undefined ? float(terrain.siltDepth) : undefined,
     siltCreaseDepth: terrain.siltCreaseDepth !== undefined ? float(terrain.siltCreaseDepth) : undefined,
+    coastSand: terrain.coastSand !== undefined ? float(terrain.coastSand) : undefined,
     lakeDepthM: terrain.lakeDepthM !== undefined ? float(terrain.lakeDepthM) : undefined,
   };
 }
@@ -2092,7 +2098,7 @@ function emptyTileTerrain(): TileTerrainFields {
 
 /** Fills the tile DEM from the GPU's packed terrain. */
 function unpackTileTerrain(dem: MountainDEMData, surface: TileTerrainGpuSurface): void {
-  const { elevation, cover, siltDepth, siltCreaseDepth } = surface;
+  const { elevation, cover, siltDepth, siltCreaseDepth, coastSand } = surface;
   const total = cover.length;
   const normalizedElevation = new Float32Array(total);
   const solarInsolation = new Float32Array(total);
@@ -2112,7 +2118,7 @@ function unpackTileTerrain(dem: MountainDEMData, surface: TileTerrainGpuSurface)
     visualWaterMask[index] = packed & TILE_TERRAIN_WATER ? 1 : 0;
   }
   Object.assign(dem, {
-    elevation, normalizedElevation, solarInsolation, biomeType, isOcean, isRiverChannel, visualWaterMask, siltDepth, siltCreaseDepth,
+    elevation, normalizedElevation, solarInsolation, biomeType, isOcean, isRiverChannel, visualWaterMask, siltDepth, siltCreaseDepth, coastSand,
   });
 }
 
@@ -2798,8 +2804,8 @@ function assembleTileWaterOverlay(
     for (let index = 0; index < total; index++) {
       const cf = coastalFoam[index];
       if (cf > waveFoam[index]) waveFoam[index] = cf;
-      if (waveInk && cf > 36) {
-        const t = Math.min(1, Math.max(0, (cf - 36) / (107 - 36)));
+      if (waveInk && cf > 36 * COAST_LACE) {
+        const t = Math.min(1, Math.max(0, (cf / COAST_LACE - 36) / (107 - 36)));
         const s = t * t * (3 - 2 * t);
         waveInk[index] = Math.round(waveInk[index] * (1 - s));
       }

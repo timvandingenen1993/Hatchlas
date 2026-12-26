@@ -4,12 +4,14 @@
  */
 import type { GroundShape } from "../structures/types";
 import type { MountainDEMData } from "../terrain/mountainBaseDEM";
-import { drawCliffs, HILL_BREAK, RIVER_BANK, SHADED_BREAK } from "../townmap/townCliffs";
+import { drawCliffs, HILL_BREAK, RIVER_BANK, SEA_CLIFF, SHADED_BREAK } from "../townmap/townCliffs";
 import { createNoise, createRandom, Field, signedDistance, type Point } from "../townmap/townGeometry";
 import { createPen } from "../townmap/townPen";
+import { lakeInk } from "../townmap/townLakes";
 import { riverInk, riversInMetres } from "../townmap/townRivers";
 import type { ForestInkGeometry, ForestInkMark, TreesFromAbove } from "./forestInkStands";
 import { paintGroundShapes } from "./groundArtwork";
+import { hillPenwork, type HillPen } from "./hillPenwork";
 import { buildRiverBanks } from "./riverBanks";
 import { SHORE_REACH_M, shoreFlowLines, shoreStandCoverage } from "./shoreGrowth";
 
@@ -27,7 +29,7 @@ export interface TerrainCliffs {
 const FLOW_INK = "#4a5a30";
 
 export type CliffTerrain = Pick<MountainDEMData, "width" | "height" | "domainWidthKm" | "elevation" | "slopeDeg" | "isOcean">
-  & Partial<Pick<MountainDEMData, "isRiverChannel" | "riverCourses" | "hillshade" | "lakeDepthM" | "biomeType" | "normalizedElevation" | "temperatureC">>;
+  & Partial<Pick<MountainDEMData, "isRiverChannel" | "riverCourses" | "hillshade" | "lakeDepthM" | "biomeType" | "normalizedElevation" | "temperatureC" | "coastSand">>;
 
 /** Slope above and below a lip, in degrees, and the least it steepens between them. */
 const FLAT_ABOVE_DEG = 22;
@@ -37,13 +39,18 @@ const BREAK_DEG = 6;
 const CLEAR_BREAK_DEG = 3.5;
 /** Open ground below a wood that takes a cliff. */
 const STEEP_UNDER_WOOD_DEG = 19;
-/** The sea has its own bluffs (see townLayout); lakes and rivers keep their banks. */
+/** Slope, in degrees, from which ground beside the sea is a cliff, and how far inland one may stand. */
+const SEA_CLIFF_DEG = 29;
+const SEA_CLIFF_REACH_M = 34;
+/** Other breaks keep this far from the sea cliffs; lakes and rivers have their banks. */
 const SEA_CLEARANCE_M = 48;
 const BANK_CLEARANCE_M = 24;
 const SNOW_CLEARANCE_M = 15;
 const SNOW_COLD = 0.2;
 /** Share of the light on level ground below which a mountainside is dark. */
 const SHADED = 0.8;
+/** How far a river's current shows in a lake, in pixels of the 2048 px map. */
+const LAKE_REACH = 60;
 const SMALLEST_CLIFF_M2 = 650;
 
 /** Marks the patches above 0 that have a clear break somewhere. */
@@ -65,11 +72,11 @@ function clearPatches({ data, width }: Field): Uint8Array {
 /**
  * `woods` are the stand masks on the terrain's grid; `town` the built-up ground,
  * which stays free. `hides` tells whether a tree stands in a river, or a lone
- * one or a tuft of grass stands in front of a cliff or bank.
+ * one stands in front of a cliff or bank; the stands' dotted grass is always hidden.
  */
 export function buildTerrainCliffs(
   terrain: CliffTerrain, woods: readonly Pick<ForestInkGeometry, "mask">[], seed: number, town?: TreesFromAbove,
-  growth = false,
+  growth = false, hillPen?: HillPen | "none",
 ): { cliffs: TerrainCliffs; hides: (tree: ForestInkMark) => boolean; shoreStands?: Float32Array } | undefined {
   const { width, height, domainWidthKm, isOcean, isRiverChannel, lakeDepthM } = terrain;
   const mapM = domainWidthKm * 1000;
@@ -142,29 +149,70 @@ export function buildTerrainCliffs(
   const isShaded = (x: number, y: number) => Boolean(light && levelCells > 0 && light.at(x, y) < SHADED * level / levelCells);
   // The pen work of the rivers comes first: banks, stands and trees lie over it.
   const shapes: GroundShape[] = terrain.riverCourses?.length
-    ? riverInk(riversInMetres(terrain.riverCourses, mapM, terrain), mapM / 2048, seed) : [];
+    ? riverInk(riversInMetres(terrain.riverCourses, mapM, terrain, LAKE_REACH * mapM / 2048), mapM / 2048, seed) : [];
+  const lake = lakeDepthM?.some((depth) => depth > 0) ? signedDistance(grid, (k) => lakeDepthM[k] > 0) : undefined;
+  if (lake) shapes.push(...lakeInk(lake, water, mapM / 2048, seed));
+  const cellAt = (x: number, y: number): number => Math.max(0, Math.min(height - 1, Math.round(y / step))) * width
+    + Math.max(0, Math.min(width - 1, Math.round(x / step)));
+  // Slopes of the land alone: the step down to the sea bed is no cliff.
+  const dry = grid.map((_x, _y, k) => (isOcean[k] ? 0 : 1)).blurred(1);
+  const shoreSlope = grid.map((_x, _y, k) => (isOcean[k] ? 0 : terrain.slopeDeg[k])).blurred(1);
+  const seaCliff = grid.map((x, y, k) => {
+    const inland = -sea.data[k];
+    if (inland < 0 || inland > SEA_CLIFF_REACH_M + 8) return -9;
+    return Math.min(
+      (shoreSlope.data[k] / Math.max(0.2, dry.data[k]) - SEA_CLIFF_DEG) * 0.5 + 1.2 * noise(x / 24, y / 24, 85),
+      inland - 1.5, SEA_CLIFF_REACH_M + 6 * noise(x / 60, y / 60, 86) - inland, -water.data[k] - 12,
+    );
+  }).blurred(1);
+  if (hillPen !== "none") hillPenwork(shapes, {
+    pen: hillPen,
+    heights: smooth(terrain.elevation, 11),
+    slope,
+    toSea: sea,
+    sand: terrain.coastSand,
+    free: (x, y) => {
+      const k = cellAt(x, y);
+      return wood.data[k] < -2 && cliff[k] < 0.4 && seaCliff.data[k] < -1 && sea.data[k] < -3 && water.data[k] < -4;
+    },
+    // Fields lie around the town; their furrows are lines enough.
+    busy: (x, y) => Boolean(town && Math.hypot(x / mapM - town.u, y / mapM - town.v) < town.inner * 1.9),
+    noise,
+    random: createRandom(seed + 21),
+    mapM,
+  });
   drawCliffs(signedDistance(grid, (k) => cliff[k] > 0.5).blurred(1), down, createPen(shapes),
     2.9 * mapM / 4200, createRandom(seed), {
       smallest: SMALLEST_CLIFF_M2,
       paint: (ring) => ring.filter(([x, y]) => isShaded(x, y)).length * 2 > ring.length ? SHADED_BREAK : HILL_BREAK,
     });
+  drawCliffs(seaCliff, down, createPen(shapes), 3.3 * mapM / 4200, createRandom(seed + 3),
+    { smallest: 110, shallowest: 2.4, footWidth: 3, paint: () => SEA_CLIFF });
   const banks = terrain.riverCourses?.length ? buildRiverBanks(terrain.riverCourses, grid, seed) : undefined;
-  // Banks end where the river opens into the sea.
-  const bank = banks?.face.map((_x, _y, k) => Math.min(banks.face.data[k], -sea.data[k] - 5));
+  // Banks end where the river opens into the sea or a lake.
+  const bank = banks?.face.map((_x, _y, k) => Math.min(
+    banks.face.data[k],
+    -sea.data[k] - 5,
+    lake ? -lake.data[k] - 5 : Infinity,
+  ));
   if (banks && bank) {
     drawCliffs(bank, banks.toWater, createPen(shapes), 2.5 * mapM / 4200, createRandom(seed + 5),
-      { smallest: 120, shallowest: 2.2, inkFoot: false, footWidth: 4.5, paint: () => RIVER_BANK });
+      { smallest: 120, shallowest: 2.2, inkFoot: false, footWidth: 4.5, dry: (p) => water.at(...p) < -4, paint: () => RIVER_BANK });
   }
   let shoreStands: Float32Array | undefined;
   if (growth) {
-    const shore = grid.map((_x, _y, k) => Math.min(banks?.distance.data[k] ?? SHORE_REACH_M, -sea.data[k])).blurred(1);
+    const shore = grid.map((_x, _y, k) => Math.min(
+      banks?.distance.data[k] ?? SHORE_REACH_M,
+      -sea.data[k],
+      lake ? -lake.data[k] : Infinity,
+    )).blurred(1);
     const stands = shoreStandCoverage(shore, wood, noise, town);
     shoreStands = stands;
     const free = (x: number, y: number) => {
       const i = Math.max(0, Math.min(width - 1, Math.round(x / step)));
       const j = Math.max(0, Math.min(height - 1, Math.round(y / step)));
       const k = j * width + i;
-      return wood.data[k] < -2 && stands[k] < 0.3 && cliff[k] < 0.5 && (!bank || bank.data[k] < -1);
+      return wood.data[k] < -2 && stands[k] < 0.3 && !((terrain.coastSand?.[k] ?? 0) > 0.55) && cliff[k] < 0.5 && seaCliff.data[k] < 0 && (!bank || bank.data[k] < -1);
     };
     createPen(shapes).fill(shoreFlowLines(shore, free, noise, createRandom(seed + 9), 1.15 * mapM / 4200), FLOW_INK, { alpha: 0.5 });
   }
@@ -173,8 +221,10 @@ export function buildTerrainCliffs(
     shoreStands,
     cliffs: { parts: [{ shapes }], scaleX: 1 / step, scaleY: 1 / step, offsetX: 0, offsetY: 0 },
     hides: (tree) => {
+      // Dotted grass around the stands is as large as a house here.
+      if (tree.role === "grass") return true;
       const foot = Math.round(tree.y);
-      const alone = tree.role === "lone" || tree.role === "grass";
+      const alone = tree.role === "lone";
       // A crown may hang over a river, but no tree stands in it, nor the far end of a wide clump.
       if (!alone) {
         const inWater = (side: number, depth: number) => {

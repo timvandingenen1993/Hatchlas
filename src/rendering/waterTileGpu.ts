@@ -26,7 +26,7 @@ import {
   uniformStruct,
 } from "./tileComputeChain";
 import { hash01 } from "./cartographicStrokeRenderer";
-import { resolveWaterTileSettings, type RiverSpline, type WaterRendererOptions } from "./waterRenderer";
+import { COAST_LACE, resolveWaterTileSettings, type RiverSpline, type WaterRendererOptions } from "./waterRenderer";
 
 export type WaterTileField = "ocean" | "river" | "area" | "biome" | "pool" | "lake" | "open" | "coast";
 export type WaterTileRect = { x: number; y: number; width: number; height: number };
@@ -1005,7 +1005,7 @@ fn coastalSpongyFoam(x: i32, y: i32, d: f32, ms: f32) -> f32 {
 
   let coastFoam = max(shoreLip * 0.92, max(fullHoles * 0.90, openCircles * 0.85));
   if (coastFoam <= 0.015) { return 0.0; }
-  return jsRound(clamp01(coastFoam) * 255.0);
+  return jsRound(clamp01(coastFoam) * ${COAST_LACE} * 255.0);
 }
 
 /** Tones, outline and the readback layout. */

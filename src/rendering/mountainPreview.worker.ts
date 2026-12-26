@@ -844,6 +844,7 @@ function recordParallelLayerProfile(
 
 function splitAnalysisOptions(options: BaseDEMOptions): {
   core: BaseDEMOptions;
+  coreKeyData: Record<string, unknown>;
   lighting: BaseDEMOptions;
 } {
   const {
@@ -852,8 +853,13 @@ function splitAnalysisOptions(options: BaseDEMOptions): {
     verticalExaggeration,
     ...core
   } = options;
+  const { lakeDepthM, ...serializableCore } = core;
   return {
     core,
+    coreKeyData: {
+      ...serializableCore,
+      lakeDepthM: lakeDepthM ? [lakeDepthM.width, lakeDepthM.height, lakeDepthM.data.length] : null,
+    },
     lighting: { sunAzimuthDeg, sunAltitudeDeg, verticalExaggeration },
   };
 }
@@ -1176,6 +1182,7 @@ function buildDraftDEM(source: MountainDEMData, longEdge = 768): MountainDEMData
     visualWaterCoverage: source.visualWaterCoverage ? float(source.visualWaterCoverage) : undefined,
     siltDepth: source.siltDepth ? float(source.siltDepth) : undefined,
     siltCreaseDepth: source.siltCreaseDepth ? float(source.siltCreaseDepth) : undefined,
+    coastSand: source.coastSand ? float(source.coastSand) : undefined,
   };
 }
 
@@ -1345,7 +1352,7 @@ function analyze(request: Extract<MountainPreviewRequest, { type: "analyze" }>):
   profiler?.setMetadata({ width: prepared.width, height: prepared.height });
 
   const split = splitAnalysisOptions(request.options);
-  const nextCoreKey = JSON.stringify([preparedKey, split.core]);
+  const nextCoreKey = JSON.stringify([preparedKey, split.coreKeyData]);
   const nextLightingKey = JSON.stringify(split.lighting);
   const coreChanged = !dem || coreAnalysisKey !== nextCoreKey;
   profiler?.recordCache("DEM processing", !coreChanged);
@@ -1358,8 +1365,10 @@ function analyze(request: Extract<MountainPreviewRequest, { type: "analyze" }>):
       ...split.lighting,
       oceanMask: prepared.oceanMask,
     };
-    const { erosionIterations: evolutionStep = 0, ...evolutionCore } = split.core;
-    const nextEvolutionKey = JSON.stringify([preparedKey, evolutionCore]);
+    const { erosionIterations: evolutionStep = 0 } = split.core;
+    const { erosionIterations: _ignoredEvolutionStep, ...evolutionKeyData } = split.coreKeyData;
+    void _ignoredEvolutionStep;
+    const nextEvolutionKey = JSON.stringify([preparedKey, evolutionKeyData]);
     const evolutionEnabled =
       (split.core.erosionStrength ?? 0) > 0
       && (evolutionStep > 0 || evolutionKey === nextEvolutionKey);

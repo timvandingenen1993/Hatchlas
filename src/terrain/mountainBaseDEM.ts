@@ -101,6 +101,8 @@ export interface MountainDEMData {
   siltDepth?: Float32Array;
   /** Smoothed silt depth the silt crease lines are traced from. */
   siltCreaseDepth?: Float32Array;
+  /** Sand over the land beside the sea, 0..1; town maps only (see coastSand.ts). */
+  coastSand?: Float32Array;
 }
 
 export type MountainBiomeId =
@@ -172,6 +174,8 @@ export interface RiverCourse {
 export interface BaseDEMOptions {
   /** Given courses (town maps): the only rivers drawn, instead of those routed over the terrain. */
   riverCourses?: readonly RiverCourse[];
+  /** Given lake depths in metres (town maps): preserves region lakes whose basin extends past the map edge. */
+  lakeDepthM?: { width: number; height: number; data: Float32Array };
   domainWidthKm?: number;
   domainHeightKm?: number;
   minElevationM?: number;
@@ -1037,15 +1041,14 @@ function classifyCoastalBiomes(
   const cellSizeM = Math.max(1, Math.min(dxMeters, dyMeters));
   const totalCells = width * height;
 
-  // 1. Extract true outer ocean surface (excludes lagoons, back bays, and rivers)
-  const outerOceanMask = extractDeepOpenOceanMask(
-    isOcean,
-    isRiverChannel,
-    width,
-    height,
-  );
+  const mapSpanKm = Math.max(width * dxMeters, height * dyMeters) / 1000;
+  // 1. Extract ocean shoreline distance. On continental/regional maps exclude inland
+  // lagoons and back bays; on close-up town maps (<= 8 km) every ocean arm is real coastline.
+  const coastWaterMask = mapSpanKm <= 8
+    ? isOcean
+    : extractDeepOpenOceanMask(isOcean, isRiverChannel, width, height);
   const coastEDT = exactEuclideanDistanceTransform(
-    outerOceanMask,
+    coastWaterMask,
     width,
     height,
   );
@@ -1056,7 +1059,6 @@ function classifyCoastalBiomes(
   // On regional maps (>10 km across), widen flat sandy dune coasts in physical
   // map units (resolution-independent so preview and 8K/16K exports agree) so
   // spits, barrier beaches, and low bay shores remain readable cartographically.
-  const mapSpanKm = Math.max(width * dxMeters, height * dyMeters) / 1000;
   const beachScale = Math.max(0.15, Math.min(3, coastalBeachWidth));
   const regionalCoastScale =
     (1 + Math.min(3.5, Math.max(0, (mapSpanKm - 10) / 45))) * beachScale;
@@ -1097,10 +1099,19 @@ function classifyCoastalBiomes(
         localSlope >= 45.0 ||
         (materialSlope >= 12.0 && coastalReliefM > elevationRangeM * 0.06);
 
-      if (coastDistanceCells * cellSizeM > shoreWidthM) continue;
-      if (isCliff) {
+      const distM = coastDistanceCells * cellSizeM;
+      if (distM > shoreWidthM) continue;
+      // Narrow warm sand/shingle foreshore transition right at the waterline so shaded
+      // coastal slopes fade cleanly into sand before meeting the bright coastal foam.
+      const foreshoreM = Math.max(
+        minimumShoreWidthM,
+        (10 + 9 * Math.max(0, 1 + noise * 0.7)) * Math.min(2.2, regionalCoastScale),
+      );
+      if (distM <= foreshoreM && localSlope < 34.0) {
+        biomeType[index] = materialSlope < 11.5 ? 11 : 12;
+      } else if (isCliff) {
         biomeType[index] = 14; // Coastal Cliff
-      } else if (materialSlope >= 14.0) {
+      } else if (materialSlope >= 16.0) {
         biomeType[index] = 13; // Rocky Shore
       } else {
         const maxBeachReliefM =
@@ -1109,7 +1120,7 @@ function classifyCoastalBiomes(
         if (
           coastalReliefM <= maxBeachReliefM &&
           materialSlope < 10.5 &&
-          coastDistanceCells * cellSizeM <= Math.max(
+          distM <= Math.max(
             minimumShoreWidthM,
             shoreWidthM / (1 + materialSlope * slopeTaper),
           )
@@ -3272,6 +3283,38 @@ export function processMountainBaseDEM(
     minLakeCells,
     riverThresholdKm2,
   );
+  if (options.lakeDepthM && options.lakeDepthM.width > 0 && options.lakeDepthM.height > 0) {
+    const src = options.lakeDepthM;
+    if (src.width === width && src.height === height) {
+      for (let i = 0; i < totalCells; i++) {
+        if (isOcean[i] === 0 && src.data[i] > lakeDepthM[i]) lakeDepthM[i] = src.data[i];
+      }
+    } else {
+      for (let y = 0; y < height; y++) {
+        const fy = Math.max(0, Math.min(src.height - 1.0001, ((y + 0.5) / height) * src.height - 0.5));
+        const j = Math.floor(fy);
+        const v = fy - j;
+        for (let x = 0; x < width; x++) {
+          const i = y * width + x;
+          if (isOcean[i] !== 0) continue;
+          const fx = Math.max(0, Math.min(src.width - 1.0001, ((x + 0.5) / width) * src.width - 0.5));
+          const ix = Math.floor(fx);
+          const u = fx - ix;
+          const c = j * src.width + ix;
+          const d00 = src.data[c];
+          const d10 = src.data[c + 1];
+          const d01 = src.data[c + src.width];
+          const d11 = src.data[c + src.width + 1];
+          // Avoid feathering lake depth onto dry shore cells unless at least half the footprint is wet.
+          const wet = (d00 > 0 ? (1 - u) * (1 - v) : 0) + (d10 > 0 ? u * (1 - v) : 0)
+            + (d01 > 0 ? (1 - u) * v : 0) + (d11 > 0 ? u * v : 0);
+          if (wet < 0.5) continue;
+          const depth = (d00 * (1 - u) + d10 * u) * (1 - v) + (d01 * (1 - u) + d11 * u) * v;
+          if (depth > lakeDepthM[i]) lakeDepthM[i] = depth;
+        }
+      }
+    }
+  }
   routeLakeBasins(
     lakeBasins,
     elevation,
@@ -3340,13 +3383,52 @@ export function processMountainBaseDEM(
   const maxUpstreamOrder = new Uint8Array(totalCells);
   const matchingUpstreamCount = new Uint8Array(totalCells);
 
+  // Drop isolated coastal river stubs that only cross the threshold right next
+  // to the ocean (e.g. two sub-threshold coastal rills merging near the shore).
+  // Tributaries joining a longer river are always kept via downstream propagation.
+  const activeStream = new Uint8Array(totalCells);
+  const longestUpstreamM = new Float32Array(totalCells);
+  const d8StepM = d8Offsets.map(([dx, dy]) => Math.hypot(dx * dxMeters, dy * dyMeters));
+  const minCoastalRiverM = Math.min(width * dxMeters, height * dyMeters) * 0.012;
+  if (!options.riverCourses) {
+    for (let orderIndex = 0; orderIndex < topologicalCount; orderIndex++) {
+      const idx = topologicalOrder[orderIndex];
+      if (isOcean[idx] !== 0 || rainfallWeightedAreaKm2[idx] < riverThresholdKm2) continue;
+      activeStream[idx] = 1;
+      const dir = flowDirection[idx];
+      if (dir < 0) continue;
+      const nx = (idx % width) + d8Offsets[dir][0];
+      const ny = Math.floor(idx / width) + d8Offsets[dir][1];
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+      const target = ny * width + nx;
+      if (isOcean[target] === 0 && rainfallWeightedAreaKm2[target] >= riverThresholdKm2) {
+        const candidateM = longestUpstreamM[idx] + d8StepM[dir];
+        if (candidateM > longestUpstreamM[target]) longestUpstreamM[target] = candidateM;
+      }
+    }
+    for (let orderIndex = topologicalCount - 1; orderIndex >= 0; orderIndex--) {
+      const idx = topologicalOrder[orderIndex];
+      if (activeStream[idx] === 0) continue;
+      const dir = flowDirection[idx];
+      if (dir < 0) continue;
+      const nx = (idx % width) + d8Offsets[dir][0];
+      const ny = Math.floor(idx / width) + d8Offsets[dir][1];
+      if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+      const target = ny * width + nx;
+      if (isOcean[target] === 1) {
+        if (longestUpstreamM[idx] < minCoastalRiverM) activeStream[idx] = 0;
+      } else if (rainfallWeightedAreaKm2[target] >= riverThresholdKm2) {
+        activeStream[idx] = activeStream[target];
+      }
+    }
+  }
+
   for (let orderIndex = 0; orderIndex < topologicalCount; orderIndex++) {
     const idx = topologicalOrder[orderIndex];
     // Stream order belongs to the active, rain-fed network. Dry headwater
     // twigs must not raise the order of a downstream river merely because
     // their geometric receiver happens to join it.
-    const isActiveStream =
-      isOcean[idx] === 0 && rainfallWeightedAreaKm2[idx] >= riverThresholdKm2;
+    const isActiveStream = activeStream[idx] === 1;
     const upstreamMax = maxUpstreamOrder[idx];
     const order = !isActiveStream
       ? 0
@@ -3404,7 +3486,7 @@ export function processMountainBaseDEM(
     // Every centerline is backed by accumulated routed flow. The former
     // elevation/TPI-only braided-bed shortcut painted whole lowland basins as
     // water, even when no upstream cell reached them.
-    if (!options.riverCourses && isOcean[i] === 0 && area >= riverThresholdKm2) {
+    if (activeStream[i] === 1) {
       let displayOrder = Math.max(1, Math.min(6, strahlerOrder[i]));
       let depth = 0.4 * effectiveWaterStageScale;
       // Bank-full radius in cells at stage 1.

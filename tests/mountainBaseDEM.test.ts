@@ -1713,4 +1713,71 @@ describe('2D Mountain Base DEM & Geomorphic Pipeline', () => {
     expect(lake[4 * width + 32]).toBe(0);
     expect(lake[28 * width + 4]).toBe(0);
   });
+
+  it('prunes isolated short coastal river stubs while keeping longer coastal rivers', () => {
+    // 256x256 coastal terrain (minCoastalRiverM = 256 * 0.012 ~= 3.07 cells).
+    // Ocean sits at y >= 220:
+    // - West half (x < 128): long valley draining south from y = 0..219 into ocean (kept).
+    // - East half (x >= 128): coastal ridge at y = 212 sends land north of y = 212 away from
+    //   the ocean; a tiny south-facing coastal catchment at y = 213..219 converges at x = 192
+    //   and crosses threshold only 2 cells before the sea (pruned).
+    const width = 256;
+    const height = 256;
+    const raw = new Float32Array(width * height);
+    const oceanMask = new Uint8Array(width * height);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = y * width + x;
+        if (y >= 220) {
+          oceanMask[idx] = 1;
+          raw[idx] = 0;
+          continue;
+        }
+        if (x < 128) {
+          const slope = (220 - y) / 220;
+          const v = Math.abs(x - 64) / 64;
+          raw[idx] = 0.08 + 0.55 * slope + 0.25 * v;
+        } else if (y <= 212) {
+          // Drains north to top edge so nothing feeds the east shore from inland.
+          raw[idx] = 0.15 + 0.6 * (y / 212);
+        } else {
+          // Small funnel at y = 217..219 draining into a single mouth at x = 192, y = 219.
+          const southSlope = (220 - y) / 8;
+          const funnel = Math.abs(x - 192) / 64;
+          raw[idx] = 0.08 + 0.03 * southSlope + 0.45 * funnel;
+        }
+      }
+    }
+    const dem = processMountainBaseDEM(raw, width, height, {
+      domainWidthKm: 128,
+      domainHeightKm: 128,
+      minElevationM: 0,
+      maxElevationM: 1200,
+      oceanElevationM: 0,
+      oceanMask,
+      // East funnel converges right at (192, 219) into a 1-2 cell stub above 20 km2,
+      // while the west valley crosses 20 km2 far inland and stays active for >100 cells.
+      riverThresholdKm2: 20,
+      biomeRegionScaleKm: 0,
+      erosionStrength: 0,
+    });
+
+    // Confirm the east funnel genuinely crossed threshold at the mouth before stub pruning.
+    expect(dem.rainfallWeightedAreaKm2[219 * width + 192]).toBeGreaterThanOrEqual(20);
+
+    let westChannelCells = 0;
+    let eastStubCells = 0;
+    for (let y = 0; y < 220; y++) {
+      for (let x = 0; x < 128; x++) {
+        if (dem.isRiverChannel[y * width + x] === 1) westChannelCells++;
+      }
+    }
+    for (let y = 213; y < 220; y++) {
+      for (let x = 128; x < width; x++) {
+        if (dem.isRiverChannel[y * width + x] === 1) eastStubCells++;
+      }
+    }
+    expect(westChannelCells).toBeGreaterThan(40);
+    expect(eastStubCells).toBe(0);
+  });
 });

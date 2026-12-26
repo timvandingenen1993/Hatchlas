@@ -6,10 +6,12 @@
  * segments that touch it.
  */
 import {
+  buildCorridorMask,
   buildRoutingTerrain,
   resolveRoutingParams,
   routeRoad,
   routeSegment,
+  type CorridorRoute,
   type RoutingDemFields,
   type RoutingTerrain,
   type SegmentRoute,
@@ -26,6 +28,9 @@ export type RoadRoutingRequest =
       kind: RoadKind;
       waypoints: MapPoint[];
       settings: RoutingSettings;
+      /** Higher-tier road polylines this road may merge onto when shareCorridors is enabled. */
+      corridors?: CorridorRoute[];
+      corridorKey?: string;
     };
 
 export type RoadRoutingResponse =
@@ -61,7 +66,10 @@ scope.onmessage = (event: MessageEvent<RoadRoutingRequest>) => {
   try {
     const activeTerrain = terrain;
     const params = resolveRoutingParams(request.settings, request.kind);
-    const paramsKey = JSON.stringify(params);
+    const corridor = request.corridors && request.corridors.length > 0
+      ? buildCorridorMask(activeTerrain, request.corridors.map((route) => route.points))
+      : null;
+    const paramsKey = `${JSON.stringify(params)}|${request.corridorKey ?? ""}`;
     const route = routeRoad(activeTerrain, request.waypoints, params, (from, to) => {
       const key = `${from.u},${from.v}>${to.u},${to.v}|${paramsKey}`;
       const cached = segmentCache.get(key);
@@ -71,13 +79,13 @@ scope.onmessage = (event: MessageEvent<RoadRoutingRequest>) => {
         segmentCache.set(key, cached);
         return cached;
       }
-      const segment = routeSegment(activeTerrain, from, to, params);
+      const segment = routeSegment(activeTerrain, from, to, params, corridor);
       segmentCache.set(key, segment);
       if (segmentCache.size > SEGMENT_CACHE_LIMIT) {
         segmentCache.delete(segmentCache.keys().next().value!);
       }
       return segment;
-    });
+    }, corridor, request.corridors);
     post({
       type: "route",
       requestId: request.requestId,

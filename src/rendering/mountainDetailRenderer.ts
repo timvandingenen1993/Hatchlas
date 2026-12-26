@@ -76,6 +76,7 @@ import {
 } from './fullTerrainCameraRenderer';
 import { drawLiveCameraGl, renderFullTerrainCameraGl } from './fullTerrainCameraGl';
 import { sampleScalarField } from './cartographicStrokeRenderer';
+import { COAST_WASH_EARTH, COAST_WASH_SAND, coastWashAt } from './coastSand';
 import type { MountainProfiler } from './mountainProfiler';
 import { blendGroundArtwork, rasterizeGroundArtwork } from './groundArtwork';
 import { blendRoadPixel, rasterizeRoadLayer, roadPropClearanceAt, roadPropClearanceMask, type RoadLayer } from './roadRenderer';
@@ -182,6 +183,13 @@ export interface MountainRenderOptions {
   /** Multiplier for extra detail on lower-relief/foothill faces. */
   mountainFoothillDetailMultiplier?: number;
   mountainBrushedRidges?: RidgeBrush;
+  /**
+   * Height (0..1 of the map's range) from which the mountain illustration is
+   * painted. Lower slopes keep the colour of the ground around them, as on town maps.
+   */
+  mountainRockPaintFrom?: number;
+  /** Paint the mountain illustration on steep faces and high tops only; gentle ground keeps most of its own colour. */
+  mountainRockPaintSteep?: boolean;
   /** Multiplier for the soft biome-specific detail bias. */
   mountainBiomeDetailMultiplier?: number;
   /** Independent hatch pen multiplier. */
@@ -657,8 +665,10 @@ function vegetationGeometryStageFields(options: MountainRenderOptions): Record<s
     rasterPropStandSize: vegetation?.rasterPropStandSize,
     rasterPropPlacementNoiseScale: vegetation?.rasterPropPlacementNoiseScale,
     forestClearing: vegetation?.forestClearing,
+    houseClearings: vegetation?.houseClearings,
     treesFromAbove: vegetation?.treesFromAbove,
     earthCliffs: vegetation?.earthCliffs,
+    hillPen: vegetation?.hillPen,
     coordinateOffsetX: vegetation?.coordinateOffsetX,
     coordinateOffsetY: vegetation?.coordinateOffsetY,
     coordinateStride: vegetation?.coordinateStride,
@@ -700,7 +710,7 @@ const PROP_ONLY_GEOMETRY_FIELDS: ReadonlySet<string> = new Set([
   "propStandColorPartition", "rasterPropDensity", "mountainBoulderDensity",
   "mountainBoulderSize", "rasterPropCellSize", "rasterPropScale",
   "rasterPropClustering", "rasterPropStandSize", "rasterPropPlacementNoiseScale",
-  "forestClearing", "treesFromAbove", "earthCliffs",
+  "forestClearing", "houseClearings", "treesFromAbove", "earthCliffs", "hillPen",
   "forestSeed", "standAccentTrees", "standJoin", "biomeBlend", "inkFillDensity",
   "inkEdgeDensity", "inkEdgeRows", "inkEdgeDepth", "inkMeadowTrees", "inkGrass",
   "inkLight", "showStandDebug",
@@ -1920,7 +1930,7 @@ function applyFarmlandRGB(
     const rawPhase = (vCurved * parcelPx) / furrowPx;
     const phase = rawPhase - Math.floor(rawPhase);
     const dFurrow = Math.min(phase, 1 - phase) * furrowPx;
-    const strokeHalf = 0.28 * domainScale;
+    const strokeHalf = 0.28 * domainScale * (1 + 0.13 * Math.max(0, farmland.parcelScale - 4));
     const headland = smoothStepJs(1.25 * domainScale, 2.4 * domainScale, edgeDist);
     const furrowInk = Math.min(
       0.85,
@@ -1953,11 +1963,13 @@ function applyFarmlandRGB(
     }
   }
 
+  const borderPen = 1 + 0.16 * Math.max(0, farmland.parcelScale - 4);
   const borderInk = Math.min(
     0.85,
-    (1 - smoothStepJs(0.32 * domainScale, 0.82 * domainScale, edgeDist)) *
+    (1 - smoothStepJs(0.32 * domainScale * borderPen, 0.82 * domainScale * borderPen, edgeDist)) *
       farmMask *
       0.38 *
+      borderPen *
       farmland.intensity,
   );
   if (borderInk > 0.01) {
@@ -3255,8 +3267,10 @@ function renderDetail(
             resolvedForestSettings.inkCharcoal, resolvedForestSettings.inkInterruptions]) : '',
           roadLayer ? 'has-roads' : 'no-roads',
           waterOverlay,
+          vegetationGeometry?.stands,
         ],
         () => rasterizeFarmlandHedgerows({
+          woods: vegetationGeometry?.stands?.map((stand) => stand.geometry),
           width,
           height,
           window: { x0, y0, x1, y1 },
@@ -3340,6 +3354,7 @@ function renderDetail(
           tpi: dem.tpi,
           insolation: dem.solarInsolation,
           siltDepth: dem.siltDepth,
+          coastSand: dem.coastSand,
           contourElevation: showContours ? contourElevation : undefined,
           backgroundTone: vegetationOverlay?.backgroundTone,
           backgroundNoise: vegetationOverlay?.backgroundNoise,
@@ -3418,6 +3433,8 @@ function renderDetail(
         motifShadowStrength: options.vegetation?.motifShadowStrength ?? 0,
         oceanWaveInkOpacity,
         foamStrength,
+        rockPaintFrom: options.mountainRockPaintFrom,
+        rockPaintSteep: options.mountainRockPaintSteep,
         waterRiverBankHalo,
         waterCenterSheen,
         farmTowns,
@@ -3514,6 +3531,7 @@ function renderDetail(
       }
     }
   }
+  const coastWash = new Float32Array(4);
   if (!composed) for (let y = y0; y < y1; y++) for (let i = y * width + x0; i < y * width + x1; i++) {
     const idx4 = i * 4;
     // Props are the foreground surface of the map. Keep this coverage value
@@ -3526,6 +3544,11 @@ function renderDetail(
       (vegetationOverlay?.rasterPropCharcoalAlpha?.[i] ?? 0) / 255,
     );
     const normElev = dem.normalizedElevation[i];
+    let rockPaint = options.mountainRockPaintFrom
+      ? smoothStepJs(options.mountainRockPaintFrom, options.mountainRockPaintFrom + 0.16, normElev) : 1;
+    if (options.mountainRockPaintSteep) {
+      rockPaint *= 0.25 + 0.75 * Math.max(smoothStepJs(10, 26, dem.slopeDeg[i]), smoothStepJs(0.75, 0.92, normElev));
+    }
     const shade = dem.hillshade[i];
     const ao = dem.ambientOcclusion[i];
     const effectiveShade = 1 - hillshadeStrength * (1 - shade * (1.0 - aoStrength + aoStrength * ao));
@@ -3761,6 +3784,7 @@ function renderDetail(
             tpi: dem.tpi?.[i] ?? 0,
             insolation: dem.solarInsolation?.[i] ?? 0.5,
             noise: washNoise,
+            cool: rockPaint,
           }, getVegetationWashRGB(20, vegetationBiomeColors))
           : washColor;
         r = Math.max(0, Math.min(255, Math.round(tinted[0] * washShade)));
@@ -4325,7 +4349,7 @@ function renderDetail(
       const oceanWaveInkAlpha = showWaterDetails
         ? ((waterOverlay.oceanWaveInkAlpha?.[i] ?? 0) / 255) *
           (1 - rasterPropCoverage) * oceanWaveInkOpacity *
-          Math.max(0, 1 - foamAlpha * 1.6)
+          Math.max(0, 1 - foamAlpha * 2.5)
         : 0;
       if (oceanWaveInkAlpha > 0) {
         const finalAlpha = Math.min(0.92, oceanWaveInkAlpha);
@@ -4334,8 +4358,8 @@ function renderDetail(
         b = blendContourColor(b, oceanWaveInkColor[2], finalAlpha);
       }
       if (foamAlpha > 0) {
-        const foamColor = mixRGB(waterShallowColor, [238, 244, 238], Math.min(1, 0.56 * foamStrength));
-        const finalAlpha = Math.min(1, Math.min(0.62, foamAlpha * 0.64) * foamStrength);
+        const foamColor = mixRGB(waterShallowColor, [238, 244, 238], Math.min(1, (0.56 + 0.22 * smoothstep01((foamAlpha - 0.6) / 0.18)) * foamStrength));
+        const finalAlpha = Math.min(0.9, foamAlpha * foamStrength);
         r = blendContourColor(r, Math.round(foamColor[0]), finalAlpha);
         g = blendContourColor(g, Math.round(foamColor[1]), finalAlpha);
         b = blendContourColor(b, Math.round(foamColor[2]), finalAlpha);
@@ -4349,7 +4373,7 @@ function renderDetail(
     // vegetation props remain above the illustration, as in the other layers.
     let mountainIllustrationAlpha = 0;
     if (mountainIllustrationRGBA) {
-      mountainIllustrationAlpha = mountainIllustrationRGBA[idx4 + 3] / 255;
+      mountainIllustrationAlpha = mountainIllustrationRGBA[idx4 + 3] / 255 * rockPaint;
       r = blendContourColor(r, mountainIllustrationRGBA[idx4], mountainIllustrationAlpha);
       g = blendContourColor(g, mountainIllustrationRGBA[idx4 + 1], mountainIllustrationAlpha);
       b = blendContourColor(b, mountainIllustrationRGBA[idx4 + 2], mountainIllustrationAlpha);
@@ -4360,9 +4384,9 @@ function renderDetail(
     // color boundary remains legible without flattening their relief. Only
     // the material share is re-tinted: mountain ink stays on top of washes.
     const mountainMaterialAlpha = Math.max(0,
-      mountainIllustrationAlpha - (mountainInkAlpha?.[i] ?? 0) / 255);
+      mountainIllustrationAlpha - (mountainInkAlpha?.[i] ?? 0) / 255 * rockPaint);
     if (standCover > 0 && mountainMaterialRGBA) {
-      const materialAlpha = mountainMaterialRGBA[idx4 + 3] / 255;
+      const materialAlpha = mountainMaterialRGBA[idx4 + 3] / 255 * rockPaint;
       if (materialAlpha > 0) {
         groundR = blendContourColor(groundR, mountainMaterialRGBA[idx4], materialAlpha);
         groundG = blendContourColor(groundG, mountainMaterialRGBA[idx4 + 1], materialAlpha);
@@ -4390,6 +4414,24 @@ function renderDetail(
         groundG = blendContourColor(groundG, vegetationTransitionWashRGB[washOffset + 1], transitionAlpha);
         groundB = blendContourColor(groundB, vegetationTransitionWashRGB[washOffset + 2], transitionAlpha);
       }
+    }
+
+    // Sand and bare earth over the shore and open slopes, as in the shader.
+    const coastSand = layer !== 'vegetation_patterns' || hasWaterWash || dem.isOcean[i] > 0 || dem.isRiverChannel[i] > 0
+      ? 0 : dem.coastSand?.[i] ?? 0;
+    if (coastSand > 0) {
+      const shoreInk = showWaterDetails && waterOverlay
+        ? Math.max((waterOverlay.outlineBankAlpha?.[i] ?? waterOverlay.bankAlpha[i]) / 255, (waterOverlay.crestAlpha?.[i] ?? 0) / 255)
+        : 0;
+      const washShade = 0.55 + 0.45 * effectiveShade;
+      coastWashAt(coastSand, coastWash);
+      const sandiness = Math.max(0, Math.min(1, (coastSand - COAST_WASH_EARTH) / (COAST_WASH_SAND - COAST_WASH_EARTH)));
+      const flatten = 0.72 * sandiness * sandiness * (3 - 2 * sandiness);
+      const sandShade = washShade + (Math.max(washShade, 0.94) - washShade) * flatten;
+      const alpha = coastWash[3] * (1 - shoreInk);
+      r = blendContourColor(r, coastWash[0] * sandShade, alpha);
+      g = blendContourColor(g, coastWash[1] * sandShade, alpha);
+      b = blendContourColor(b, coastWash[2] * sandShade, alpha);
     }
 
     // Forest stands hide the linework beneath them, across their whole area.

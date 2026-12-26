@@ -2,12 +2,11 @@
  * Structures inspector tab: roads (routed over the terrain) and towns.
  */
 import { useState, type ReactNode } from "react";
-import { Eye, EyeOff, Loader2, Map as MapIcon, Plus, RotateCcw, Shuffle, Trash2, Upload, X } from "lucide-react";
+import { Check, Eye, EyeOff, GitBranch, Loader2, Map as MapIcon, Plus, RotateCcw, Shuffle, Trash2, Upload, X } from "lucide-react";
 import { InspectorColor, InspectorFold, InspectorNote, InspectorSection, InspectorSelect, InspectorToggle } from "./InspectorParts";
 import { NumericControl } from "./NumericControl";
 import { RoadStylePreview } from "./RoadStylePreview";
 import { BRIDGE_DECKS } from "../rendering/roadRenderer";
-import { generatePOIName } from "../utils/fantasyNames";
 import type { StructuresEditor } from "../structures/useStructuresEditor";
 import { settlementIconUrl, townIconUrl } from "../structures/iconStore";
 import {
@@ -36,6 +35,7 @@ import {
 interface StructuresPanelProps {
   editor: StructuresEditor;
   onStartRoad: () => void;
+  onBranchRoad?: () => void;
   onStartTown: () => void;
   /** On a town map: only its roads and lettering, nothing about placing towns. */
   onTownMap?: boolean;
@@ -147,7 +147,7 @@ function RoadTypeControls({ kind, value, style, onChange, onReset }: {
   </InspectorFold>;
 }
 
-export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onTownMap = false }: StructuresPanelProps) {
+export function StructuresPanel({ editor, onStartRoad, onBranchRoad, onStartTown, townMap, onTownMap = false }: StructuresPanelProps) {
   const {
     structures, routes, routingRoadIds, routing, setRouting, selection, setSelection, icons,
     roadStyle, setRoadStyle, townStyle, setTownStyle,
@@ -202,9 +202,25 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onT
         <InspectorSelect label="Type" value={selectedRoad.kind}
           options={(Object.keys(ROAD_KIND_LABELS) as RoadKind[]).map((kind) => [kind, ROAD_KIND_LABELS[kind]] as const)}
           onChange={(kind) => editor.updateRoad(selectedRoad.id, { kind })} />
+        {selectedRoad.waypoints.length > 0 && (
+          <div className="flex items-center gap-1.5 pt-1">
+            <button type="button"
+              onClick={() => (onBranchRoad ? onBranchRoad() : editor.branchFromSelectedRoad())}
+              title="Start a new branch road from the selected point (or road end) to form a Y/T junction"
+              className="flex flex-1 items-center justify-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-500/25">
+              <GitBranch size={12} /> Branch here
+            </button>
+            <button type="button"
+              onClick={() => setSelection(null)}
+              title="Finish editing this road (Enter / Esc)"
+              className="flex items-center justify-center gap-1 rounded border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/10">
+              <Check size={12} /> Finish
+            </button>
+          </div>
+        )}
         <InspectorFold title="Route details">
           {selectedRoad.waypoints.length < 2
-            ? <InspectorNote>Click the map to add at least two points.</InspectorNote>
+            ? <InspectorNote>Click the map, a town, or an existing road to place points and snap junctions.</InspectorNote>
             : selectedRoute && <div className="grid grid-cols-[auto_auto] justify-between gap-x-3 gap-y-0.5 text-[12px]">
               <Stat label="Length" value={`${selectedRoute.lengthKm.toFixed(1)} km`} />
               <Stat label="Total climb" value={`${Math.round(selectedRoute.ascentM).toLocaleString()} m`} />
@@ -213,7 +229,7 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onT
               {selectedRoute.fordCount > 0 && <Stat label="Fords" value={String(selectedRoute.fordCount)} />}
             </div>}
           {selectedRoute?.blocked && <InspectorNote>Part of this road is cut off by sea or lake and is drawn as a straight line.</InspectorNote>}
-          <InspectorNote>Click the road to add a steering point. Drag points to move them (or use the Select tool, V); Delete removes the selected point; Enter finishes the road.</InspectorNote>
+          <InspectorNote>Click another road or town to snap a T/Y junction. Shift+click any road to branch off it; hold Alt to bypass snapping; click the selected road to insert a point; Enter finishes.</InspectorNote>
         </InspectorFold>
       </div>}
     </InspectorSection>
@@ -226,12 +242,19 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onT
           onChange={(value) => setRouting((previous) => ({ ...previous, maxGradePct: value * 100 }))} />
         <NumericControl label="Slope avoidance" value={routing.slopeAvoidance} min={0} max={3} step={0.1} unit="×"
           defaultValue={DEFAULT_ROUTING_SETTINGS.slopeAvoidance}
-          title="How strongly roads detour to stay on gentle ground below the maximum grade."
+          title="How strongly roads detour onto flat ground to avoid grades and steep side-slopes."
           onChange={(value) => setRouting((previous) => ({ ...previous, slopeAvoidance: value }))} />
+        <NumericControl label="Ridge avoidance" value={routing.ridgeAvoidance} min={0} max={3} step={0.1} unit="×"
+          defaultValue={DEFAULT_ROUTING_SETTINGS.ridgeAvoidance}
+          title="How strongly roads stay off exposed mountain ridges and prefer valley floors and passes."
+          onChange={(value) => setRouting((previous) => ({ ...previous, ridgeAvoidance: value }))} />
         <NumericControl label="Forest avoidance" value={routing.forestAvoidance} min={0} max={3} step={0.1} unit="×"
           defaultValue={DEFAULT_ROUTING_SETTINGS.forestAvoidance}
           title="How strongly roads steer around forest and shrub stands. Uses the stands drawn on the Map view."
           onChange={(value) => setRouting((previous) => ({ ...previous, forestAvoidance: value }))} />
+        <InspectorToggle label="Share road corridors" checked={routing.shareCorridors}
+          title="Let secondary roads and tracks merge into existing higher-tier highways and share their bridges."
+          onChange={(shareCorridors) => setRouting((previous) => ({ ...previous, shareCorridors }))} />
       </InspectorFold>
       <InspectorFold title="Water crossings">
         <NumericControl label="Bridge reluctance" value={routing.bridgeReluctanceKm} min={0} max={10} step={0.1} unit="km"
@@ -297,8 +320,10 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onT
         <Plus size={12} /> Place town
       </button>}>
       {structures.towns.length === 0
-        ? <InspectorNote>Click Place town, then click the map. Drag a town with the Select tool (V) to move it.</InspectorNote>
-        : <div className="flex flex-col gap-0.5">
+        ? <InspectorNote>Click Place town, then click the map. Towns snap to nearby flat ground and shorelines (hold Alt to place freely).</InspectorNote>
+        : <>
+          <InspectorNote>Drag a town to move it; towns snap to nearby flat ground and shorelines (hold Alt to place freely).</InspectorNote>
+          <div className="flex flex-col gap-0.5">
           {structures.towns.map((town) => <ListRow key={town.id} selected={selectedTown?.id === town.id}
             onSelect={() => setSelection({ kind: "town", id: town.id })}
             actions={<button type="button" className={iconButton} aria-label={`Delete ${town.name}`} onClick={() => editor.deleteTown(town.id)}>
@@ -307,14 +332,15 @@ export function StructuresPanel({ editor, onStartRoad, onStartTown, townMap, onT
             <img src={townIconUrl(town, icons)} alt="" className="h-4 w-4 shrink-0 object-contain" />
             <span className="truncate">{town.name || "Unnamed"}</span>
           </ListRow>)}
-        </div>}
+        </div>
+        </>}
       {selectedTown && <div className="mt-2 flex flex-col gap-1 border-t border-white/5 pt-2">
         <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">
             <TextField label="Name" value={selectedTown.name} onChange={(name) => editor.updateTown(selectedTown.id, { name })} />
           </div>
           <button type="button" className={iconButton} title="Random name" aria-label="Random name"
-            onClick={() => editor.updateTown(selectedTown.id, { name: generatePOIName("town", Math.floor(Math.random() * 1e9)) })}>
+            onClick={() => editor.randomizeTownName(selectedTown.id)}>
             <Shuffle size={12} />
           </button>
         </div>

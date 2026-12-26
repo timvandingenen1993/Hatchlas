@@ -18,6 +18,7 @@ import { renderDebugDiagnosticMap } from '../rendering/debugRenderer';
 import { BIOMES } from '../core/biomes';
 import { ROCK_SOIL_DEFINITIONS } from '../types/map';
 import { generatePOIName } from '../utils/fantasyNames';
+import { sampleWorldGridEnvironment } from '../utils/siteNameEnvironment';
 import type { MapData, ToolSettings, ElevationProfileSample, POI } from '../types/map';
 
 interface ViewportProps {
@@ -297,9 +298,24 @@ export const Viewport: React.FC<ViewportProps> = ({
     }
 
     if (settings.activeTool === 'poi') {
+      const env = sampleWorldGridEnvironment(
+        {
+          width: mapData.width,
+          height: mapData.height,
+          seaLevel: mapData.config.seaLevel,
+          elevation: mapData.elevation,
+          temperature: mapData.temperature,
+          riverFlux: mapData.riverFlux,
+          biomes: mapData.biomes,
+          riverThreshold: mapData.config.riverThreshold,
+        },
+        coords.mapX,
+        coords.mapY,
+        mapData.pois.map((p) => p.name),
+      );
       const newPOI: POI = {
         id: `poi-${Date.now()}`,
-        name: generatePOIName(settings.selectedPOICategory, Date.now()),
+        name: generatePOIName(settings.selectedPOICategory, Date.now(), env),
         category: settings.selectedPOICategory,
         x: coords.mapX,
         y: coords.mapY,

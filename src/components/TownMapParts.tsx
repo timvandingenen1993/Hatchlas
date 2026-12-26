@@ -94,9 +94,13 @@ export function TownMapPanel({ layer }: { layer: TownLayer }) {
     <InspectorSection title="Walls and places">
       <InspectorToggle label="Town wall" checked={plan.walls} onChange={(walls) => setLayout({ walls })} />
       <InspectorToggle label="Keep" checked={plan.keep} onChange={(keep) => setLayout({ keep })} />
-      {blocks && amount("landmarks", "Landmarks", "Churches, abbeys, halls, manors, granaries and barracks.")}
-      {(layout?.stats.piers || plan.piers !== 1) ? amount("piers", "Piers", "Piers along the harbour.") : null}
-      {blocks && amount("greenery", "Gardens and parks", "Greens and gardens between the blocks.")}
+      {amount("landmarks", "Landmarks", blocks
+        ? "Churches, abbeys, halls, manors, granaries and barracks."
+        : "Chapel, watermill, village inn, and landing sheds.")}
+      {(layout?.stats.piers || plan.piers !== 1) ? amount("piers", "Piers", "Piers along the harbour or lakeshore.") : null}
+      {amount("greenery", blocks ? "Gardens and parks" : "Greens and orchards", blocks
+        ? "Greens and gardens between the blocks."
+        : "Village green, pond, and orchard trees.")}
     </InspectorSection>
 
     <InspectorSection title="Town colors">

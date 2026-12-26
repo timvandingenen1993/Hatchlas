@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  buildCorridorMask,
   buildRoutingTerrain,
+  finalizeRoute,
   HARD_GRADE_RATIO,
   pointToCell,
   resolveRoutingParams,
@@ -322,5 +324,144 @@ describe('road routing', () => {
     expect(terrain.cellWidthM).toBe(CELL_M * 3);
     expect(terrain.water[16 * 32 + 16]).toBe(WATER_RIVER);
     expect(terrain.riverSize[16 * 32 + 16]).toBe(3);
+  });
+
+  it('leaves a steep side-slope for a flat valley bench (cross-slope earthwork penalty)', () => {
+    // North of y = 58 is a 24% south-facing slope; south of y = 58 is a flat valley floor.
+    // Endpoints at (10, 52) and (86, 52) are level with each other (0% directional grade along y = 52),
+    // but a highway prefers descending gently onto the flat valley bench instead of cutting sideways across the slope.
+    const dem = makeDem((_x, y) => (y >= 58 ? 0 : (58 - y) * CELL_M * 0.24));
+    const terrain = buildRoutingTerrain(dem);
+    const params = resolveRoutingParams(settings({ slopeAvoidance: 2, ridgeAvoidance: 0 }), 'highway');
+    const segment = routeSegment(terrain, at(10, 52), at(86, 52), params);
+    expect(segment.found).toBe(true);
+    const midCells = segment.cells.filter((cell) => {
+      const x = cell % SIZE;
+      return x >= 35 && x <= 60;
+    });
+    const avgMidY = midCells.reduce((sum, cell) => sum + Math.floor(cell / SIZE), 0) / midCells.length;
+    expect(avgMidY).toBeGreaterThan(56);
+  });
+
+  it('detours around a steep cliff wall rather than brute-forcing past the hard grade', () => {
+    // A 2-cell-thick vertical cliff barrier (45% grade) blocking x = 48 for y < 74, open flat pass for y >= 74.
+    const dem = makeDem((x, y) => {
+      if (y >= 74) return 0;
+      const d = Math.abs(x - 48);
+      return d <= 2 ? (3 - d) * CELL_M * 0.45 : 0;
+    });
+    const terrain = buildRoutingTerrain(dem);
+    const params = resolveRoutingParams(settings({ maxGradePct: 12 }), 'highway');
+    const segment = routeSegment(terrain, at(20, 30), at(76, 30), params);
+    expect(segment.found).toBe(true);
+    const maxY = Math.max(...segment.cells.map((cell) => Math.floor(cell / SIZE)));
+    expect(maxY).toBeGreaterThanOrEqual(73);
+  });
+
+  it('avoids riding along an exposed mountain ridge crest when a valley alternative exists', () => {
+    // East-west ridge centered along y = 48, sloping at 15% down to flat valleys at y <= 24 and y >= 72.
+    // Staying on y = 48 has 0% grade, but high positive TPI (exposed ridge crest);
+    // with ridgeAvoidance on, a highway drops off the crest into the valley instead of riding the ridge.
+    const dem = makeDem((_x, y) => {
+      const distFromCrest = Math.abs(y - 48);
+      return Math.max(0, 72 - distFromCrest * 3);
+    });
+    const terrain = buildRoutingTerrain(dem);
+    const ridgeRoute = routeSegment(
+      terrain,
+      at(8, 48),
+      at(88, 48),
+      resolveRoutingParams(settings({ ridgeAvoidance: 0, slopeAvoidance: 1 }), 'highway'),
+    );
+    const valleyRoute = routeSegment(
+      terrain,
+      at(8, 48),
+      at(88, 48),
+      resolveRoutingParams(settings({ ridgeAvoidance: 2.5, slopeAvoidance: 0.4 }), 'highway'),
+    );
+    const maxOffsetFromCrest = (cells: number[]) =>
+      Math.max(...cells.map((cell) => Math.abs(Math.floor(cell / SIZE) - 48)));
+    expect(maxOffsetFromCrest(ridgeRoute.cells)).toBeLessThan(4);
+    expect(maxOffsetFromCrest(valleyRoute.cells)).toBeGreaterThanOrEqual(8);
+  });
+
+  it('merges a secondary road onto a higher-tier highway corridor and shares its bridge', () => {
+    // Wide river at x = 48; highway runs east-west along y = 30 with a bridge at (48, 30).
+    // A secondary road starts at (15, 44) and goes to (82, 44) — parallel to the highway, 14 cells south.
+    const dem = makeDem(() => 10, (x) => (Math.abs(x - 48) <= 2 ? 4 : 0));
+    const terrain = buildRoutingTerrain(dem);
+    const highway = routeRoad(
+      terrain,
+      [at(10, 30), at(86, 30)],
+      resolveRoutingParams(settings({ allowFords: false }), 'highway'),
+    );
+    const corridor = buildCorridorMask(terrain, [highway.points]);
+    const solo = routeRoad(
+      terrain,
+      [at(15, 44), at(82, 44)],
+      resolveRoutingParams(settings({ allowFords: false }), 'road'),
+    );
+    const merged = routeRoad(
+      terrain,
+      [at(15, 44), at(82, 44)],
+      resolveRoutingParams(settings({ allowFords: false }), 'road'),
+      undefined,
+      corridor,
+    );
+    // Without corridor sharing, the road crosses straight at y ~= 44; with corridor sharing,
+    // it merges north onto the highway at y ~= 30 and reuses its bridge.
+    expect(Math.abs(bridgeRow(solo) - 44.5)).toBeLessThan(4);
+    expect(Math.abs(bridgeRow(merged) - 30.5)).toBeLessThan(4);
+  });
+
+  it('prunes local fishhook backtrack spikes without skipping user waypoints', () => {
+    const terrain = buildRoutingTerrain(makeDem(() => 10));
+    const params = resolveRoutingParams(settings(), 'highway');
+    // Synthetic cell path going east with a fishhook that hooks north, backtracks west, then resumes east.
+    const cells: number[] = [];
+    for (let x = 10; x <= 42; x++) cells.push(48 * SIZE + x);
+    for (let y = 47; y >= 44; y--) cells.push(y * SIZE + 42);
+    for (let x = 41; x >= 36; x--) cells.push(44 * SIZE + x);
+    for (let y = 43; y >= 41; y--) cells.push(y * SIZE + 36);
+    for (let x = 37; x <= 80; x++) cells.push(41 * SIZE + x);
+
+    const route = finalizeRoute(terrain, cells, params);
+    // Monotonic eastward progress once the fishhook is pruned (no westward backtrack).
+    for (let i = 1; i < route.points.length; i++) {
+      expect(route.points[i].u).toBeGreaterThanOrEqual(route.points[i - 1].u - 1e-4);
+    }
+  });
+
+  it('preserves sharp intermediate town waypoints through smoothing and backtrack pruning', () => {
+    const terrain = buildRoutingTerrain(makeDem(() => 10));
+    const params = resolveRoutingParams(settings(), 'highway');
+    // Road enters a sharp coastal peninsula waypoint at (24, 48) and exits back east toward (60, 56).
+    const town = at(24, 48);
+    const route = routeRoad(terrain, [at(60, 40), town, at(60, 56)], params);
+    const minDistCells = Math.min(
+      ...route.points.map((p) => Math.hypot((p.u - town.u) * SIZE, (p.v - town.v) * SIZE)),
+    );
+    expect(minDistCells).toBeLessThan(1.0);
+  });
+
+  it('straightens sharp Z-kink detours across a river crossing', () => {
+    // Vertical 1-cell river along x = 48.
+    const dem = makeDem(() => 10, (x) => (x === 48 ? 3 : 0));
+    const terrain = buildRoutingTerrain(dem);
+    const params = resolveRoutingParams(settings({ allowFords: false }), 'highway');
+    // Synthetic cell path approaching NE toward x = 47, jogging sharp SSE across the river,
+    // then turning sharply back NE (classic crossing Z-kink).
+    const cells: number[] = [];
+    for (let i = 0; i <= 8; i++) cells.push((56 - i) * SIZE + (39 + i)); // (39,56) -> (47,48)
+    cells.push(49 * SIZE + 48, 50 * SIZE + 48, 51 * SIZE + 49); // sharp SSE jag across x=48
+    for (let i = 1; i <= 8; i++) cells.push((51 - i) * SIZE + (49 + i)); // (50,50) -> (57,43)
+
+    const route = finalizeRoute(terrain, cells, params);
+    expect(route.bridgeCount).toBe(1);
+    const bridge = route.bridges[0];
+    const from = route.points[bridge.from];
+    const to = route.points[bridge.to];
+    // Bridge should proceed generally NE (dy <= 0) instead of jagging sharply south (dy > 0).
+    expect(to.v - from.v).toBeLessThanOrEqual(0.01);
   });
 });
