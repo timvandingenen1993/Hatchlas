@@ -17,6 +17,7 @@
  * make layers on the GPU then draw into the arrays, and only the finished
  * tile is read back.
  */
+import { COAST_WASH, COAST_WASH_EARTH, COAST_WASH_SAND } from "./coastSand";
 import { LINEAR_TO_SRGB, LINEAR_TO_SRGB_STEPS, SRGB_TO_ABSORPTION } from "./forestInkRenderer";
 import {
   drawPass,
@@ -40,7 +41,7 @@ export const COMPOSITE_U8_LAYERS = [
 /** Float layers, in texture-array order (F32_* in the shader). */
 export const COMPOSITE_F32_LAYERS = [
   "normElev", "hillshade", "ambientOcclusion", "slope", "tpi", "insolation", "siltDepth",
-  "contourElevation", "backgroundTone", "backgroundNoise", "backgroundDryness", "siltCrease",
+  "contourElevation", "backgroundTone", "backgroundNoise", "backgroundDryness", "siltCrease", "coastSand",
 ] as const;
 /**
  * RGBA layers, in texture-array order (RGBA_* in the shader). The two water
@@ -94,6 +95,10 @@ export interface VegetationCompositeGlInput {
   oceanWaveInkOpacity: number;
   /** Multiplier on how white and how opaque the foam is. */
   foamStrength?: number;
+  /** See MountainRenderOptions.mountainRockPaintFrom; 0 paints it everywhere. */
+  rockPaintFrom?: number;
+  /** See MountainRenderOptions.mountainRockPaintSteep. */
+  rockPaintSteep?: boolean;
   waterRiverBankHalo?: number;
   waterCenterSheen?: number;
   /** Settlements `[worldX, worldY, radiusPx]` driving surrounding farmland. */
@@ -232,6 +237,8 @@ uniform float uFarmPastureShare;
 uniform float uFarmHedgerowDensity;
 uniform int uFarmClearForests;
 uniform float uFarmShowThrough;
+uniform float uRockPaintFrom;
+uniform int uRockPaintSteep;
 
 layout(location = 0) out vec4 outColor;
 layout(location = 1) out vec4 outForeground;
@@ -239,6 +246,13 @@ layout(location = 1) out vec4 outForeground;
 ${layerConstants("U8", COMPOSITE_U8_LAYERS)}
 ${layerConstants("F32", COMPOSITE_F32_LAYERS)}
 ${layerConstants("RGBA", COMPOSITE_RGBA_LAYERS)}
+
+// coastSand.coastWashAt
+vec4 coastWash(float amount) {
+  vec4 wash = vec4(${COAST_WASH[0].rgb.map((value) => value.toFixed(1)).join(", ")}, ${COAST_WASH[0].alpha.toFixed(3)});
+${COAST_WASH.slice(1).map(({ at, rgb, alpha }, k) => `  wash = mix(wash, vec4(${rgb.map((value) => value.toFixed(1)).join(", ")}, ${alpha.toFixed(3)}), clamp((amount - ${COAST_WASH[k].at.toFixed(3)}) / ${(at - COAST_WASH[k].at).toFixed(3)}, 0.0, 1.0));`).join("\n")}
+  return wash;
+}
 
 ivec2 pixel;
 
@@ -335,7 +349,7 @@ float baseGreenAmount(float slopeDeg, float normElev, float tpi) {
   float ridge = clamp(tpi / 60.0, -1.0, 1.0);
   return (flatness * 0.6 + max(0.0, -ridge) * 0.15) * (1.0 - smoothstepJs(0.55, 0.85, normElev));
 }
-vec3 tintMountainLand(vec3 base, float slopeDeg, float normElev, float tpi, float insolation, float noise) {
+vec3 tintMountainLand(vec3 base, float slopeDeg, float normElev, float tpi, float insolation, float noise, float cool) {
   float baseLum = luminance(base);
   float steep = smoothstepJs(28.0, 45.0, slopeDeg);
   float highness = smoothstepJs(0.5, 1.0, normElev);
@@ -346,7 +360,7 @@ vec3 tintMountainLand(vec3 base, float slopeDeg, float normElev, float tpi, floa
   float greenAmount = clamp01(baseGreenAmount(slopeDeg, normElev, tpi) * (1.0 + noise * 0.35));
   color += (uMeadow * greenGain - color) * greenAmount;
   float lum = luminance(color);
-  float coolAmount = min(1.0, steep * 0.35 + highness * 0.22);
+  float coolAmount = min(1.0, steep * 0.35 + highness * 0.22) * cool;
   color += (lum * vec3(0.94, 1.0, 1.1) - color) * coolAmount;
   float warmth = (insolation - 0.5) * 2.0;
   float value = 1.0 + ridge * 0.08 + noise * 0.08;
@@ -589,7 +603,7 @@ vec4 applyFarmland(vec3 rgb, ivec2 px, vec2 worldPos, float domainScale, int bio
     float furrowPx = 1.65 * (0.65 + 0.35 * uFarmParcelScale) * domainScale;
     float phase = fract((vCurved * parcelPx) / furrowPx);
     float dFurrow = min(phase, 1.0 - phase) * furrowPx;
-    float strokeHalf = 0.28 * domainScale;
+    float strokeHalf = 0.28 * domainScale * (1.0 + 0.13 * max(0.0, uFarmParcelScale - 4.0));
     float headland = smoothstepJs(1.25 * domainScale, 2.4 * domainScale, edgeDist);
     float furrowInk = min(0.85, (1.0 - smoothstepJs(strokeHalf * 0.55, strokeHalf + 0.4, dFurrow))
       * headland * farmMask * 0.42 * uFarmIntensity);
@@ -609,8 +623,9 @@ vec4 applyFarmland(vec3 rgb, ivec2 px, vec2 worldPos, float domainScale, int bio
   // Subtle field boundary lane / ditch line.
   // Living hedgerow shrubs & corner trees are rendered as genuine pen-and-ink
   // ForestInkMark strokes (rasterizeFarmlandHedgerows) so they match forest stands.
-  float borderInk = min(0.85, (1.0 - smoothstepJs(0.32 * domainScale, 0.82 * domainScale, edgeDist))
-    * farmMask * 0.38 * uFarmIntensity);
+  float borderPen = 1.0 + 0.16 * max(0.0, uFarmParcelScale - 4.0);
+  float borderInk = min(0.85, (1.0 - smoothstepJs(0.32 * domainScale * borderPen, 0.82 * domainScale * borderPen, edgeDist))
+    * farmMask * 0.38 * borderPen * uFarmIntensity);
   if (borderInk > 0.01) outRgb = blend(outRgb, vec3(70.0, 64.0, 42.0), borderInk);
 
   return vec4(outRgb, farmMask);
@@ -653,6 +668,10 @@ void main() {
   float propCharcoal = byteLayer(U8_PROP_CHARCOAL, 0.0) / 255.0;
   float rasterPropCoverage = max(prop.a / 255.0, propCharcoal);
   float normElev = floatLayer(F32_NORM_ELEV, 0.0);
+  float rockPaint = uRockPaintFrom > 0.0 ? smoothstepJs(uRockPaintFrom, uRockPaintFrom + 0.16, normElev) : 1.0;
+  if (uRockPaintSteep == 1) {
+    rockPaint *= 0.25 + 0.75 * max(smoothstepJs(10.0, 26.0, floatLayer(F32_SLOPE, 0.0)), smoothstepJs(0.75, 0.92, normElev));
+  }
   float effectiveShade = 1.0 - uHillshadeStrength * (1.0 - floatLayer(F32_HILLSHADE, 0.0)
     * (1.0 - uAoStrength + uAoStrength * floatLayer(F32_AMBIENT_OCCLUSION, 0.0)));
   float terrainDarkness = uHasDarkness == 1
@@ -684,7 +703,7 @@ void main() {
   bool tintBiome = (biome >= 1 && biome <= 5) || biome == 20;
   vec3 tinted = tintBiome
     ? tintMountainLand(washColor, floatLayer(F32_SLOPE, 0.0), normElev, floatLayer(F32_TPI, 0.0),
-        floatLayer(F32_INSOLATION, 0.5), washNoise)
+        floatLayer(F32_INSOLATION, 0.5), washNoise, rockPaint)
     : washColor;
   vec3 rgb = clamp(jsRound3(tinted * washShade), 0.0, 255.0);
   vec3 transitionRGB = vec3(0.0);
@@ -803,13 +822,13 @@ void main() {
     }
     float foam = byteLayer(U8_CREST, 0.0) / 255.0 * (1.0 - rasterPropCoverage);
     float oceanWaveInk = byteLayer(U8_OCEAN_WAVE_INK, 0.0) / 255.0 * (1.0 - rasterPropCoverage)
-      * uOceanWaveInkOpacity * max(0.0, 1.0 - foam * 1.6);
+      * uOceanWaveInkOpacity * max(0.0, 1.0 - foam * 2.5);
     if (oceanWaveInk > 0.0) {
       rgb = blend(rgb, uOceanWaveInk, min(0.92, oceanWaveInk));
     }
     if (foam > 0.0) {
-      vec3 foamColor = mixRGB(uWaterShallow, vec3(238.0, 244.0, 238.0), min(1.0, 0.56 * uFoamStrength));
-      rgb = blend(rgb, jsRound3(foamColor), min(1.0, min(0.62, foam * 0.64) * uFoamStrength));
+      vec3 foamColor = mixRGB(uWaterShallow, vec3(238.0, 244.0, 238.0), min(1.0, (0.56 + 0.22 * smoothstepJs(0.6, 0.78, foam)) * uFoamStrength));
+      rgb = blend(rgb, jsRound3(foamColor), min(0.9, foam * uFoamStrength));
     }
   }
 
@@ -817,13 +836,13 @@ void main() {
   float illustrationAlpha = 0.0;
   vec4 illustration = rgbaLayer(RGBA_ILLUSTRATION);
   if (hasRGBA(RGBA_ILLUSTRATION)) {
-    illustrationAlpha = illustration.a / 255.0;
+    illustrationAlpha = illustration.a / 255.0 * rockPaint;
     rgb = blend(rgb, illustration.rgb, illustrationAlpha);
   }
-  float materialAlpha = max(0.0, illustrationAlpha - byteLayer(U8_MOUNTAIN_INK, 0.0) / 255.0);
+  float materialAlpha = max(0.0, illustrationAlpha - byteLayer(U8_MOUNTAIN_INK, 0.0) / 255.0 * rockPaint);
   if (standCover > 0.0 && hasRGBA(RGBA_MATERIAL)) {
     vec4 material = rgbaLayer(RGBA_MATERIAL);
-    float alpha = material.a / 255.0;
+    float alpha = material.a / 255.0 * rockPaint;
     if (alpha > 0.0) ground = blend(ground, material.rgb, alpha);
   } else if (standCover > 0.0 && materialAlpha > 0.0) {
     ground = blend(ground, illustration.rgb, materialAlpha);
@@ -834,6 +853,17 @@ void main() {
       rgb = blend(rgb, transitionRGB, transitionAlpha);
       ground = blend(ground, transitionRGB, transitionAlpha);
     }
+  }
+  // Sand and bare earth over the shore and open slopes. It lies on top of the mountain
+  // illustration, which holds their dark shading, and under the shore's own ink and foam.
+  float coastSand = hasWaterWash || ocean || river ? 0.0 : floatLayer(F32_COAST_SAND, 0.0);
+  if (coastSand > 0.0) {
+    float shoreInk = uShowWaterDetails == 1
+      ? max((packedWater ? waterBody.a : byteLayer(U8_OUTLINE_BANK, 0.0)) / 255.0, byteLayer(U8_CREST, 0.0) / 255.0) : 0.0;
+    vec4 wash = coastWash(coastSand);
+    float flatten = 0.72 * smoothstepJs(${COAST_WASH_EARTH.toFixed(3)}, ${COAST_WASH_SAND.toFixed(3)}, coastSand);
+    float sandShade = mix(washShade, max(washShade, 0.94), flatten);
+    rgb = blend(rgb, wash.rgb * sandShade, wash.a * (1.0 - shoreInk));
   }
   if (standCover > 0.0) rgb = blend(rgb, ground, standCover);
   vec4 standWash = rgbaLayer(RGBA_STAND_WASH);
@@ -1398,6 +1428,8 @@ function drawComposition(
     set("uOceanWaveInk", input.colors.oceanWaveInk);
     set("uOceanWaveInkOpacity", input.oceanWaveInkOpacity);
     set("uFoamStrength", input.foamStrength ?? 1);
+    set("uRockPaintFrom", input.rockPaintFrom ?? 0);
+    set("uRockPaintSteep", input.rockPaintSteep ?? false);
     set("uWaterRiverBankHalo", input.waterRiverBankHalo ?? 0.50);
     set("uWaterCenterSheen", input.waterCenterSheen ?? 0.44);
     set("uVegetationInk", input.colors.vegetationInk);

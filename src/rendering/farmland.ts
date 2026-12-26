@@ -94,7 +94,8 @@ export function resolveFarmlandOptions(
   return {
     enabled: options?.enabled ?? d.enabled,
     reach: clamp(options?.reach ?? d.reach, 0.25, 2.5),
-    parcelScale: clamp(options?.parcelScale ?? d.parcelScale, 0.5, 4),
+    // A town map shows its fields from closer by than the inspector's own range covers.
+    parcelScale: clamp(options?.parcelScale ?? d.parcelScale, 0.5, 24),
     oceanSetback: clamp(options?.oceanSetback ?? d.oceanSetback, 0, 2.5),
     maxSlopeDeg: clamp(options?.maxSlopeDeg ?? d.maxSlopeDeg, 2, 15),
     maxElevation: clamp(options?.maxElevation ?? d.maxElevation, 0.08, 0.65),
@@ -115,6 +116,8 @@ export interface FarmlandHedgerowRaster {
 }
 
 export interface FarmlandHedgerowInput {
+  /** The stands of trees on the map; rows of hedge stop at them. */
+  woods?: readonly Pick<ForestInkGeometry, "mask" | "maskWidth" | "maskHeight" | "scaleX" | "scaleY" | "offsetX" | "offsetY">[];
   width: number;
   height: number;
   window?: { x0: number; y0: number; x1: number; y1: number };
@@ -154,6 +157,12 @@ export interface FarmlandHedgerowInput {
   /** Width in pixels of the whole map, which places the marks for `treesFromAbove`. */
   domainWidth?: number;
 }
+
+/** Fields larger than this are seen from close by: their hedges are rows of bushes, not bushes strewn near a border. */
+const HEDGE_ROW_PARCEL_SCALE = 4;
+/** Distance between the bushes of such a row, in tree sizes, and how many places in it are filled. */
+const HEDGE_ROW_STEP = 0.6;
+const HEDGE_ROW_FILL = 0.86;
 
 const HEDGEROW_LINE_WEIGHTS: ForestInkPens = {
   front: 1.43,
@@ -272,6 +281,7 @@ export function rasterizeFarmlandHedgerows(
     siltDepth,
     roadClearanceAt,
     forestSettings,
+    woods,
   } = input;
 
   if (
@@ -295,8 +305,9 @@ export function rasterizeFarmlandHedgerows(
   const markSize = Math.max(1.4, input.markSize);
   const parcelPx = 17.5 * farmland.parcelScale * domainScale;
   const hedgeScale = (0.72 + 0.28 * farmland.parcelScale) * domainScale;
-  const gridPx = Math.max(markSize * 1.45, 4.2 * hedgeScale);
-  const tol = Math.max(markSize * 0.42, 1.05 * hedgeScale);
+  const inRows = farmland.parcelScale > HEDGE_ROW_PARCEL_SCALE;
+  const gridPx = inRows ? markSize * HEDGE_ROW_STEP : Math.max(markSize * 1.45, 4.2 * hedgeScale);
+  const tol = inRows ? gridPx * 0.5 : Math.max(markSize * 0.42, 1.05 * hedgeScale);
   const margin = markSize * 4;
 
   // Find bounding box of towns that overlap this tile window.
@@ -339,12 +350,12 @@ export function rasterizeFarmlandHedgerows(
   for (let hcy = gy0; hcy <= gy1; hcy++) {
     for (let hcx = gx0; hcx <= gx1; hcx++) {
       const hExist = farmHash(hcx + 19.3, hcy + 61.7);
-      if (hExist > farmland.hedgerowDensity) continue;
+      if (hExist > (inRows ? HEDGE_ROW_FILL : farmland.hedgerowDensity)) continue;
 
       const hjx = 0.16 + 0.68 * farmHash(hcx + 37.1, hcy + 83.9);
       const hjy = 0.16 + 0.68 * farmHash(hcx + 71.7, hcy + 13.3);
-      const worldX = (hcx + hjx) * gridPx;
-      const worldY = (hcy + hjy) * gridPx;
+      let worldX = (hcx + hjx) * gridPx;
+      let worldY = (hcy + hjy) * gridPx;
       if (worldX < viewMinWX || worldX > viewMaxWX || worldY < viewMinWY || worldY > viewMaxWY) continue;
 
       let nearAnyTown = false;
@@ -360,8 +371,8 @@ export function rasterizeFarmlandHedgerows(
       }
       if (!nearAnyTown) continue;
 
-      const localX = worldX - offsetX;
-      const localY = worldY - offsetY;
+      let localX = worldX - offsetX;
+      let localY = worldY - offsetY;
       const sx = Math.max(0, Math.min(width - 1, Math.round(localX)));
       const sy = Math.max(0, Math.min(height - 1, Math.round(localY)));
       const idx = sy * width + sx;
@@ -416,6 +427,25 @@ export function rasterizeFarmlandHedgerows(
 
       // Only the line between the two nearest fields is a border here; the third field marks a corner of it.
       if (!nearBisector(worldX, worldY, c1x * parcelPx, c1y * parcelPx, c2x * parcelPx, c2y * parcelPx, tol)) continue;
+      if (inRows) {
+        // A border is hedged along its whole length or not at all, whichever of its fields is nearer.
+        const border = farmHash(Math.round((c1x + c2x) * 97), Math.round((c1y + c2y) * 97));
+        if (border > farmland.hedgerowDensity) continue;
+        const span = Math.hypot(c2x - c1x, c2y - c1y) || 1;
+        const [nx, ny] = [(c2x - c1x) / span, (c2y - c1y) / span];
+        const off = (worldX - ((c1x + c2x) / 2) * parcelPx) * nx + (worldY - ((c1y + c2y) / 2) * parcelPx) * ny;
+        const stray = (farmHash(hcx + 31.7, hcy + 3.9) - 0.5) * 0.16 * markSize;
+        worldX += nx * (stray - off);
+        worldY += ny * (stray - off);
+        localX = worldX - offsetX;
+        localY = worldY - offsetY;
+        // A hedge ends where a wood begins.
+        if (woods?.some(({ mask, maskWidth, maskHeight, scaleX, scaleY, offsetX: left, offsetY: top }) => {
+          const mx = Math.round((localX + left) / scaleX);
+          const my = Math.round((localY + top) / scaleY);
+          return mx >= 0 && my >= 0 && mx < maskWidth && my < maskHeight && mask[my * maskWidth + mx] >= 0.4;
+        })) continue;
+      }
       const hits = 1 +
         (nearBisector(worldX, worldY, c1x * parcelPx, c1y * parcelPx, c3x * parcelPx, c3y * parcelPx, tol) ? 1 : 0) +
         (nearBisector(worldX, worldY, c2x * parcelPx, c2y * parcelPx, c3x * parcelPx, c3y * parcelPx, tol) ? 1 : 0);
@@ -445,7 +475,7 @@ export function rasterizeFarmlandHedgerows(
       const hH = farmHash(hcx + 11.9, hcy + 53.7);
       const hTilt = farmHash(hcx + 89.1, hcy + 7.3);
       const hPen = farmHash(hcx + 63.1, hcy + 41.9);
-      const isTree = (hits >= 2 && hKind < 0.72) || hKind < 0.24;
+      const isTree = inRows ? hKind < (hits >= 2 ? 0.5 : 0.07) : (hits >= 2 && hKind < 0.72) || hKind < 0.24;
       const forest: ForestInkType = isTree ? "deciduous" : "shrub";
       const markW = isTree
         ? treeScale * (0.58 + 0.26 * hR)
@@ -472,7 +502,7 @@ export function rasterizeFarmlandHedgerows(
       });
 
       // Occasional companion shrub tucked beside a border bush or corner tree.
-      if (farmHash(hcx + 109.7, hcy + 17.3) < 0.36 * farmland.hedgerowDensity) {
+      if (!inRows && farmHash(hcx + 109.7, hcy + 17.3) < 0.36 * farmland.hedgerowDensity) {
         const side = farmHash(hcx + 23.9, hcy + 77.1) < 0.5 ? -1 : 1;
         const pairW = shrubScale * (0.48 + 0.22 * farmHash(hcx + 51.1, hcy + 88.3)) * 1.3;
         const pairH = pairW * (1.0 + 0.25 * hR);

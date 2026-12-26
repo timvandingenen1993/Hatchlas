@@ -99,8 +99,10 @@ export interface Town extends MapPoint {
 export interface RoutingSettings {
   /** Comfortable maximum grade, in percent, for a standard road. */
   maxGradePct: number;
-  /** 0..3, how strongly grades below the maximum are avoided. */
+  /** 0..3, how strongly grades below the maximum (and steep side-slopes) are avoided. */
   slopeAvoidance: number;
+  /** 0..3, how strongly roads stay off exposed mountain ridges and prefer valleys/passes. */
+  ridgeAvoidance: number;
   /** Fixed cost of one bridge, as km of detour, before its length is counted. */
   bridgeReluctanceKm: number;
   /** Small streams (Strahler order <= 2) may be forded cheaply. */
@@ -115,11 +117,14 @@ export interface RoutingSettings {
   straightness: number;
   /** Shortest leg between two turns on a climb, in metres. */
   minLegLengthM: number;
+  /** Merge lower-tier roads into existing higher-tier corridors and bridges when nearby. */
+  shareCorridors: boolean;
 }
 
 export const DEFAULT_ROUTING_SETTINGS: RoutingSettings = {
   maxGradePct: 12,
   slopeAvoidance: 1.5,
+  ridgeAvoidance: 1.2,
   bridgeReluctanceKm: 0.6,
   allowFords: true,
   forestAvoidance: 1,
@@ -127,6 +132,7 @@ export const DEFAULT_ROUTING_SETTINGS: RoutingSettings = {
   typicalBridgeLengthM: 150,
   straightness: 0.5,
   minLegLengthM: 200,
+  shareCorridors: true,
 };
 
 /** Per-type appearance; all road types use the same line geometry. Pixel sizes use a 2048px frame. */
@@ -190,22 +196,42 @@ export const DEFAULT_ROAD_STYLE: RoadStyle = {
   outlineColor: "#f4ecd6",
   outlineWidth: 1.2,
   bridgeColor: "#eee2c4",
-  bridgeOutlineColor: "#000000",
+  bridgeOutlineColor: "#382a1e",
   bridgeOutlineWidth: 0.2,
   clearance: 2,
   byKind: {
-    road: { color: "#e7d3c6", outline: true, outlineColor: "#5f5b4e", outlineWidth: 0.2, width: 1.5 },
-    highway: {
-      color: "#850000",
-      width: 3,
-      dashSpacing: 1,
-      dashLength: 2,
-      shadowColor: "#ffffff",
-      shadowOpacity: 0.51,
-      shadowOffset: 0,
-      shadowBlur: 5,
+    track: {
+      color: "#947e62",
+      width: 0.9,
+      dashSpacing: 2.2,
+      dashLength: 3.5,
     },
-    track: { color: "#d0c7af", width: 0.8 },
+    road: {
+      color: "#f2e3c2",
+      outline: true,
+      outlineColor: "#574330",
+      outlineWidth: 0.5,
+      width: 1.7,
+      dashSpacing: 0,
+      dashLength: 14,
+      shadowOpacity: 0.14,
+      shadowColor: "#291e14",
+      shadowOffset: 0.8,
+      shadowBlur: 1.5,
+    },
+    highway: {
+      color: "#d99a5b",
+      outline: true,
+      outlineColor: "#4a311e",
+      outlineWidth: 0.85,
+      width: 2.6,
+      dashSpacing: 0,
+      dashLength: 12,
+      shadowOpacity: 0.22,
+      shadowColor: "#261a10",
+      shadowOffset: 0.9,
+      shadowBlur: 2,
+    },
   },
 };
 
@@ -318,6 +344,8 @@ export interface IconAsset {
 export interface RoadRenderPath {
   points: MapPoint[];
   kind: RoadKind;
+  /** Pen width in reference pixels, in place of that of its kind. */
+  width?: number;
   bridges: RouteCrossing[];
 }
 

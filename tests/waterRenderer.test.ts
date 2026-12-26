@@ -1665,5 +1665,60 @@ describe('water renderer', () => {
     }
   });
 
+  it('prunes isolated short coastal stubs when building river splines', () => {
+    // 256x256 grid -> minCoastalLengthM = 256 * 0.012 ~= 3.07 cells.
+    // Ocean occupies y >= 200; west river runs 40 cells to the ocean (kept), east stub runs 2 cells (pruned).
+    const width = 256;
+    const height = 256;
+    const total = width * height;
+    const isOcean = new Uint8Array(total);
+    const isRiverChannel = new Uint8Array(total);
+    const riverCenterlineMask = new Uint8Array(total);
+    const flowDirection = new Int8Array(total).fill(-1);
+    const drainageAreaKm2 = new Float32Array(total);
+    const strahlerOrder = new Uint8Array(total);
+    const waterDepthM = new Float32Array(total);
+    const biomeType = new Uint8Array(total);
+    for (let y = 200; y < height; y++) {
+      for (let x = 0; x < width; x++) isOcean[y * width + x] = 1;
+    }
+    // Long river at x = 60, y = 160..199 flowing south (dir = 4) into ocean at y = 200.
+    for (let y = 160; y < 200; y++) {
+      const idx = y * width + 60;
+      isRiverChannel[idx] = 1;
+      riverCenterlineMask[idx] = 1;
+      flowDirection[idx] = 4;
+      drainageAreaKm2[idx] = 20;
+      strahlerOrder[idx] = 2;
+      waterDepthM[idx] = 1;
+    }
+    // Short 2-cell coastal stub at x = 180, y = 198..199 flowing south into ocean at y = 200.
+    for (let y = 198; y < 200; y++) {
+      const idx = y * width + 180;
+      isRiverChannel[idx] = 1;
+      riverCenterlineMask[idx] = 1;
+      flowDirection[idx] = 4;
+      drainageAreaKm2[idx] = 20;
+      strahlerOrder[idx] = 1;
+      waterDepthM[idx] = 1;
+    }
+    const dem = {
+      width,
+      height,
+      dxMeters: 100,
+      dyMeters: 100,
+      isOcean,
+      isRiverChannel,
+      riverCenterlineMask,
+      flowDirection,
+      drainageAreaKm2,
+      strahlerOrder,
+      waterDepthM,
+      biomeType,
+    } as MountainDEMData;
 
+    const geometry = buildWaterOverlayGeometry(dem, { riverThresholdKm2: 10 });
+    expect(geometry.riverSplines.length).toBe(1);
+    expect(geometry.riverSplines[0].samples.every((sample) => sample.x < 100)).toBe(true);
+  });
 });

@@ -289,4 +289,31 @@ describe('road renderer', () => {
     expect(thickness(1)).toBeCloseTo(1, 0);
     expect(thickness(3)).toBeCloseTo(3, 0);
   });
+
+  it('draws higher-tier roads on top of lower-tier roads at intersections regardless of input order', () => {
+    const horizontalHighway = road({
+      kind: 'highway',
+      points: [{ u: 20 / 2047, v: 128 / 2047 }, { u: 230 / 2047, v: 128 / 2047 }],
+    });
+    const verticalTrack = road({
+      kind: 'track',
+      points: [{ u: 128 / 2047, v: 20 / 2047 }, { u: 128 / 2047, v: 230 / 2047 }],
+    });
+    const style: RoadStyle = {
+      ...CLEAN,
+      byKind: {
+        track: { width: 4, color: '#224466' },
+        highway: { width: 8, color: '#dd8822' },
+      },
+    };
+    // Pass highway BEFORE track so only tiered sorting lets highway win at the junction.
+    const layer = rasterizeRoadLayer([horizontalHighway, verticalTrack], target, style)!;
+    const center = 128 * SIZE + 128;
+    expect(layer.ink[center]).toBe(255);
+    expect(layer.inkColors[layer.inkColorIndex[center]]).toEqual([0xdd, 0x88, 0x22]);
+    // Track keeps its own color away from the intersection.
+    const awayOnTrack = 50 * SIZE + 128;
+    expect(layer.ink[awayOnTrack]).toBe(255);
+    expect(layer.inkColors[layer.inkColorIndex[awayOnTrack]]).toEqual([0x22, 0x44, 0x66]);
+  });
 });

@@ -314,6 +314,7 @@ export function cloneLayerDEM(
         : undefined,
     siltDepth: dem.siltDepth ? cloneArray(dem.siltDepth) : undefined,
     siltCreaseDepth: dem.siltCreaseDepth ? cloneArray(dem.siltCreaseDepth) : undefined,
+    coastSand: dem.coastSand ? cloneArray(dem.coastSand) : undefined,
   };
 }
 

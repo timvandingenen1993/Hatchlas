@@ -40,7 +40,7 @@ export interface OceanWaveGlInput {
   oceanClip: Uint8Array;
   segments: OceanWaveGlSegments;
   markScale: number;
-  waveThickness: number;
+  foamRadius: number;
   shadingIntensity: number;
   softScale: number;
   ridgeWidth: number;
@@ -104,7 +104,7 @@ void main() {
 const SEGMENT_FRAGMENT = /* glsl */ `${COMMON}
 uniform highp usampler2D uOceanClip;
 uniform float uMarkScale;
-uniform float uWaveThickness;
+uniform float uFoamRadius;
 uniform float uShadingIntensity;
 uniform float uSoftScale;
 uniform float uRidgeWidth;
@@ -159,10 +159,10 @@ float valueNoise(float x, float y, int seed, int salt) {
   return north * (1.0 - sy) + south * sy;
 }
 
-float inkCoverage(int seed, float along) {
-  float dash = smoothWaveNoise(seed + 2857, along / (14.5 * uMarkScale));
-  float tick = smoothWaveNoise(seed + 2903, along / (4.2 * uMarkScale));
-  return waveStep(0.04, 0.22, dash * 0.74 + tick * 0.26);
+float foamCoverage(int seed, float along) {
+  float clusters = smoothWaveNoise(seed + 991, along / (9.0 * uMarkScale));
+  float fragments = smoothWaveNoise(seed + 1297, along / (2.4 * uMarkScale));
+  return waveStep(0.12, 0.55, clusters) * (0.48 + 0.52 * waveStep(-0.4, 0.4, fragments));
 }
 
 float toByte(float value) { return floor(clamp01(value) * 255.0 + 0.5); }
@@ -185,8 +185,6 @@ void main() {
   int flags = int(vPass.z);
   bool shading = (flags & 1) != 0;
   bool marks = (flags & 2) != 0;
-  bool isInkWave = (flags & 4) != 0;
-  float coastBoost = float((flags >> 3) & 3) / 3.0;
   float dx = b.x - a.x;
   float dy = b.y - a.y;
   float lengthSquared = dx * dx + dy * dy;
@@ -268,53 +266,40 @@ void main() {
       bands.y = toByte(coverage);
     }
   }
-  if (marks && acrossMagnitude < uMarksReach && endpointFade > 0.0) {
-    // True perpendicular distance to the actual segment (oriented with normal)
-    // prevents tilted normals from pinching or bulging wave marks.
-    vec2 penNormal = segmentNormal * (alignment < 0.0 ? -1.0 : 1.0);
-    float penAcross = dot(vec2(x, y) - center, penNormal);
-    float absPenAcross = abs(penAcross);
-
-    // Whisper-light swell seam (no muddy grey halo).
-    float ridgeEdge = 1.0 - waveStep(0.0, max(0.55, uRidgeWidth * 0.45), absPenAcross);
-    float ridge = ridgeEdge * endpointFade * 0.05;
-    if (ridge > 0.01) {
-      bands.z = floor(ridge * 255.0 + 0.5);
-      bands.w = 100.0;
-    }
-
-    // Calligraphic tapered profile: fuller in the middle of the arc, tapering
-    // smoothly to razor-narrow pointed tips at both ends.
-    float pathSpan = max(1e-4, pathEnd - pathStart);
-    float pathT = clamp01((along - pathStart) / pathSpan);
-    float peakT = 0.34 + 0.32 * hash01(uint(vSeed), 501);
-    float ramp = pathT < peakT ? pathT / peakT : (1.0 - pathT) / (1.0 - peakT);
-    float calligTaper = pow(sin(clamp01(ramp) * 1.5707963), 1.45);
-
-    // Keep each offshore wave purely EITHER a crisp calligraphic dark pen line
-    // OR a crisp calligraphic tapered white wave stroke (spongy foam lives on the coast).
-    if (isInkWave) {
-      float nibPressure = 0.86 + 0.14 * smoothWaveNoise(vSeed + 2857, along / (11.0 * uMarkScale));
-      float nibTaper = calligTaper * nibPressure;
-      if (nibTaper > 0.01) {
-        float localInkWidth = uInkWidth * (0.20 + 0.80 * nibTaper);
-        float inkAA = 0.48;
-        if (absPenAcross < localInkWidth + inkAA) {
-          float inkEdge = 1.0 - waveStep(max(0.0, localInkWidth - inkAA), localInkWidth + inkAA * 0.65, absPenAcross);
-          float ink = inkEdge * waveStep(0.0, 0.18, calligTaper) * 0.92;
-          if (ink > 0.012) markBytes.x = toByte(ink);
-        }
+  if (marks && acrossMagnitude < uMarksReach) {
+    if ((flags & 4) != 0) {
+      // An ink line, measured square to the segment itself.
+      float penAcross = abs(dot(vec2(x, y) - center, segmentNormal));
+      float ridge = (1.0 - waveStep(0.0, max(0.55, uRidgeWidth * 0.45), penAcross)) * endpointFade * 0.05;
+      if (ridge > 0.01) {
+        bands.z = floor(ridge * 255.0 + 0.5);
+        bands.w = 100.0;
+      }
+      // Fuller in the middle, narrowing to a point at both ends.
+      float pathT = clamp01((along - pathStart) / max(1e-4, pathEnd - pathStart));
+      float peakT = 0.34 + 0.32 * hash01(uint(vSeed), 501);
+      float ramp = pathT < peakT ? pathT / peakT : (1.0 - pathT) / (1.0 - peakT);
+      float taper = pow(sin(clamp01(ramp) * 1.5707963), 1.45);
+      float nib = taper * (0.86 + 0.14 * smoothWaveNoise(vSeed + 2857, along / (11.0 * uMarkScale)));
+      if (nib > 0.01 && endpointFade > 0.0) {
+        float halfWidth = uInkWidth * (0.20 + 0.80 * nib);
+        float inkEdge = 1.0 - waveStep(max(0.0, halfWidth - 0.48), halfWidth + 0.312, penAcross);
+        float ink = inkEdge * waveStep(0.0, 0.18, taper) * 0.92;
+        if (ink > 0.012) markBytes.x = toByte(ink);
       }
     } else {
-      // Clean calligraphic white wave stroke with razor-narrow tapered tips.
-      float crestMaxW = max(0.60, max(0.38 * uMarkScale, uWaveThickness * 0.62)) * (0.88 + 0.26 * coastBoost);
-      float localW = crestMaxW * calligTaper;
-      float foamAA = 0.55;
-      if (calligTaper > 0.01 && absPenAcross < localW + foamAA) {
-        float edge = 1.0 - waveStep(max(0.0, localW - foamAA), localW + foamAA * 0.75, absPenAcross);
-        float foam = edge * waveStep(0.0, 0.14, calligTaper) * 0.86;
-        if (foam > 0.015) markBytes.y = toByte(foam);
+      float ripple = smoothWaveNoise(vSeed + 2017, along / (2.8 * uMarkScale));
+      float ridgeEdge = 1.0 - waveStep(uRidgeWidth * 0.45, uRidgeWidth, acrossMagnitude);
+      float ridge = ridgeEdge * endpointFade * (0.18 + 0.08 * (ripple + 1.0) * 0.5);
+      if (ridge > 0.01) {
+        bands.z = floor(ridge * 255.0 + 0.5);
+        bands.w = floor(82.0 + 38.0 * (ripple + 1.0) * 0.5 + 0.5);
       }
+      float cluster = foamCoverage(vSeed, along);
+      float foamWidth = max(0.5 * uMarkScale, uFoamRadius * (0.48 + 0.27 * (ripple + 1.0)));
+      float foamEdge = 1.0 - waveStep(foamWidth * 0.45, foamWidth, acrossMagnitude);
+      float foam = cluster * foamEdge * endpointFade * 0.82;
+      if (foam > 0.015) markBytes.y = floor(foam * 255.0 + 0.5);
     }
   }
   outBands = bands / 255.0;
@@ -359,7 +344,7 @@ export function renderOceanWaveSegmentsGl(input: OceanWaveGlInput): OceanWaveGlR
       const uniform = (name: string) => gl.getUniformLocation(linked, name);
       gl.uniform2f(uniform("uViewport"), width, height);
       gl.uniform1f(uniform("uMarkScale"), input.markScale);
-      gl.uniform1f(uniform("uWaveThickness"), input.waveThickness);
+      gl.uniform1f(uniform("uFoamRadius"), input.foamRadius);
       gl.uniform1f(uniform("uShadingIntensity"), input.shadingIntensity);
       gl.uniform1f(uniform("uSoftScale"), input.softScale);
       gl.uniform1f(uniform("uRidgeWidth"), input.ridgeWidth);

@@ -17,6 +17,7 @@ import {
   buildVisualWaterSurfaceDEM,
   smoothFieldSeparable,
 } from "./waterRenderer";
+import { buildCoastSand } from "./coastSand";
 import { buildRiverSiltCreaseField, buildRiverSiltDepthForDEM } from "./riverSilt";
 import {
   renderMountainExportTile,
@@ -1075,6 +1076,7 @@ async function runExport(request: MountainExportRequest): Promise<void> {
         ...preparedDEM,
         siltDepth: reusedSiltDepth ?? undefined,
         siltCreaseDepth: reusedSiltDepth ? buildRiverSiltCreaseField(reusedSiltDepth, preparedDEM) : undefined,
+        coastSand: buildCoastSand(preparedDEM),
         wetlandPoolMask: suppliedWaterSurface!.wetlandPoolMask,
         visualWaterMask: suppliedWaterSurface!.visualWaterMask,
         wetlandPoolCoverage: suppliedWaterSurface!.wetlandPoolCoverage,

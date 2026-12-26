@@ -10,6 +10,8 @@
  */
 import type { RiverCourse } from "../terrain/mountainBaseDEM";
 import type { MapPoint, RoadKind } from "../structures/types";
+import { SimplexNoise } from "../core/noise";
+import { buildDistanceField } from "../rendering/cartographicStrokeRenderer";
 
 export interface RegionGrid {
   /** Metres; ignored where `ocean` is 1. */
@@ -43,6 +45,8 @@ export interface TownTerrain {
   /** Metres; NaN is sea. */
   elevation: Float32Array;
   size: number;
+  /** Region lake water depth in metres (0 outside lakes), when a lake lies on the map. */
+  lakeDepthM?: Float32Array;
   /** Every river and stream, as the line it is drawn along. */
   rivers: RiverCourse[];
   /** Coarse road courses from the town to the map edge, in map coordinates. */
@@ -65,6 +69,13 @@ const STEP = DX.map((dx, i) => Math.hypot(dx, DY[i]));
 
 /** Catchment from which a region river is drawn into the town map. */
 const RIVER_CATCHMENT_KM2 = 6;
+/** Cells finer than this only get the ground of the coarser ones, enlarged smoothly. */
+const FINEST_EROSION_M = 2;
+/** Reach of the soil creep that rounds slopes between gullies. */
+const CREEP_M = 4;
+const CREEP = 0.15;
+/** Land rising to these heights in metres is among the mountains, whose flanks are broad and calm rather than cut by small gullies. */
+const HIGH_LAND_M = [450, 700] as const;
 /** Below this support the terrain is generated instead of taken from the region. */
 const BROAD_SHAPE_M = 200;
 const START_SIZE = 128;
@@ -98,6 +109,15 @@ function noise(x: number, y: number, k: number): number {
   const c = hash(i, j + 1, k);
   const d = hash(i + 1, j + 1, k);
   return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+const reliefNoise = new Map<number, SimplexNoise>();
+
+/** Noise for the ground, in -1..1. Unlike `noise` it has no lattice lines, which would show as straight edges in the light. */
+function relief(x: number, y: number, k: number): number {
+  let field = reliefNoise.get(k);
+  if (!field) reliefNoise.set(k, field = new SimplexNoise(k * 7919 + 17));
+  return field.noise2D(x * 0.72, y * 0.72);
 }
 
 /** Cell queue ordered by height in 1 cm buckets: linear time for millions of cells. */
@@ -200,12 +220,26 @@ function headwater(
   }
 }
 
-/** Drainage of the whole region: receiver per cell and catchment in km2. */
-function regionDrainage(region: RegionGrid): { receiver: Int32Array; areaKm2: Float32Array } {
+/** Drainage of the whole region: receiver per cell, catchment in km2, and river-fed lakes. */
+export interface RegionDrainage {
+  receiver: Int32Array;
+  areaKm2: Float32Array;
+  /** Lake water surface elevation in metres (0 outside lakes). */
+  lakeSurfaceM: Float32Array;
+  /** 1 where the cell belongs to a river-fed lake. */
+  lakeMask: Uint8Array;
+}
+
+export function regionDrainage(region: RegionGrid): RegionDrainage {
   const { width, height, ocean, cellM } = region;
   const cells = width * height;
+  const rawElev = new Float32Array(cells);
   const filled = new Float32Array(cells);
-  for (let c = 0; c < cells; c++) filled[c] = ocean[c] ? 0 : Math.max(0.1, region.elevation[c]);
+  for (let c = 0; c < cells; c++) {
+    const z = ocean[c] ? 0 : Math.max(0.1, region.elevation[c]);
+    rawElev[c] = z;
+    filled[c] = z;
+  }
   const queue = new HeightQueue(cells, 0, range(filled)[1] + 50);
   const seen = new Uint8Array(cells);
   for (let y = 0, c = 0; y < height; y++) {
@@ -247,38 +281,115 @@ function regionDrainage(region: RegionGrid): { receiver: Int32Array; areaKm2: Fl
     }
   }
   accumulate(receiver, areaKm2);
-  return { receiver, areaKm2 };
-}
 
-/** One implicit stream-power step; `base` cells and the frame are base level. */
-function erode(z: Float32Array, base: Uint8Array, n: number, cell: number, strength: number): void {
-  const cells = n * n;
-  const receiver = new Int32Array(cells);
-  const length = new Float32Array(cells);
-  const area = new Float32Array(cells).fill(cell * cell);
-  for (let y = 0, c = 0; y < n; y++) {
-    for (let x = 0; x < n; x++, c++) {
-      receiver[c] = c;
-      if (base[c] || x === 0 || y === 0 || x === n - 1 || y === n - 1) continue;
-      let best = 0;
+  // Detect river-fed lakes (closed depressions large, deep and well-fed enough to hold water).
+  const lakeSurfaceM = new Float32Array(cells);
+  const lakeMask = new Uint8Array(cells);
+  const cellAreaKm2 = (cellM * cellM) / 1e6;
+  const minLakeCells = Math.max(6, Math.ceil(0.02 / Math.max(1e-9, cellAreaKm2)));
+  const visited = new Uint8Array(cells);
+  const stack: number[] = [];
+  for (let start = 0; start < cells; start++) {
+    if (visited[start] || ocean[start] || filled[start] - rawElev[start] <= 0.25) continue;
+    visited[start] = 1;
+    stack.push(start);
+    const members: number[] = [];
+    let maxDepth = 0;
+    let maxArea = 0;
+    let spillLevel = Infinity;
+    while (stack.length > 0) {
+      const c = stack.pop()!;
+      members.push(c);
+      const depth = filled[c] - rawElev[c];
+      if (depth > maxDepth) maxDepth = depth;
+      if (areaKm2[c] > maxArea) maxArea = areaKm2[c];
+      if (filled[c] < spillLevel) spillLevel = filled[c];
+      const x = c % width;
+      const y = (c - x) / width;
       for (let d = 0; d < 8; d++) {
-        const q = c + DX[d] + DY[d] * n;
-        const slope = (z[c] - z[q]) / STEP[d];
-        if (slope > best) {
-          best = slope;
-          receiver[c] = q;
-          length[c] = STEP[d] * cell;
-        }
+        const nx = x + DX[d];
+        const ny = y + DY[d];
+        if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+        const n = ny * width + nx;
+        if (visited[n] || ocean[n] || filled[n] - rawElev[n] <= 0.25) continue;
+        visited[n] = 1;
+        stack.push(n);
       }
     }
+    if (members.length < minLakeCells || maxDepth < 2.0 || maxArea < RIVER_CATCHMENT_KM2) continue;
+    for (const c of members) {
+      lakeMask[c] = 1;
+      lakeSurfaceM[c] = spillLevel;
+    }
   }
-  const order = accumulate(receiver, area);
-  for (let q = cells - 1; q >= 0; q--) {
-    const c = order[q];
-    const r = receiver[c];
-    if (r === c) continue;
-    const f = (strength * Math.pow(area[c], 0.45)) / length[c];
-    z[c] = (z[c] + f * z[r]) / (1 + f);
+  return { receiver, areaKm2, lakeSurfaceM, lakeMask };
+}
+
+/** How strongly water keeps to the steepest way down; 1 spreads it, high values gather it in lines. */
+const FLOW_FOCUS = 1.6;
+const EROSION = 0.22;
+
+/**
+ * One implicit stream-power step; `base` cells and the frame are base level.
+ * Water spreads over every lower neighbour. Sent to the steepest one alone it
+ * can only run in eight directions, which combs hillsides with straight grooves.
+ */
+function erode(z: Float32Array, base: Uint8Array, n: number, cell: number, strength: number): void {
+  const cells = n * n;
+  const from = z.slice();
+  const area = new Float32Array(cells).fill(cell * cell);
+  const degree = new Uint8Array(cells);
+  const outlet = (c: number) => {
+    const x = c % n;
+    return base[c] === 1 || x === 0 || x === n - 1 || c < n || c >= cells - n;
+  };
+  for (let c = 0; c < cells; c++) {
+    if (outlet(c)) continue;
+    for (let d = 0; d < 8; d++) {
+      const q = c + DX[d] + DY[d] * n;
+      if (from[q] < from[c]) degree[q]++;
+    }
+  }
+  const order = new Int32Array(cells);
+  let write = 0;
+  for (let c = 0; c < cells; c++) if (degree[c] === 0) order[write++] = c;
+  const share = new Float64Array(8);
+  const shares = (c: number): number => {
+    let total = 0;
+    for (let d = 0; d < 8; d++) {
+      const drop = (from[c] - from[c + DX[d] + DY[d] * n]) / STEP[d];
+      // Diagonal neighbours touch along a shorter edge.
+      share[d] = drop > 0 ? Math.pow(drop, FLOW_FOCUS) / STEP[d] : 0;
+      total += share[d];
+    }
+    return total;
+  };
+  for (let read = 0; read < write; read++) {
+    const c = order[read];
+    if (outlet(c)) continue;
+    const total = shares(c);
+    for (let d = 0; d < 8; d++) {
+      if (from[c + DX[d] + DY[d] * n] >= from[c]) continue;
+      const q = c + DX[d] + DY[d] * n;
+      if (total > 0) area[q] += (area[c] * share[d]) / total;
+      if (--degree[q] === 0) order[write++] = q;
+    }
+  }
+  for (let k = write - 1; k >= 0; k--) {
+    const c = order[k];
+    if (outlet(c)) continue;
+    const total = shares(c);
+    if (total <= 0) continue;
+    const pull = strength * Math.pow(area[c], 0.45);
+    let sum = z[c];
+    let weight = 1;
+    for (let d = 0; d < 8; d++) {
+      if (share[d] === 0) continue;
+      const f = (pull * share[d]) / (total * STEP[d] * cell);
+      sum += f * z[c + DX[d] + DY[d] * n];
+      weight += f;
+    }
+    z[c] = sum / weight;
   }
 }
 
@@ -386,6 +497,126 @@ function breachPits(z: Float32Array, outlet: Uint8Array, n: number): void {
   }
 }
 
+/** The sea as it is drawn: the region's coarse shore, softened and given bays and points of its own. */
+function shoreline(land: Float32Array, n: number, cell: number): Uint8Array {
+  const sea = new Uint8Array(n * n);
+  const shore = boxBlur(land, n, Math.max(1, Math.round(12 / cell)));
+  for (let y = 0, c = 0; y < n; y++) {
+    for (let x = 0; x < n; x++, c++) {
+      const mx = x * cell;
+      const my = y * cell;
+      if (shore[c] < 0.02) { sea[c] = 1; continue; }
+      if (shore[c] > 0.98) continue;
+      // The land share falls from 1 to 0 over roughly 130 m.
+      const wobble = 34 * noise(mx / 270, my / 270, 61) + 24 * noise(mx / 124, my / 124, 62)
+        + 14 * noise(mx / 56, my / 56, 63) + 7 * noise(mx / 25, my / 25, 64) + 3 * noise(mx / 11, my / 11, 65);
+      if (shore[c] + wobble / 150 < 0.47) sea[c] = 1;
+    }
+  }
+  dropSpecks(sea, n, cell);
+  return sea;
+}
+
+/**
+ * Share of its height the ground has at each distance from the sea: none on
+ * the beach, all of it a slope further inland. Hills rise from the drawn
+ * shore this way instead of standing as a wall behind a level strip.
+ */
+function coastRise(sea: Uint8Array, n: number, cell: number): Float32Array | null {
+  if (!sea.includes(1)) return null;
+  const rise = buildDistanceField(Uint8Array.from(sea, (v) => (v ? 0 : 1)), n, n);
+  for (let y = 0, c = 0; y < n; y++) {
+    for (let x = 0; x < n; x++, c++) {
+      if (sea[c]) { rise[c] = 0; continue; }
+      const mx = x * cell;
+      const my = y * cell;
+      const beach = 11 + 8 * relief(mx / 170, my / 170, 301);
+      const slope = 42 + 20 * relief(mx / 230, my / 230, 302);
+      rise[c] = 1 - Math.exp(-Math.max(0, rise[c] * cell - beach) / slope);
+    }
+  }
+  // Points where two shores are equally near leave creases in a distance.
+  const reach = Math.max(1, Math.round(9 / cell));
+  const smooth = boxBlur(boxBlur(rise, n, reach), n, reach);
+  for (let c = 0; c < smooth.length; c++) smooth[c] = sea[c] ? 0 : smooth[c];
+  return smooth;
+}
+
+/** Height of the ground a little inland, in metres, between which a beach gives way to a cliff. */
+const BEACH_BACK_M = 5;
+const CLIFF_BACK_M = 13;
+/** How deep the sea has cut into the foot of a hill, and how far inland that still shifts the ground. */
+const CLIFF_CUT_M = 26;
+const CLIFF_REACH_M = 70;
+/** Width of the cliff's face. */
+const CLIFF_FACE_M = 15;
+
+/**
+ * Cuts the sea into the hills that stand at the shore: the ground moves
+ * seaward, so a slope that would run out in the water breaks off above it.
+ * Low shores keep their beach. `quiet` (0..1) leaves the landing of the settlement alone.
+ */
+function cutSeaCliffs(
+  z: Float32Array, sea: Uint8Array, n: number, cell: number, quiet: (mx: number, my: number) => number,
+): void {
+  if (!sea.includes(1)) return;
+  const distance = buildDistanceField(Uint8Array.from(sea, (v) => (v ? 0 : 1)), n, n);
+  // Smoothed, the distance points straight inland also in narrow bays.
+  const reach = Math.max(1, Math.round(7 / cell));
+  const toSea = boxBlur(boxBlur(distance, n, reach), n, reach);
+  const from = z.slice();
+  const at = (x: number, y: number): number => {
+    const fx = Math.max(0, Math.min(n - 1.001, x));
+    const fy = Math.max(0, Math.min(n - 1.001, y));
+    const i = Math.floor(fx);
+    const j = Math.floor(fy);
+    const [u, v] = [fx - i, fy - j];
+    const c = j * n + i;
+    return (from[c] * (1 - u) + from[c + 1] * u) * (1 - v) + (from[c + n] * (1 - u) + from[c + n + 1] * u) * v;
+  };
+  const far = CLIFF_REACH_M / cell;
+  let share: Float32Array = new Float32Array(n * n);
+  let cutX: Float32Array = new Float32Array(n * n);
+  let cutY: Float32Array = new Float32Array(n * n);
+  for (let y = 1; y < n - 1; y++) {
+    for (let x = 1; x < n - 1; x++) {
+      const c = y * n + x;
+      if (sea[c] || distance[c] > far) continue;
+      const mx = x * cell;
+      const my = y * cell;
+      const gx = toSea[c + 1] - toSea[c - 1];
+      const gy = toSea[c + n] - toSea[c - n];
+      const g = Math.max(0.5, Math.hypot(gx, gy));
+      const metres = distance[c] * cell;
+      const probe = Math.max(0, 38 - metres) / cell;
+      const back = at(x + (gx / g) * probe, y + (gy / g) * probe) + 4 * relief(mx / 190, my / 190, 304);
+      const t = Math.max(0, Math.min(1, (back - BEACH_BACK_M) / (CLIFF_BACK_M - BEACH_BACK_M)));
+      share[c] = t * t * (3 - 2 * t) * (1 - quiet(mx, my));
+      const cut = CLIFF_CUT_M * (1 + 0.35 * relief(mx / 80, my / 80, 305)) * share[c] * (1 - metres / CLIFF_REACH_M) ** 1.5 / cell;
+      cutX[c] = (gx / g) * cut;
+      cutY[c] = (gy / g) * cut;
+    }
+  }
+  // At corners and gullies all three change at once; evened out along the shore, over land alone.
+  const land = Float32Array.from(sea, (v) => (v ? 0 : 1));
+  const wide = Math.max(1, Math.round(10 / cell));
+  const even = (field: Float32Array) => boxBlur(boxBlur(field, n, wide), n, wide);
+  const dry = even(land);
+  [share, cutX, cutY] = [even(share), even(cutX), even(cutY)];
+  for (let c = 0; c < z.length; c++) {
+    if (sea[c] || share[c] <= 0.001) continue;
+    const x = c % n;
+    const y = (c - x) / n;
+    const part = 1 / Math.max(0.15, dry[c]);
+    const cliff = Math.min(1, share[c] * part);
+    const metres = distance[c] * cell;
+    const moved = at(x + cutX[c] * part, y + cutY[c] * part);
+    const foot = 3 + 2 * relief((x * cell) / 50, (y * cell) / 50, 303);
+    const face = 1 - Math.exp(-((Math.max(0, metres - foot) / (CLIFF_FACE_M * 0.6)) ** 2));
+    z[c] = Math.max(0.4, from[c] + (0.6 + (moved - 0.6) * face - from[c]) * cliff);
+  }
+}
+
 /** Turns sea pockets without a way out, and specks of land, into their surroundings. */
 function dropSpecks(sea: Uint8Array, n: number, cell: number): void {
   const label = new Uint8Array(n * n);
@@ -465,7 +696,13 @@ class MinHeap {
 }
 
 /** Easiest coarse way over the region between two cells, or null. */
-function regionPath(region: RegionGrid, areaKm2: Float32Array, from: Point, to: Point): Point[] | null {
+function regionPath(
+  region: RegionGrid,
+  areaKm2: Float32Array,
+  lakeMask: Uint8Array,
+  from: Point,
+  to: Point,
+): Point[] | null {
   const { width, height, ocean, elevation, cellM } = region;
   const margin = Math.round(12000 / cellM);
   const x0 = Math.max(0, Math.min(from[0], to[0]) - margin);
@@ -496,7 +733,7 @@ function regionPath(region: RegionGrid, areaKm2: Float32Array, from: Point, to: 
       if (done[q]) continue;
       const b = (ny + y0) * width + nx + x0;
       const grade = Math.abs(elevation[a] - elevation[b]) / (STEP[d] * cellM);
-      const water = ocean[b] ? 60 : areaKm2[b] > 40 ? 8 : 0;
+      const water = ocean[b] || lakeMask[b] ? 60 : areaKm2[b] > 40 ? 8 : 0;
       const next = cost[c] + STEP[d] * (1 + (grade / 0.07) ** 2 + water);
       if (next < cost[q]) {
         cost[q] = next;
@@ -511,53 +748,278 @@ function regionPath(region: RegionGrid, areaKm2: Float32Array, from: Point, to: 
   return path.reverse();
 }
 
-/**
- * A mark on the region map is a kilometre wide, so a port's mark may lie well
- * inland. Its town map is centred where the harbour town would be.
- */
-function settleAtShore(region: RegionGrid, centre: MapPoint, reachM: number, gapM: number): MapPoint | null {
-  const { width, height, ocean, cellM } = region;
-  const cx = Math.floor(centre.u * width);
-  const cy = Math.floor(centre.v * height);
-  const r = Math.ceil(reachM / cellM);
-  let best = Infinity;
-  let shore: Point = [cx, cy];
-  for (let y = Math.max(2, cy - r); y <= Math.min(height - 3, cy + r); y++) {
-    for (let x = Math.max(2, cx - r); x <= Math.min(width - 3, cx + r); x++) {
-      const d = Math.hypot(x - cx, y - cy);
-      if (d >= best || d > r) continue;
-      // Open water, not a single flooded cell.
-      let sea = 0;
-      for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) sea += ocean[(y + j) * width + x + i];
-      if (sea >= 12) { best = d; shore = [x, y]; }
-    }
-  }
-  if (best === Infinity) return null;
-  if (best * cellM <= gapM) return centre;
-  const share = 1 - gapM / (best * cellM);
-  return { u: (cx + 0.5 + (shore[0] - cx) * share) / width, v: (cy + 0.5 + (shore[1] - cy) * share) / height };
+export interface SiteRegionInput {
+  elevation: ArrayLike<number>;
+  ocean: ArrayLike<number>;
+  width: number;
+  height: number;
+  cellM: number;
 }
 
-/** The same for a town without a harbour: its bridge or mill stands at the nearest real river. */
-function settleAtRiver(region: RegionGrid, areaKm2: Float32Array, centre: MapPoint, reachM: number, gapM: number): MapPoint {
-  const { width, height, ocean, cellM } = region;
-  const cx = Math.floor(centre.u * width);
-  const cy = Math.floor(centre.v * height);
-  const r = Math.ceil(reachM / cellM);
-  let best = Infinity;
-  let bank: Point = [cx, cy];
-  for (let y = Math.max(0, cy - r); y <= Math.min(height - 1, cy + r); y++) {
-    for (let x = Math.max(0, cx - r); x <= Math.min(width - 1, cx + r); x++) {
-      const c = y * width + x;
-      const d = Math.hypot(x - cx, y - cy);
-      if (d >= best || d > r || ocean[c] || areaKm2[c] < TOWN_RIVER_KM2) continue;
-      best = d;
-      bank = [x, y];
+export type SiteSnapWater = "ocean" | "lake" | "river" | "none";
+
+export interface SiteSnapResult {
+  point: MapPoint;
+  waterKind: SiteSnapWater;
+  shifted: boolean;
+}
+
+/**
+ * A mark on the region map is a kilometre wide, so a settlement's dot may sit
+ * in water, inland of its harbour/lakeshore, or halfway up a cliff beside a
+ * valley floor. Snap to the closest viable dry, gentle site while preserving
+ * coastal, lakeside, or riverside intent.
+ */
+export function snapSettlementSiteDetailed(
+  region: SiteRegionInput,
+  drainage: { areaKm2: ArrayLike<number>; lakeMask?: ArrayLike<number> },
+  centre: MapPoint,
+  reachM: number,
+  gapM: number,
+): SiteSnapResult {
+  const { width, height, ocean, elevation, cellM } = region;
+  const { areaKm2, lakeMask } = drainage;
+  const hasLakeAt = (idx: number): boolean => Boolean(lakeMask && lakeMask[idx] > 0);
+  const cx = Math.max(0, Math.min(width - 1, Math.floor(centre.u * width)));
+  const cy = Math.max(0, Math.min(height - 1, Math.floor(centre.v * height)));
+  const searchReachM = Math.max(reachM, 950);
+  const searchR = Math.ceil(searchReachM / cellM);
+  const waterR = Math.ceil(Math.max(reachM, 850) / cellM);
+  const footR = Math.max(1, Math.min(4, Math.round(135 / cellM)));
+  const pad = footR + 2;
+
+  const x0 = Math.max(0, cx - searchR - pad);
+  const y0 = Math.max(0, cy - searchR - pad);
+  const x1 = Math.min(width - 1, cx + searchR + pad);
+  const y1 = Math.min(height - 1, cy + searchR + pad);
+  const bw = x1 - x0 + 1;
+  const bh = y1 - y0 + 1;
+
+  const isDry = (gx: number, gy: number): boolean => {
+    const idx = gy * width + gx;
+    return !ocean[idx] && !hasLakeAt(idx);
+  };
+
+  // Detect intended water feature near the original marker: sea > lake > major river.
+  let waterKind: SiteSnapWater = "none";
+  let bestOcean = Infinity;
+  let bestLake = Infinity;
+  let bestMajorRiver = Infinity;
+  for (let gy = Math.max(2, cy - waterR); gy <= Math.min(height - 3, cy + waterR); gy++) {
+    for (let gx = Math.max(2, cx - waterR); gx <= Math.min(width - 3, cx + waterR); gx++) {
+      const d = Math.hypot(gx - cx, gy - cy);
+      if (d > waterR) continue;
+      const idx = gy * width + gx;
+      if (ocean[idx] && d < bestOcean && d * cellM <= reachM) {
+        let sea = 0;
+        for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) if (ocean[(gy + j) * width + gx + i]) sea++;
+        if (sea >= 10) bestOcean = d;
+      } else if (hasLakeAt(idx) && d < bestLake) {
+        let lake = 0;
+        for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) if (hasLakeAt((gy + j) * width + gx + i)) lake++;
+        if (lake >= 3) bestLake = d;
+      } else if (!ocean[idx] && !hasLakeAt(idx) && d * cellM <= reachM * 0.8) {
+        if (areaKm2[idx] >= TOWN_RIVER_KM2 && d < bestMajorRiver) bestMajorRiver = d;
+      }
     }
   }
-  if (best === Infinity || best * cellM <= gapM) return centre;
-  const share = 1 - gapM / (best * cellM);
-  return { u: (cx + 0.5 + (bank[0] - cx) * share) / width, v: (cy + 0.5 + (bank[1] - cy) * share) / height };
+  const riverThreshold = TOWN_RIVER_KM2;
+  if (bestOcean < Infinity && bestOcean <= bestLake * 1.15) waterKind = "ocean";
+  else if (bestLake < Infinity) waterKind = "lake";
+  else if (bestMajorRiver < Infinity) waterKind = "river";
+
+  // Precompute local slope over the search window (using dry neighbours when beside water).
+  const slope = new Float32Array(bw * bh);
+  for (let ly = 0; ly < bh; ly++) {
+    const gy = y0 + ly;
+    for (let lx = 0; lx < bw; lx++) {
+      const gx = x0 + lx;
+      if (!isDry(gx, gy)) continue;
+      const zc = elevation[gy * width + gx];
+      const lx0 = gx > 0 && isDry(gx - 1, gy);
+      const rx0 = gx < width - 1 && isDry(gx + 1, gy);
+      const uy0 = gy > 0 && isDry(gx, gy - 1);
+      const dy0 = gy < height - 1 && isDry(gx, gy + 1);
+      const dzx = lx0 && rx0
+        ? (elevation[gy * width + gx + 1] - elevation[gy * width + gx - 1]) / (2 * cellM)
+        : rx0 ? (elevation[gy * width + gx + 1] - zc) / cellM
+        : lx0 ? (zc - elevation[gy * width + gx - 1]) / cellM : 0;
+      const dzy = uy0 && dy0
+        ? (elevation[(gy + 1) * width + gx] - elevation[(gy - 1) * width + gx]) / (2 * cellM)
+        : dy0 ? (elevation[(gy + 1) * width + gx] - zc) / cellM
+        : uy0 ? (zc - elevation[(gy - 1) * width + gx]) / cellM : 0;
+      slope[ly * bw + lx] = Math.hypot(dzx, dzy);
+    }
+  }
+
+  // Distance in metres from each cell in the window to the intended water feature.
+  const waterDistM = new Float32Array(bw * bh).fill(Infinity);
+  if (waterKind !== "none") {
+    const heap = new MinHeap();
+    for (let ly = 0; ly < bh; ly++) {
+      const gy = y0 + ly;
+      for (let lx = 0; lx < bw; lx++) {
+        const gx = x0 + lx;
+        const idx = gy * width + gx;
+        const isTarget = waterKind === "ocean"
+          ? Boolean(ocean[idx])
+          : waterKind === "lake"
+            ? hasLakeAt(idx)
+            : (!ocean[idx] && !hasLakeAt(idx) && areaKm2[idx] >= riverThreshold);
+        if (!isTarget) continue;
+        const loc = ly * bw + lx;
+        waterDistM[loc] = 0;
+        heap.push(0, loc);
+      }
+    }
+    const done = new Uint8Array(bw * bh);
+    while (heap.size > 0) {
+      const loc = heap.pop();
+      if (done[loc]) continue;
+      done[loc] = 1;
+      const lx = loc % bw;
+      const ly = (loc - lx) / bw;
+      for (let d = 0; d < 8; d++) {
+        const nlx = lx + DX[d];
+        const nly = ly + DY[d];
+        if (nlx < 0 || nly < 0 || nlx >= bw || nly >= bh) continue;
+        const nloc = nly * bw + nlx;
+        if (done[nloc]) continue;
+        const next = waterDistM[loc] + STEP[d] * cellM;
+        if (next < waterDistM[nloc]) {
+          waterDistM[nloc] = next;
+          heap.push(next, nloc);
+        }
+      }
+    }
+  }
+
+  const idealGapM = Math.max(cellM * 0.85, gapM);
+  const footOffsets: [number, number][] = [];
+  for (let dy = -footR; dy <= footR; dy++) {
+    for (let dx = -footR; dx <= footR; dx++) {
+      if (dx * dx + dy * dy <= footR * footR + 0.5) footOffsets.push([dx, dy]);
+    }
+  }
+  const minDryCells = Math.max(1, Math.ceil(footOffsets.length * 0.35));
+
+  const evaluate = (gx: number, gy: number): number => {
+    if (!isDry(gx, gy)) return Infinity;
+    const lx = gx - x0;
+    const ly = gy - y0;
+    const centerSlope = slope[ly * bw + lx];
+    let dryCount = 0;
+    let gentleCount = 0;
+    let buildableCount = 0;
+    let slopeSum = 0;
+    for (const [dx, dy] of footOffsets) {
+      const nx = gx + dx;
+      const ny = gy + dy;
+      if (nx < x0 || ny < y0 || nx > x1 || ny > y1 || !isDry(nx, ny)) continue;
+      dryCount++;
+      const s = slope[(ny - y0) * bw + (nx - x0)];
+      slopeSum += s;
+      if (s <= 0.16) gentleCount++;
+      if (s <= 0.24) buildableCount++;
+    }
+    if (dryCount < minDryCells) return Infinity;
+    const meanSlope = slopeSum / dryCount;
+    const gentleShare = gentleCount / dryCount;
+    const buildableShare = buildableCount / dryCount;
+    const slopeCost =
+      (meanSlope / 0.11) ** 2 * 3.2
+      + (centerSlope / 0.14) ** 2 * 2.2
+      + (1 - buildableShare) * 14
+      + (1 - gentleShare) * 4.5;
+
+    const dOrigM = Math.hypot((gx + 0.5) / width - centre.u, (gy + 0.5) / height - centre.v) * width * cellM;
+    const distCost = dOrigM / 450 + (dOrigM / searchReachM) ** 2 * 1.5;
+
+    let waterCost = 0;
+    if (waterKind !== "none") {
+      const dw = waterDistM[ly * bw + lx];
+      if (!Number.isFinite(dw)) {
+        waterCost = 20;
+      } else if (dw < idealGapM * 0.35) {
+        waterCost = (idealGapM * 0.35 - dw) / 40 + 0.3;
+      } else if (dw <= idealGapM * 1.85) {
+        waterCost = Math.abs(dw - idealGapM) / 280;
+      } else {
+        waterCost = 0.35 + ((dw - idealGapM * 1.85) / 210) * 2.4;
+      }
+    }
+    return slopeCost + distCost + waterCost;
+  };
+
+  let bestCost = evaluate(cx, cy);
+  let bestX = cx;
+  let bestY = cy;
+  for (let gy = Math.max(0, cy - searchR); gy <= Math.min(height - 1, cy + searchR); gy++) {
+    for (let gx = Math.max(0, cx - searchR); gx <= Math.min(width - 1, cx + searchR); gx++) {
+      if (Math.hypot(gx - cx, gy - cy) > searchR) continue;
+      const cost = evaluate(gx, gy);
+      if (cost < bestCost) {
+        bestCost = cost;
+        bestX = gx;
+        bestY = gy;
+      }
+    }
+  }
+  if (!Number.isFinite(bestCost) || (bestX === cx && bestY === cy)) {
+    return { point: centre, waterKind, shifted: false };
+  }
+  return { point: { u: (bestX + 0.5) / width, v: (bestY + 0.5) / height }, waterKind, shifted: true };
+}
+
+export function snapSettlementSite(
+  region: SiteRegionInput,
+  drainage: { areaKm2: ArrayLike<number>; lakeMask?: ArrayLike<number> },
+  centre: MapPoint,
+  reachM: number,
+  gapM: number,
+): MapPoint {
+  return snapSettlementSiteDetailed(region, drainage, centre, reachM, gapM).point;
+}
+
+/**
+ * Snaps a region-map settlement point directly against an analysed DEM
+ * (zero full-grid allocations, suitable for live hover and drag preview).
+ */
+export function snapPointOnRegionDem(
+  dem: {
+    width: number;
+    height: number;
+    dxMeters: number;
+    domainWidthKm: number;
+    elevation: ArrayLike<number>;
+    isOcean: ArrayLike<number>;
+    lakeDepthM?: ArrayLike<number>;
+    rainfallWeightedAreaKm2?: ArrayLike<number>;
+    drainageAreaKm2: ArrayLike<number>;
+  },
+  point: MapPoint,
+  reachM: number,
+  gapM: number,
+): SiteSnapResult {
+  if (dem.domainWidthKm < 6 || dem.dxMeters <= 0) {
+    return { point, waterKind: "none", shifted: false };
+  }
+  return snapSettlementSiteDetailed(
+    {
+      elevation: dem.elevation,
+      ocean: dem.isOcean,
+      width: dem.width,
+      height: dem.height,
+      cellM: dem.dxMeters,
+    },
+    {
+      areaKm2: dem.rainfallWeightedAreaKm2 ?? dem.drainageAreaKm2,
+      lakeMask: dem.lakeDepthM,
+    },
+    point,
+    reachM,
+    gapM,
+  );
 }
 
 export function refineTownTerrain(
@@ -567,8 +1029,7 @@ export function refineTownTerrain(
   const { region, km, size } = request;
   const { reachM, gapM } = request.harbour;
   const drainage = regionDrainage(region);
-  const centre = settleAtShore(region, request.centre, reachM, gapM)
-    ?? settleAtRiver(region, drainage.areaKm2, request.centre, reachM * 0.8, gapM);
+  const centre = snapSettlementSite(region, drainage, request.centre, reachM, gapM);
   const { width, height, cellM } = region;
   const span = (km * 1000) / cellM;
   const x0 = centre.u * width - span / 2;
@@ -580,6 +1041,54 @@ export function refineTownTerrain(
     return region.ocean[c] ? 0 : Math.max(0, region.elevation[c]);
   };
   const landAt = (x: number, y: number) => (region.ocean[clampY(y) * width + clampX(x)] ? 0 : 1);
+  const lakeAt = (x: number, y: number) => (drainage.lakeMask[clampY(y) * width + clampX(x)] ? 1 : 0);
+
+  // Dilate region lake surface elevation slightly beyond lake edges so shoreline cells know the water level.
+  let hasRegionLake = false;
+  const lakeWindowX0 = Math.max(0, Math.floor(x0) - 6);
+  const lakeWindowY0 = Math.max(0, Math.floor(y0) - 6);
+  const lakeWindowX1 = Math.min(width - 1, Math.ceil(x0 + span) + 6);
+  const lakeWindowY1 = Math.min(height - 1, Math.ceil(y0 + span) + 6);
+  const lw = lakeWindowX1 - lakeWindowX0 + 1;
+  const lh = lakeWindowY1 - lakeWindowY0 + 1;
+  let localLakeLevel = new Float32Array(lw * lh);
+  for (let ly = 0; ly < lh; ly++) {
+    for (let lx = 0; lx < lw; lx++) {
+      const z = drainage.lakeSurfaceM[(lakeWindowY0 + ly) * width + lakeWindowX0 + lx];
+      if (z > 0) {
+        localLakeLevel[ly * lw + lx] = z;
+        hasRegionLake = true;
+      }
+    }
+  }
+  if (hasRegionLake) {
+    for (let pass = 0; pass < 4; pass++) {
+      const next = localLakeLevel.slice();
+      for (let ly = 0; ly < lh; ly++) {
+        for (let lx = 0; lx < lw; lx++) {
+          const i = ly * lw + lx;
+          if (localLakeLevel[i] > 0) continue;
+          let sum = 0;
+          let count = 0;
+          for (let d = 0; d < 8; d++) {
+            const nx = lx + DX[d];
+            const ny = ly + DY[d];
+            if (nx < 0 || ny < 0 || nx >= lw || ny >= lh) continue;
+            const v = localLakeLevel[ny * lw + nx];
+            if (v > 0) { sum += v; count++; }
+          }
+          if (count > 0) next[i] = sum / count;
+        }
+      }
+      localLakeLevel = next;
+    }
+  }
+  const lakeLevelAt = (x: number, y: number) => {
+    if (!hasRegionLake) return 0;
+    const lx = Math.max(0, Math.min(lw - 1, Math.floor(x) - lakeWindowX0));
+    const ly = Math.max(0, Math.min(lh - 1, Math.floor(y) - lakeWindowY0));
+    return localLakeLevel[ly * lw + lx];
+  };
 
   onProgress?.(0.12);
 
@@ -650,6 +1159,8 @@ export function refineTownTerrain(
   const target = (n: number) => {
     const ground = new Float32Array(n * n);
     const land = new Float32Array(n * n);
+    const lake = hasRegionLake ? new Float32Array(n * n) : null;
+    const lakeLevel = hasRegionLake ? new Float32Array(n * n) : null;
     const step = span / n;
     const cell = (km * 1000) / n;
     for (let j = 0, c = 0; j < n; j++) {
@@ -658,71 +1169,90 @@ export function refineTownTerrain(
         const y = y0 + (j + 0.5) * step;
         land[c] = 0.8 * sampleSpline(landAt, x, y) + 0.2 * sampleLinear(landAt, x, y);
         ground[c] = sampleSpline(heightAt, x, y);
+        const lakeShare = lake ? 0.8 * sampleSpline(lakeAt, x, y) + 0.2 * sampleLinear(lakeAt, x, y) : 0;
+        if (lake && lakeLevel) {
+          lake[c] = lakeShare;
+          lakeLevel[c] = lakeLevelAt(x, y);
+        }
         // Low hills the region grid is too coarse to hold.
         const mx = i * cell;
         const my = j * cell;
-        const inland = Math.max(0, Math.min(1, (land[c] - 0.6) * 3)) * Math.min(1, ground[c] / 12);
+        const awayFromLake = lake ? Math.max(0, Math.min(1, 1 - lakeShare * 2.5)) : 1;
+        const inland = Math.max(0, Math.min(1, (land[c] - 0.6) * 3)) * Math.min(1, ground[c] / 12) * awayFromLake;
         // Rounded crests with steeper flanks; gentler where the town stands.
-        const crest = 1 - Math.abs(noise(mx / 520 + 0.3 * noise(mx / 200, my / 200, 203), my / 520, 201));
-        const knoll = Math.max(0, noise(mx / 270, my / 270, 202));
+        const crest = 1 - Math.abs(relief(mx / 520 + 0.3 * relief(mx / 200, my / 200, 203), my / 520, 201));
+        const knoll = Math.max(0, relief(mx / 270, my / 270, 202));
         const away = Math.hypot(mx - km * 500, my - km * 500) / (km * 190);
         const hills = 0.3 + 0.7 * Math.max(0, Math.min(1, away - 0.6));
         ground[c] += inland * hills * (26 * crest * crest - 9 + 17 * knoll);
       }
     }
-    return { ground, land };
+    return { ground, land, lake, lakeLevel };
   };
 
   let n = START_SIZE;
   let z: Float32Array = target(n).ground;
+  const top = z.reduce((high, metres) => Math.max(high, metres), 0);
+  const calm = Math.max(0, Math.min(1, (top - HIGH_LAND_M[0]) / (HIGH_LAND_M[1] - HIGH_LAND_M[0])));
   for (;;) {
     const cell = (km * 1000) / n;
-    const { ground, land } = target(n);
-    const base = Uint8Array.from(land, (share) => (share < 0.5 ? 1 : 0));
-    const broad = Math.max(1, Math.round(BROAD_SHAPE_M / cell));
-    // New relief follows how steep the real ground is, so flats stay flat.
-    const slope = new Float32Array(n * n);
-    for (let y = 1; y < n - 1; y++) {
-      for (let x = 1; x < n - 1; x++) {
-        const c = y * n + x;
-        slope[c] = Math.hypot(ground[c + 1] - ground[c - 1], ground[c + n] - ground[c - n]) / (2 * cell);
+    const { ground, land, lake, lakeLevel } = target(n);
+    const sea = shoreline(land, n, cell);
+    const rise = coastRise(sea, n, cell);
+    const settle = (field: Float32Array) => {
+      for (let c = 0; c < field.length; c++) field[c] = sea[c] ? 0 : Math.max(0.4, field[c]);
+    };
+    if (rise) for (let c = 0; c < ground.length; c++) ground[c] = 0.5 + (ground[c] - 0.5) * rise[c];
+    settle(ground);
+    // Finer than this, water no longer shapes the ground: more passes would only roughen clean slopes.
+    if (cell >= FINEST_EROSION_M || n === START_SIZE) {
+      const base = lake ? sea.map((v, c) => (v || lake[c] > 0.5 ? 1 : 0)) : sea;
+      const broad = Math.max(1, Math.round(BROAD_SHAPE_M / cell));
+      // New relief follows how steep the real ground is, so flats stay flat.
+      const slope = new Float32Array(n * n);
+      for (let y = 1; y < n - 1; y++) {
+        for (let x = 1; x < n - 1; x++) {
+          const c = y * n + x;
+          slope[c] = Math.hypot(ground[c + 1] - ground[c - 1], ground[c + n] - ground[c - n]) / (2 * cell);
+        }
       }
-    }
-    const steepness = boxBlur(slope, n, broad);
-    const roughness = cell > 15 ? 0.2 : cell > 7 ? 0.13 : 0.07;
-    for (let y = 0, c = 0; y < n; y++) {
-      for (let x = 0; x < n; x++, c++) {
-        const mx = x * cell;
-        const my = y * cell;
-        const wave = cell * 6;
-        z[c] += Math.min(1, steepness[c] / 0.3) * wave * roughness
-          * (noise(mx / wave, my / wave, n) + 0.5 * noise((mx / wave) * 2.1, (my / wave) * 2.1, n + 1))
-          + 0.25 * noise(mx / 60, my / 60, 5) * Math.min(1, steepness[c] / 0.03);
+      const steepness = boxBlur(slope, n, broad);
+      const roughness = (cell > 15 ? 0.2 : cell > 7 ? 0.13 : 0.05) * (1 - 0.5 * calm);
+      for (let y = 0, c = 0; y < n; y++) {
+        for (let x = 0; x < n; x++, c++) {
+          if (lake && lake[c] > 0.35) continue;
+          const mx = x * cell;
+          const my = y * cell;
+          const wave = cell * 6;
+          z[c] += (rise ? rise[c] : 1) * Math.min(1, steepness[c] / 0.3) * wave * roughness
+            * (relief(mx / wave, my / wave, n) + 0.5 * relief((mx / wave) * 2.1, (my / wave) * 2.1, n + 1))
+            + 0.25 * relief(mx / 60, my / 60, 5) * Math.min(1, steepness[c] / 0.03);
+        }
       }
-    }
-    const passes = n >= 2048 ? 5 : 7;
-    for (let pass = 0; pass < passes; pass++) {
-      erode(z, base, n, cell, 0.1 * Math.sqrt(cell / 35));
-      if (pass % 3 === 2) {
-        const soft = boxBlur(z, n, 1);
-        for (let c = 0; c < z.length; c++) z[c] += (soft[c] - z[c]) * 0.22;
+      settle(z);
+      // Creep rounds the slopes between the gullies over this many metres at every scale.
+      const creep = Math.max(1, Math.round((CREEP_M * (1 + 1.5 * calm)) / cell));
+      const wide = (field: Float32Array) => boxBlur(boxBlur(field, n, broad), n, broad);
+      // The sea has no height to restore: a narrow point keeps its own.
+      const landShare = rise && wide(rise);
+      for (let pass = 0; pass < 7; pass++) {
+        erode(z, base, n, cell, EROSION * (1 - 0.6 * calm) * Math.sqrt(cell / 35));
+        const soft = boxBlur(boxBlur(z, n, creep), n, creep);
+        for (let c = 0; c < z.length; c++) z[c] += (soft[c] - z[c]) * CREEP * (1 + calm);
+        const offset = new Float32Array(n * n);
+        for (let c = 0; c < z.length; c++) offset[c] = (ground[c] - z[c]) * (rise ? rise[c] : 1);
+        const correction = wide(offset);
+        for (let c = 0; c < z.length; c++) z[c] += landShare && rise ? (correction[c] / Math.max(0.02, landShare[c])) * rise[c] : correction[c];
+        settle(z);
       }
-      const offset = new Float32Array(n * n);
-      for (let c = 0; c < z.length; c++) offset[c] = ground[c] - z[c];
-      const correction = boxBlur(boxBlur(offset, n, broad), n, broad);
-      for (let c = 0; c < z.length; c++) z[c] += correction[c];
+      // The narrowest gullies step from cell to cell; even them out before they are enlarged.
+      if (cell / 2 < FINEST_EROSION_M) z = boxBlur(boxBlur(z, n, 1), n, 1);
     }
-    // On steep faces the eight flow directions show as combed stripes: ease those, not the gentle ground.
-    for (let pass = 0; pass < 2; pass++) {
-      const eased = boxBlur(z, n, 2);
-      for (let c = 0; c < z.length; c++) {
-        z[c] += (eased[c] - z[c]) * Math.max(0, Math.min(0.8, (steepness[c] - 0.22) * 2.6));
-      }
-    }
-    for (let c = 0; c < z.length; c++) z[c] = base[c] ? Math.min(z[c], 0) : Math.max(z[c], 0.4);
+    settle(z);
     onProgress?.(0.12 + 0.75 * Math.min(1, (n * n) / (size * size)));
     if (n >= size) {
-      return finishTerrain({ z, land, n, cell, rivers, roads: findRoads() });
+      cutSeaCliffs(z, sea, n, cell, (mx, my) => Math.max(0, Math.min(1, 1.8 - Math.hypot(mx - km * 500, my - km * 500) / (km * 95))));
+      return finishTerrain({ z, sea, lake, lakeLevel, n, cell, rivers, roads: findRoads() });
     }
     z = upsample(z, n);
     n *= 2;
@@ -735,7 +1265,7 @@ export function refineTownTerrain(
     const rank: Record<RoadKind, number> = { highway: 0, road: 1, track: 2 };
     for (const leg of [...request.legs].sort((a, b) => rank[a.kind] - rank[b.kind])) {
       const to: Point = [clampX(Math.floor(leg.to.u * width)), clampY(Math.floor(leg.to.v * height))];
-      const path = regionPath(region, drainage.areaKm2, from, to);
+      const path = regionPath(region, drainage.areaKm2, drainage.lakeMask, from, to);
       if (!path) continue;
       const points: MapPoint[] = [];
       for (const [x, y] of path) {
@@ -758,34 +1288,64 @@ export function refineTownTerrain(
   }
 }
 
-/** Shoreline, river beds and pit drainage on the finished grid. */
+/** Lakes, river beds and pit drainage on the finished grid. */
 function finishTerrain(input: {
   z: Float32Array;
-  land: Float32Array;
+  sea: Uint8Array;
+  lake: Float32Array | null;
+  lakeLevel: Float32Array | null;
   n: number;
   cell: number;
   rivers: River[];
   roads: TownTerrain["roads"];
 }): TownTerrain {
-  const { z, land, n, cell } = input;
-  const sea = new Uint8Array(n * n);
-  const shore = boxBlur(land, n, Math.max(1, Math.round(12 / cell)));
-  for (let y = 0, c = 0; y < n; y++) {
-    for (let x = 0; x < n; x++, c++) {
-      const mx = x * cell;
-      const my = y * cell;
-      if (shore[c] < 0.02) { sea[c] = 1; continue; }
-      if (shore[c] > 0.98) continue;
-      // The land share falls from 1 to 0 over roughly 130 m.
-      const wobble = 34 * noise(mx / 270, my / 270, 61) + 24 * noise(mx / 124, my / 124, 62)
-        + 14 * noise(mx / 56, my / 56, 63) + 7 * noise(mx / 25, my / 25, 64) + 3 * noise(mx / 11, my / 11, 65);
-      if (shore[c] + wobble / 150 < 0.47) sea[c] = 1;
+  const { z, sea, lake, lakeLevel, n, cell } = input;
+
+  // Preserve region lakes at fine resolution with natural shorelines and bathymetry.
+  const lakeMask = new Uint8Array(n * n);
+  let lakeDepthM: Float32Array | undefined;
+  let hasLake = false;
+  if (lake && lakeLevel) {
+    const lakeShore = boxBlur(lake, n, Math.max(1, Math.round(12 / cell)));
+    for (let y = 0, c = 0; y < n; y++) {
+      for (let x = 0; x < n; x++, c++) {
+        if (sea[c] || lakeLevel[c] <= 0) continue;
+        const s = lakeShore[c];
+        if (s > 0.98) { lakeMask[c] = 1; continue; }
+        if (s < 0.02) continue;
+        const mx = x * cell;
+        const my = y * cell;
+        const wobble = 28 * noise(mx / 240, my / 240, 161) + 20 * noise(mx / 110, my / 110, 162)
+          + 12 * noise(mx / 52, my / 52, 163) + 6 * noise(mx / 24, my / 24, 164) + 2.5 * noise(mx / 10, my / 10, 165);
+        if (s + wobble / 150 > 0.5) lakeMask[c] = 1;
+      }
+    }
+    dropSpecks(lakeMask, n, cell);
+    for (let c = 0; c < lakeMask.length; c++) {
+      if (lakeMask[c]) { hasLake = true; break; }
+    }
+    if (hasLake) {
+      lakeDepthM = new Float32Array(n * n);
+      const smoothLake = boxBlur(Float32Array.from(lakeMask), n, Math.max(2, Math.round(22 / cell)));
+      for (let c = 0; c < lakeMask.length; c++) {
+        if (sea[c]) continue;
+        const level = lakeLevel[c];
+        if (lakeMask[c] && level > 0) {
+          // Keep the lake surface nearly flat in the elevation grid so the tilted camera
+          // shows a level mirror, while `lakeDepthM` carries shallow-to-deep watercolor depth.
+          const realDepth = Math.max(0, level - z[c]);
+          z[c] = Math.max(0.2, level - LAKE_SURFACE_M);
+          lakeDepthM[c] = Math.max(0.5, realDepth, 0.6 + 24 * smoothLake[c] * smoothLake[c]);
+        } else if (level > 0 && smoothLake[c] > 0.04) {
+          // Keep the immediate lakeshore above the water surface so banks meet the lake cleanly.
+          const floor = level + 0.35 + (1 - smoothLake[c]) * 0.4;
+          if (z[c] < floor) z[c] = floor;
+        }
+      }
     }
   }
-  dropSpecks(sea, n, cell);
-  for (let c = 0; c < z.length; c++) z[c] = sea[c] ? 0 : Math.max(0.4, z[c]);
-  const soft = boxBlur(z, n, 1);
-  for (let c = 0; c < z.length; c++) if (!sea[c]) z[c] += (Math.max(0.4, soft[c]) - z[c]) * 0.45;
+
+  const openWater = hasLake ? Uint8Array.from(sea, (v, idx) => (v || lakeMask[idx] ? 1 : 0)) : sea;
   const channel = new Uint8Array(n * n);
   const side = n * cell;
   const courses: River[] = [];
@@ -793,27 +1353,28 @@ function finishTerrain(input: {
   for (const river of input.rivers) {
     // A stub at the edge of the map is no river yet.
     const [first, last] = [river.points[0], river.points[river.points.length - 1]];
-    if (river.areaKm2 < 25 && (Math.hypot(last[0] - first[0], last[1] - first[1]) < 350 || risesInTown(first, side))) continue;
+    if (river.areaKm2 < 25 && (Math.hypot(last[0] - first[0], last[1] - first[1]) < Math.min(350, side * 0.22) || risesInTown(first, side))) continue;
     const joined = joinRiver(river.points, courses, 200);
     const points = traceCourse(joined ?? runToSea(river.points, sea, n, cell), 38, 190);
-    carveRiver(z, sea, channel, n, cell, points, 130);
+    carveRiver(z, sea, channel, n, cell, points, 130, z, hasLake ? lakeMask : undefined, hasLake ? lakeLevel : undefined);
     courses.push({ ...river, points });
   }
-  // Hollows stay as they are: beside given rivers the map makes no lakes of its own.
+  // Hollows stay as they are: beside given rivers and region lakes the map makes no lakes of its own.
   const drained = z.slice();
-  breachPits(drained, sea, n);
-  for (const stream of localStreams(drained, sea, channel, n, cell).sort((a, b) => b.areaKm2 - a.areaKm2)) {
+  breachPits(drained, openWater, n);
+  for (const stream of localStreams(drained, openWater, channel, n, cell).sort((a, b) => b.areaKm2 - a.areaKm2)) {
     if (risesInTown(stream.points[0], side)) continue;
     const points = traceCourse(joinRiver(stream.points, courses, 70) ?? stream.points, 7, 95);
-    carveRiver(z, sea, channel, n, cell, points, 60, drained);
+    carveRiver(z, sea, channel, n, cell, points, 60, drained, hasLake ? lakeMask : undefined, hasLake ? lakeLevel : undefined);
     courses.push({ ...stream, points });
   }
+  if (lakeDepthM) levelMouths(z, lakeDepthM, lakeMask, channel, n, cell);
   for (let c = 0; c < z.length; c++) if (sea[c]) z[c] = NaN; else if (z[c] < 0.05) z[c] = 0.05;
   const rivers = courses.map(({ points, areaKm2 }): RiverCourse => ({
     areaKm2,
     points: thin(points, 12).map(([x, y, radiusM]) => ({ u: x / side, v: y / side, radiusM })),
   }));
-  return { elevation: z, size: n, rivers, roads: input.roads };
+  return { elevation: z, size: n, ...(lakeDepthM ? { lakeDepthM } : {}), rivers, roads: input.roads };
 }
 
 /** A spring between the houses would only be a stump of blue; a stream may pass, not begin there. */
@@ -984,10 +1545,34 @@ function traceCourse(points: Station[], bendsM: number, waveM: number): Station[
   });
 }
 
+/** Evens out the height and depth of the water where rivers and lakes meet, so no edge is left between them. */
+function levelMouths(z: Float32Array, lakeDepthM: Float32Array, lake: Uint8Array, channel: Uint8Array, n: number, cell: number): void {
+  const reach = Math.max(2, Math.round(20 / cell));
+  const water = Float32Array.from(lake, (inLake, c) => (inLake || channel[c] ? 1 : 0));
+  const share = boxBlur(water, n, reach);
+  const level = boxBlur(z.map((height, c) => height * water[c]), n, reach);
+  const lakeNear = boxBlur(Float32Array.from(lake), n, reach);
+  for (let c = 0; c < z.length; c++) {
+    if (!water[c]) continue;
+    const inLake = lakeNear[c] / share[c];
+    const mouth = Math.min(1, 6 * Math.min(inLake, 1 - inLake));
+    if (mouth <= 0.001) continue;
+    z[c] += (level[c] / share[c] - z[c]) * mouth;
+    // Never 0: that would no longer be lake.
+    if (lake[c]) lakeDepthM[c] *= 1 - mouth * (1 - Math.max(0.02, Math.min(1, 2 * inLake - 1)));
+  }
+}
+
+/** A lake lies this far below its own water level in the terrain, as river beds do. */
+const LAKE_SURFACE_M = 0.35;
+/** Over this distance a river's bed runs level with the lake it leaves or enters. */
+const LAKE_MOUTH_M = 110;
+
 /** Cuts a bed that only falls along the course, with banks sloping up from it over `bankM`. */
 function carveRiver(
   z: Float32Array, sea: Uint8Array, channel: Uint8Array, n: number, cell: number,
   course: Station[], bankM: number, ground = z,
+  lakeMask?: Uint8Array, lakeLevel?: Float32Array | null,
 ): void {
   const reach = course.reduce((widest, [, , half]) => Math.max(widest, half), 0) + bankM;
   const cellAt = ([x, y]: Station) => {
@@ -997,8 +1582,29 @@ function carveRiver(
   };
   const beds = riverProfile(course.map((point) => {
     const c = cellAt(point);
-    return c < 0 ? NaN : sea[c] ? 0 : ground[c];
+    if (c < 0) return NaN;
+    if (sea[c]) return 0;
+    if (lakeMask?.[c] && lakeLevel && lakeLevel[c] > 0) return lakeLevel[c];
+    return ground[c];
   }));
+  // How far the river is on its own, 0 where it opens into a lake: its bed eases
+  // up to the lake there, or a step in the water would show as a line.
+  const own = new Float32Array(course.length).fill(1);
+  if (lakeMask) {
+    const awayFrom = (order: number[]) => {
+      let away = Infinity;
+      order.forEach((step, i) => {
+        const c = cellAt(course[step]);
+        const before = course[order[Math.max(0, i - 1)]];
+        away = c >= 0 && lakeMask[c] ? 0 : away + Math.hypot(course[step][0] - before[0], course[step][1] - before[1]);
+        const t = Math.min(1, away / LAKE_MOUTH_M);
+        own[step] = Math.min(own[step], t * t * (3 - 2 * t));
+      });
+    };
+    const order = course.map((_, step) => step);
+    awayFrom(order);
+    awayFrom(order.reverse());
+  }
   // Nearest course point per cell first, so later stretches cannot undo earlier ones.
   const distance = new Map<number, number>();
   const nearest = new Map<number, number>();
@@ -1011,7 +1617,7 @@ function carveRiver(
       for (let i = Math.max(0, cx - r); i <= Math.min(n - 1, cx + r); i++) {
         const c = j * n + i;
         const d = Math.hypot((i + 0.5) * cell - x, (j + 0.5) * cell - y);
-        if (sea[c] || d > reach || d >= (distance.get(c) ?? Infinity)) continue;
+        if (sea[c] || lakeMask?.[c] || d > reach || d >= (distance.get(c) ?? Infinity)) continue;
         distance.set(c, d);
         nearest.set(c, step);
       }
@@ -1020,10 +1626,11 @@ function carveRiver(
   for (const [c, d] of distance) {
     const at = nearest.get(c)!;
     const wide = course[at][2];
-    const bed = Math.max(0.1, beds[at] - Math.min(1.4, wide * 0.15));
+    const deep = Math.min(1.4, wide * 0.15);
+    const bed = Math.max(0.1, beds[at] - (LAKE_SURFACE_M + (deep - LAKE_SURFACE_M) * own[at]));
     const outside = Math.max(0, d - wide);
     // Steeper towards the end of its reach, so a valley side meets the hill without a step.
-    const bank = outside === 0 ? bed + 0.25 * (d / wide) ** 2
+    const bank = outside === 0 ? bed + 0.25 * own[at] * (d / wide) ** 2
       : bed + 0.5 + outside * 0.05 + outside * outside * 0.0035 + Math.max(0, outside - bankM * 0.45) ** 2 * 0.03;
     const eased = Math.max(0, 1 - Math.abs(z[c] - bank) / 5);
     // The top of a bank rounds over into the ground beside it.

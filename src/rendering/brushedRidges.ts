@@ -4,8 +4,8 @@ import type { MountainStrokePath } from "./mountainPatternRenderer";
 
 type Point = { x: number; y: number };
 
-/** Small dabs for the hills of a town map; long strokes that keep a mountain range together on a region map. */
-export type RidgeBrush = "dabs" | "strokes";
+/** Long strokes that keep a mountain range together on a region map; small dabs for the mountains of a town map; none for its hills, which have pen work of their own (see hillPenwork). */
+export type RidgeBrush = "dabs" | "strokes" | "none";
 
 /** The camera thins a stroke over this length at both its ends; shorter ones start heavier to keep their body. */
 const TAPER = 14;
@@ -29,8 +29,9 @@ function steepnessField(slopeDeg: Float32Array, width: number, height: number): 
 
 /** Breaks each crest into strokes, pale on a gentle hill, darker where it is steep. */
 export function brushRidges(
-  paths: readonly MountainStrokePath[], slopeDeg: Float32Array, width: number, height: number, brush: RidgeBrush = "dabs",
+  paths: readonly MountainStrokePath[], slopeDeg: Float32Array, width: number, height: number, brush: RidgeBrush = "strokes",
 ): MountainStrokePath[] {
+  if (brush === "none") return [];
   const running = brush === "strokes";
   const scale = strokeScale(width);
   const steepness = steepnessField(slopeDeg, width, height);

@@ -152,6 +152,7 @@ export function parseRoutingSettings(value: unknown): RoutingSettings {
   return {
     maxGradePct: finite(source.maxGradePct, DEFAULT_ROUTING_SETTINGS.maxGradePct, 3, 30),
     slopeAvoidance: finite(source.slopeAvoidance, DEFAULT_ROUTING_SETTINGS.slopeAvoidance, 0, 3),
+    ridgeAvoidance: finite(source.ridgeAvoidance, DEFAULT_ROUTING_SETTINGS.ridgeAvoidance, 0, 3),
     bridgeReluctanceKm: finite(source.bridgeReluctanceKm, DEFAULT_ROUTING_SETTINGS.bridgeReluctanceKm, 0, 10),
     allowFords: flag(source.allowFords, DEFAULT_ROUTING_SETTINGS.allowFords),
     forestAvoidance: finite(source.forestAvoidance, DEFAULT_ROUTING_SETTINGS.forestAvoidance, 0, 3),
@@ -159,6 +160,7 @@ export function parseRoutingSettings(value: unknown): RoutingSettings {
     typicalBridgeLengthM: finite(source.typicalBridgeLengthM, DEFAULT_ROUTING_SETTINGS.typicalBridgeLengthM, 10, 2000),
     straightness: finite(source.straightness, DEFAULT_ROUTING_SETTINGS.straightness, 0, 1),
     minLegLengthM: finite(source.minLegLengthM, DEFAULT_ROUTING_SETTINGS.minLegLengthM, 0, 2000),
+    shareCorridors: flag(source.shareCorridors, DEFAULT_ROUTING_SETTINGS.shareCorridors),
   };
 }
 

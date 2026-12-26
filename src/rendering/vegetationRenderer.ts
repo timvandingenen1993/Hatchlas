@@ -58,6 +58,7 @@ import {
   type TreesFromAbove,
 } from "./forestInkStands";
 import { buildRegionCliffs, type RegionCliffRivers } from "./regionCliffs";
+import type { HillPen } from "./hillPenwork";
 import { buildTerrainCliffs, mapTerrainCliffs, renderTerrainCliffs, type TerrainCliffs } from "./terrainCliffs";
 import {
   addForestStandArea,
@@ -401,6 +402,29 @@ function inForestClearing({ u, v, radius }: ForestClearing, x: number, y: number
   return Math.hypot(x - u, y - v) < radius * winding;
 }
 
+/**
+ * Openings around houses, 0..1 over the map: 1 in the open, falling to 0 over
+ * a short soft edge. Their outline winds, and neighbours run together.
+ */
+export function buildHouseClearings(clearings: readonly ForestClearing[], width: number, height: number): Float32Array {
+  const open = new Float32Array(width * height);
+  for (const { u, v, radius } of clearings) {
+    const [cx, cy, reach] = [u * width, v * height, radius * width];
+    const phase = (u * 531 + v * 917) * Math.PI;
+    const outer = reach * 1.45;
+    for (let y = Math.max(0, Math.floor(cy - outer)); y <= Math.min(height - 1, Math.ceil(cy + outer)); y++) {
+      for (let x = Math.max(0, Math.floor(cx - outer)); x <= Math.min(width - 1, Math.ceil(cx + outer)); x++) {
+        const angle = Math.atan2(y - cy, x - cx);
+        const edge = reach * (1 + 0.14 * Math.sin(2 * angle + phase) + 0.09 * Math.sin(5 * angle + phase * 1.7));
+        const value = 1 - smoothStep(edge * 0.88, edge * 1.12, Math.hypot(x - cx, y - cy));
+        const index = y * width + x;
+        if (value > open[index]) open[index] = value;
+      }
+    }
+  }
+  return open;
+}
+
 export interface VegetationPatternOptions extends DesertDuneOptions {
   preset?: VegetationPatternPreset;
   seed?: number;
@@ -444,9 +468,13 @@ export interface VegetationPatternOptions extends DesertDuneOptions {
   rasterPropStandSize?: number;
   /** Open ground round a settlement: middle and radius as shares of the map width and height. */
   forestClearing?: ForestClearing;
+  /** Openings in the woods around single houses. */
+  houseClearings?: readonly ForestClearing[];
   treesFromAbove?: TreesFromAbove;
   /** Draws small earth cliffs where the ground breaks off (see terrainCliffs); a region map's follow its drawn rivers (see regionCliffs). */
   earthCliffs?: "town" | RegionCliffRivers;
+  /** Pens of the hatching and ridges on a town map (see hillPenwork); "none" leaves them to the mountain linework. */
+  hillPen?: HillPen | "none";
   /** Spatial scale of the seeded forest clearing/placement noise. */
   rasterPropPlacementNoiseScale?: number;
   /** Canvas forest appearance. Placement density remains governed by the raster-prop biome controls. */
@@ -543,9 +571,13 @@ export interface ResolvedVegetationPatternOptions {
   rasterPropClustering: number;
   rasterPropStandSize: number;
   forestClearing?: ForestClearing;
+  /** Openings in the woods around single houses. */
+  houseClearings?: readonly ForestClearing[];
   treesFromAbove?: TreesFromAbove;
   /** Draws small earth cliffs where the ground breaks off (see terrainCliffs); a region map's follow its drawn rivers (see regionCliffs). */
   earthCliffs?: "town" | RegionCliffRivers;
+  /** Pens of the hatching and ridges on a town map (see hillPenwork); "none" leaves them to the mountain linework. */
+  hillPen?: HillPen | "none";
   rasterPropPlacementNoiseScale: number;
   forestSettings: ForestRenderSettings;
   forestRenderScale: number;
@@ -778,8 +810,10 @@ export function resolveVegetationPatternOptions(
     rasterPropClustering: clamp01(options?.rasterPropClustering ?? 0.65),
     rasterPropStandSize: clamp01(options?.rasterPropStandSize ?? 0.5),
     forestClearing: options?.forestClearing,
+    houseClearings: options?.houseClearings,
     treesFromAbove: options?.treesFromAbove,
     earthCliffs: options?.earthCliffs,
+    hillPen: options?.hillPen,
     rasterPropPlacementNoiseScale: Math.max(MIN_POSITIVE_SCALE, options?.rasterPropPlacementNoiseScale ?? 1),
     forestSettings: { ...DEFAULT_FOREST_RENDER_SETTINGS, ...options?.forestSettings },
     forestRenderScale: Math.max(0.25, Math.min(128, options?.forestRenderScale ?? 1)),
@@ -4747,7 +4781,7 @@ function buildVegetationFlowGeometry(
   let flowCollisionRejects = 0;
   const borderStop = profiler?.begin("vegetation biome borders");
   const borderPaths: VegetationStrokePath[] = [];
-  if (options.motifDensity > 0) {
+  if (options.motifDensity > 0 && options.earthCliffs !== "town") {
     reportProgress?.("Tracing biome borders");
     // Stands cover their biome's edge, so the more open side draws a border
     // between two grass biomes.
@@ -5458,6 +5492,8 @@ export interface PropStandFields {
   waterDistance: Float32Array;
   terrain: Float32Array;
   silt?: { depth: Float32Array; sparse: Float32Array; noise: SimplexNoise };
+  /** Openings around houses, 0..1 (buildHouseClearings). */
+  houses?: Float32Array;
 }
 
 /**
@@ -5552,8 +5588,9 @@ function buildPropStandFields(
     }
     silt = { depth: buildDistanceField(inside, width, height), sparse, noise: new SimplexNoise(options.seed ^ 0x5117ed9e) };
   }
+  const houses = options.houseClearings?.length ? buildHouseClearings(options.houseClearings, width, height) : undefined;
   fieldsStop?.();
-  return { light, waterDistance, terrain, silt };
+  return { light, waterDistance, terrain, silt, houses };
 }
 
 /**
@@ -5572,7 +5609,7 @@ export function preparePropStandFields(
 function buildPropStand(
   { group, style, forest: forestType, biomeIds, placements }: PropStandBucket,
   bucketIndex: number,
-  { light, waterDistance, terrain, silt }: PropStandFields,
+  { light, waterDistance, terrain, silt, houses }: PropStandFields,
   dem: PropStandTerrain,
   options: ResolvedVegetationPatternOptions,
   width: number,
@@ -5589,12 +5626,15 @@ function buildPropStand(
   const markSize = standTreeSize * group.size / INK_WASH_TREE_SIZE_PER_MARK;
   const areaStop = profiler?.begin("vegetation stand area");
   const clearing = silt ? propStandSiltClearing(silt.depth, width, height, markSize, silt.noise) : undefined;
+  // No plant stands in the opening around a house.
+  const inOpening = (x: number, y: number) => houses !== undefined && sampleScalarField(houses, width, height, x, y) >= 0.5;
+  const rooted = houses ? placements.filter(({ x, y }) => !inOpening(x, y)) : placements;
   // Plants out on the silt never join a stand.
   const standPlacements = clearing
-    ? placements.map((placement) => sampleScalarField(clearing, width, height, placement.x, placement.y) >= 0.5
+    ? rooted.map((placement) => sampleScalarField(clearing, width, height, placement.x, placement.y) >= 0.5
       ? { ...placement, lone: true }
       : placement)
-    : placements;
+    : rooted;
   const { forest, loneTrees } = formPropStandArea(standPlacements, width, height, standTreeSize, standJoinTrees(settings.standJoin));
   areaStop?.();
   const groundStop = profiler?.begin("vegetation stand ground");
@@ -5620,7 +5660,7 @@ function buildPropStand(
     },
     slope: dem.slopeDeg,
     ground,
-    clearing,
+    clearing: houses && clearing ? houses.map((open, index) => Math.max(open, clearing[index])) : houses ?? clearing,
     sparse: silt?.sparse,
     light,
     lightStrength: settings.inkLight,
@@ -5628,6 +5668,9 @@ function buildPropStand(
     // Trees among shrubs: the biome's share of shrub-stand plants drawn as trees.
     accentShare: style.accent?.share,
   });
+  // The front row stands with its feet just out in the opening.
+  if (houses) inkGeometry.marks = inkGeometry.marks.filter((mark) =>
+    !inOpening(mark.x, mark.role === "front" || mark.role === "second" ? mark.y - mark.height * 0.28 : mark.y));
   const view = options.treesFromAbove;
   if (view) inkGeometry.marks = inkGeometry.marks.map((mark) => markFromAbove(mark, view, mark.x / width, mark.y / width));
   inkStop?.();
@@ -5708,7 +5751,7 @@ function buildPropStands(
     const markSize = (model?.geometry.markSize ?? 0) * SHORE_BUSH_SIZE;
     const woods = stands.map((stand) => stand.geometry);
     const built = options.earthCliffs === "town"
-      ? buildTerrainCliffs(dem, woods, options.seed, options.treesFromAbove, Boolean(model))
+      ? buildTerrainCliffs(dem, woods, options.seed, options.treesFromAbove, Boolean(model), options.hillPen)
       : buildRegionCliffs(dem, woods, options.seed, options.earthCliffs);
     geometry.cliffs = built?.cliffs;
     // Last in the list lies underneath: the woods' own trees stand in front of it.

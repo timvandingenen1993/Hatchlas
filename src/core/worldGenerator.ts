@@ -14,6 +14,7 @@ import {
   classifyGeologicalStrata,
 } from './erosion';
 import { generateRealmTitle, generatePOIName } from '../utils/fantasyNames';
+import { sampleWorldGridEnvironment } from '../utils/siteNameEnvironment';
 import { FastRandom } from './noise';
 import type { MapData, WorldGenConfig, POI } from '../types/map';
 
@@ -142,7 +143,17 @@ export async function generateCompleteWorld(
 
   // Step 7: Title, Metadata & Fantasy Landmarks (POIs)
   const realmInfo = generateRealmTitle(seed);
-  const pois = seedInitialPOIs(width, height, elevation, climate.temperature, hydrology.riverFlux, config.seaLevel, seed);
+  const pois = seedInitialPOIs(
+    width,
+    height,
+    elevation,
+    climate.temperature,
+    hydrology.riverFlux,
+    biomes,
+    config.seaLevel,
+    config.riverThreshold,
+    seed,
+  );
 
   onStepProgress?.('Finalizing Topographical Shaded Relief...', 1.0);
   await yieldUI();
@@ -184,11 +195,20 @@ function seedInitialPOIs(
   elevation: Float32Array,
   temperature: Float32Array,
   riverFlux: Float32Array,
+  biomes: Uint8Array,
   seaLevel: number,
+  riverThreshold: number,
   seed: number
 ): POI[] {
   const rng = new FastRandom(seed + 888);
   const pois: POI[] = [];
+  const grid = { width, height, seaLevel, elevation, temperature, riverFlux, biomes, riverThreshold };
+  const nameAt = (category: POI['category'], x: number, y: number, nameSeed: number) =>
+    generatePOIName(
+      category,
+      nameSeed,
+      sampleWorldGridEnvironment(grid, x, y, pois.map((p) => p.name)),
+    );
 
   let bestCapitalScore = -1;
   let capitalX = Math.floor(width / 2);
@@ -239,7 +259,7 @@ function seedInitialPOIs(
   // Capital City
   pois.push({
     id: 'poi-capital',
-    name: generatePOIName('capital', seed + 1),
+    name: nameAt('capital', capitalX, capitalY, seed + 1),
     category: 'capital',
     x: capitalX,
     y: capitalY,
@@ -253,7 +273,7 @@ function seedInitialPOIs(
   if (highestElev > seaLevel + 0.25) {
     pois.push({
       id: 'poi-dragon',
-      name: generatePOIName('dragon', seed + 2),
+      name: nameAt('dragon', mountainX, mountainY, seed + 2),
       category: 'dragon',
       x: mountainX,
       y: mountainY,
@@ -268,7 +288,7 @@ function seedInitialPOIs(
   if (portX > 0 && Math.hypot(portX - capitalX, portY - capitalY) > 30) {
     pois.push({
       id: 'poi-port',
-      name: generatePOIName('port', seed + 3),
+      name: nameAt('port', portX, portY, seed + 3),
       category: 'port',
       x: portX,
       y: portY,
@@ -296,7 +316,7 @@ function seedInitialPOIs(
         if (!tooClose) {
           pois.push({
             id: `poi-${i}-${attempt}`,
-            name: generatePOIName(cat, seed + 10 + i * 7),
+            name: nameAt(cat, rx, ry, seed + 10 + i * 7),
             category: cat,
             x: rx,
             y: ry,

@@ -8,22 +8,77 @@ import type { RiverCourse } from "../terrain/mountainBaseDEM";
 
 /** A river in metres, from source to mouth, with half its width at every point. */
 export interface TownRiver {
-  points: { p: Point; half: number }[];
+  /** `open` rises from 0 to 1 where the river's current reaches out into a lake. */
+  points: { p: Point; half: number; open?: number }[];
   areaKm2: number;
 }
 
-/** The courses in metres. A river's ink ends where it opens into the sea. */
+/**
+ * The courses in metres. A river's ink ends where it opens into the sea; into a
+ * lake it carries on for `intoLakeM`, if the course does.
+ */
 export function riversInMetres(
-  courses: readonly RiverCourse[], mapSizeM: number, { width, height, isOcean }: { width: number; height: number; isOcean: Uint8Array },
+  courses: readonly RiverCourse[],
+  mapSizeM: number,
+  { width, height, isOcean, lakeDepthM }: { width: number; height: number; isOcean: Uint8Array; lakeDepthM?: Float32Array },
+  intoLakeM = 0,
 ): TownRiver[] {
-  return courses.map(({ points, areaKm2 }) => ({
-    areaKm2,
-    points: points.slice(0, 1 + points.findLastIndex(({ u, v }) => {
-      const x = Math.max(0, Math.min(width - 1, Math.floor(u * width)));
-      const y = Math.max(0, Math.min(height - 1, Math.floor(v * height)));
-      return isOcean[y * width + x] === 0;
-    })).map(({ u, v, radiusM }) => ({ p: [u * mapSizeM, v * mapSizeM], half: radiusM })),
-  }));
+  const cellAt = (u: number, v: number): number => {
+    const x = Math.max(0, Math.min(width - 1, Math.floor(u * width)));
+    const y = Math.max(0, Math.min(height - 1, Math.floor(v * height)));
+    return y * width + x;
+  };
+  const inLake = (k: number): boolean => lakeDepthM !== undefined && lakeDepthM[k] > 0;
+  const inOpenWater = (u: number, v: number): boolean => {
+    const k = cellAt(u, v);
+    return isOcean[k] !== 0 || inLake(k);
+  };
+  const result: TownRiver[] = [];
+  for (const { points, areaKm2 } of courses) {
+    let run: TownRiver["points"] = [];
+    /** The course from its point `i` out into the lake, widening as the banks fall away. */
+    const outInto = (i: number, by: 1 | -1): TownRiver["points"] => {
+      const reach: TownRiver["points"] = [];
+      const { half } = run[by === 1 ? run.length - 2 : 1];
+      let away = 0;
+      for (let k = i; k >= 0 && k < points.length && away < intoLakeM; k += by) {
+        const { u, v } = points[k];
+        if (!inLake(cellAt(u, v))) break;
+        const from = points[k - by];
+        away += Math.hypot(u - from.u, v - from.v) * mapSizeM;
+        const open = Math.min(1, away / intoLakeM);
+        reach.push({ p: [u * mapSizeM, v * mapSizeM], half: half * (1 + 0.6 * open * open), open });
+      }
+      return by === 1 ? reach : reach.reverse();
+    };
+    let first = 0;
+    const finish = (after: number) => {
+      if (intoLakeM > 0 && run.length > 2) {
+        // The reach takes the place of the one point in open water that was carried along.
+        const [head, tail] = [first > 0 ? outInto(first - 1, -1) : [], after < points.length ? outInto(after, 1) : []];
+        run = [...head, ...run.slice(head.length > 0 ? 1 : 0, tail.length > 0 ? -1 : undefined), ...tail];
+      }
+      if (run.length >= 2) result.push({ areaKm2, points: run });
+      run = [];
+    };
+    for (let i = 0; i < points.length; i++) {
+      const { u, v, radiusM } = points[i];
+      if (!inOpenWater(u, v)) {
+        // Carry one point from the open water just before an outlet so the ink meets the lake shore cleanly.
+        if (run.length === 0) first = i;
+        if (run.length === 0 && i > 0 && inOpenWater(points[i - 1].u, points[i - 1].v)) {
+          const prev = points[i - 1];
+          run.push({ p: [prev.u * mapSizeM, prev.v * mapSizeM], half: prev.radiusM });
+        }
+        run.push({ p: [u * mapSizeM, v * mapSizeM], half: radiusM });
+      } else if (run.length > 0) {
+        run.push({ p: [u * mapSizeM, v * mapSizeM], half: radiusM });
+        finish(i);
+      }
+    }
+    finish(points.length);
+  }
+  return result;
 }
 
 const BANK_INK = "#2c4654";
@@ -33,11 +88,11 @@ const EDGE_WATER = "#84bdd3";
 const CURRENT_INK = "#285a73";
 const CURRENT_LIGHT = "#f3fbfc";
 
-interface Station { x: number; y: number; nx: number; ny: number; half: number }
+interface Station { x: number; y: number; nx: number; ny: number; half: number; open: number }
 
 /** Even stations along the course, with the direction across it. */
 function stationsOf(river: TownRiver, step: number): Station[] {
-  const even: { x: number; y: number; half: number }[] = [];
+  const even: Omit<Station, "nx" | "ny">[] = [];
   let carry = 0;
   for (let i = 1; i < river.points.length; i++) {
     const a = river.points[i - 1];
@@ -48,6 +103,7 @@ function stationsOf(river: TownRiver, step: number): Station[] {
       const t = at / length;
       even.push({
         x: a.p[0] + (b.p[0] - a.p[0]) * t, y: a.p[1] + (b.p[1] - a.p[1]) * t, half: a.half + (b.half - a.half) * t,
+        open: (a.open ?? 0) + ((b.open ?? 0) - (a.open ?? 0)) * t,
       });
     }
     carry = at - length;
@@ -101,6 +157,8 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
   let heavyBank = "";
   let current = "";
   let light = "";
+  /** Shade along the banks fades over this far before a lake, where the banks end. */
+  const fadeSteps = Math.round((34 * unit) / step);
   const across = (s: Station, offset: number): Point => [s.x + s.nx * offset, s.y + s.ny * offset];
 
   /** A pen stroke that swells and thins again, `width` metres at its fullest. */
@@ -122,6 +180,17 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
   courses.forEach((stations, course) => {
     if (stations.length < 4) return;
     const widest = stations.reduce((most, s) => Math.max(most, s.half), 0);
+    const firstBank = stations.findIndex((s) => s.open === 0);
+    const lastBank = stations.findLastIndex((s) => s.open === 0);
+    const ends = [stations[0].open > 0, stations[stations.length - 1].open > 0];
+    const position = new Map(stations.map((s, i) => [s, i]));
+    /** 0 where the banks open into a lake, 1 along the river itself. */
+    const banked = (s: Station): number => {
+      const i = position.get(s)!;
+      const near = Math.min(ends[0] ? i - firstBank : Infinity, ends[1] ? lastBank - i : Infinity) / fadeSteps;
+      const t = Math.max(0, Math.min(1, near));
+      return t * t * (3 - 2 * t);
+    };
     // A lighter pen for small streams, so their water still shows.
     const pen = Math.max(0.5, Math.min(1, widest / (7 * unit)));
     for (const side of [-1, 1]) {
@@ -139,7 +208,7 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
           const lined = run.map((_, i) => Math.max(0, Math.min(1, 0.45 + 2.6 * noise(i * step / (75 * unit), course * 11 + side, 7))));
           const ring = (share: number, uneven: number) => pathOf([
             ...run.map((s) => across(s, side * s.half)),
-            ...run.map((s, i) => across(s, side * s.half * (1 - share * (0.3 + 0.7 * lined[i]) * Math.max(0.12,
+            ...run.map((s, i) => across(s, side * s.half * (1 - share * banked(s) * (0.3 + 0.7 * lined[i]) * Math.max(0.12,
               1 + uneven * noise(i * step / (40 * unit), course * 7 + side, 5) + 0.5 * uneven * noise(i * step / (13 * unit), course * 7 + side, 6))))).reverse(),
           ], true);
           shade += ring(0.42, 0.45);
@@ -195,7 +264,7 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
         run = [];
       };
       for (const s of stations) {
-        if (inOther(...across(s, side * s.half), course, false, 0.5 * unit)) finish(); else run.push(s);
+        if (s.open > 0 || inOther(...across(s, side * s.half), course, false, 0.5 * unit)) finish(); else run.push(s);
       }
       finish();
     }
@@ -211,6 +280,7 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
         const bright = nearBank < 0.62 && random() < 0.35;
         const drift = (random() - 0.5) * 0.16;
         const line: Point[] = [];
+        const reach = 0.15 + 0.85 * random();
         for (let k = i; k < Math.min(stations.length, i + length); k++) {
           const s = stations[k];
           const along = (k - i) / length;
@@ -219,6 +289,8 @@ export function riverInk(rivers: readonly TownRiver[], unit: number, seed: numbe
           // A lane needs room: narrow upper reaches keep only the middle ones.
           if (s.half * (1 - nearBank) < 1.1 * unit && lanes > 1) break;
           if (inOther(...p, course, true, -unit)) break;
+          // Out in the lake the current dies away, one line sooner than the next.
+          if (s.open > reach) { if (line.length > 0) break; continue; }
           line.push(p);
         }
         if (bright) light += sliver(line, 1.8 * unit);
