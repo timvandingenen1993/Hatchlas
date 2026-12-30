@@ -6,10 +6,11 @@
 
 [![Live demo](https://img.shields.io/badge/demo-hatchlas.pages.dev-0284c7?style=flat-square)](https://hatchlas.pages.dev)
 [![License: AGPL v3+](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue?style=flat-square)](LICENSE)
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/kQXYVgmMp3)
 [![GitHub Sponsors](https://img.shields.io/badge/sponsor-GitHub-ea4aaa?style=flat-square&logo=githubsponsors&logoColor=white)](https://github.com/sponsors/timvandingenen1993)
 [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/timvandingenen1993)
 
-[**Try it live**](https://hatchlas.pages.dev) · [Features](#features) · [Town maps](#town-maps) · [Getting started](#getting-started) · [Support](#support-the-project)
+[**Try it live**](https://hatchlas.pages.dev) · [Features](#features) · [Town maps](#town-maps) · [Getting started](#getting-started) · [Support](#support-the-project) · [Discord](https://discord.gg/kQXYVgmMp3)
 
 ![Illustrated regional fantasy map with snow-capped mountains, forested valleys, farmland, settlements, sandy coastlines and ocean waves](screenshots/range-overview.jpg)
 
@@ -215,6 +216,8 @@ npm test -- tests/mountainBaseDEM.test.ts -t "test name"
 ## Contributing
 
 Issues and pull requests are welcome. This is a one-person hobby project, so replies may be slow.
+
+Questions, ideas or maps to show? Join the [Discord server](https://discord.gg/kQXYVgmMp3).
 
 By contributing, you agree that your contribution is licensed under the AGPL-3.0, with the export permission described in [NOTICE.md](NOTICE.md).
 
